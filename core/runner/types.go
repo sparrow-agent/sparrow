@@ -55,6 +55,7 @@ type SessionStatus struct {
 	PendingApprovals int
 	HasConflict      bool
 	Model            string
+	Provider         string
 	ThinkingLevel    string
 	LastError        string
 }

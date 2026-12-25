@@ -46,7 +46,6 @@ var supportedImageExts = map[string]string{
 	".png":  "image/png",
 	".jpg":  "image/jpeg",
 	".jpeg": "image/jpeg",
-	".webp": "image/webp",
 	".gif":  "image/gif",
 }
 
@@ -555,7 +554,7 @@ func (s *ComposerState) AddFiles(paths []string) {
 	}
 
 	if len(rejected) > 0 {
-		s.ErrorMsg.Set("不支持的文件格式：" + strings.Join(rejected, ", ") + "（仅支持 PNG/JPG/WebP/GIF）")
+		s.ErrorMsg.Set("不支持的文件格式：" + strings.Join(rejected, ", ") + "（仅支持 PNG/JPG/GIF）")
 	}
 	if len(validPaths) == 0 {
 		return

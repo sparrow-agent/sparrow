@@ -291,6 +291,17 @@ func TestComposerStateImagesValidationAndLimits(t *testing.T) {
 		t.Fatal("expected unsupported extension error")
 	}
 
+	// .webp is intentionally rejected consistently with stdlib image.Decode support.
+	webpPath := filepath.Join(dir, "pic.webp")
+	if err := os.WriteFile(webpPath, []byte("RIFF\x00\x00\x00\x00WEBP"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cs.ErrorMsg.Set("")
+	cs.AddFiles([]string{webpPath})
+	if cs.ErrorMsg.Peek() == "" {
+		t.Fatal("expected .webp consistently rejected")
+	}
+
 	badPNG := filepath.Join(dir, "bad.png")
 	if err := os.WriteFile(badPNG, []byte("not a png"), 0o600); err != nil {
 		t.Fatal(err)

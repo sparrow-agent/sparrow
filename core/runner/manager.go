@@ -1436,6 +1436,7 @@ func (ms *managedSession) statusLocked() SessionStatus {
 		PendingApprovals: ms.broker.PendingCount(),
 		HasConflict:      ms.hasConflict,
 		Model:            ms.model,
+		Provider:         ms.provider,
 		ThinkingLevel:    ms.thinkingLevel,
 		LastError:        ms.lastError,
 	}

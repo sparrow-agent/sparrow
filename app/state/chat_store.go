@@ -102,6 +102,7 @@ type ChatStateOptions struct {
 	CoalesceInterval time.Duration
 	OnMissingCwd     func(sessionID string, err *session.MissingCwdError)
 	OnSessionSynced  func(snap *runner.SessionSnapshot)
+	OnStatusSynced   func(status runner.SessionStatus)
 	OnSessionDeleted func(sessionID string)
 }
 
@@ -1030,6 +1031,9 @@ func (s *ChatState) flush(gen uint64) {
 		if batch.status.Model != "" {
 			s.Model.Set(batch.status.Model)
 		}
+		if batch.status.Provider != "" {
+			s.Provider.Set(batch.status.Provider)
+		}
 		if batch.status.ThinkingLevel != "" {
 			s.Thinking.Set(batch.status.ThinkingLevel)
 		}
@@ -1039,6 +1043,9 @@ func (s *ChatState) flush(gen uint64) {
 			} else {
 				s.ConflictMsg.Set("会话在外部被修改，请重新加载以同步最新内容。")
 			}
+		}
+		if s.opts.OnStatusSynced != nil && batch.status.SessionID != "" && s.displayedSessionID == batch.status.SessionID {
+			s.opts.OnStatusSynced(batch.status)
 		}
 	}
 	if batch.hasConflict {

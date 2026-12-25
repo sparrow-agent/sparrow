@@ -63,6 +63,9 @@ func NewAppStore(r AppRunner, proj SidebarProjects, catalog *config.Catalog) *Ap
 			}
 			app.Composer.SyncSessionModel(snap.Model, snap.Provider, snap.ThinkingLevel)
 		},
+		OnStatusSynced: func(st runner.SessionStatus) {
+			app.Composer.SyncSessionModel(st.Model, st.Provider, st.ThinkingLevel)
+		},
 		OnSessionDeleted: onSessionDeleted,
 	})
 

@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -110,5 +111,157 @@ func TestAppStoreDeleteInactiveSessionClearsDraftAttachmentsAndLateDecode(t *tes
 	}
 	if app.Sidebar.ActiveSessionID.Peek() != "B" {
 		t.Fatalf("expected active session B untouched, got %q", app.Sidebar.ActiveSessionID.Peek())
+	}
+}
+
+type interleavedConfigRunner struct {
+	stubFullAppRunner
+	mu         sync.Mutex
+	subs       map[string][]func(runner.SessionEvent)
+	openSnap   map[string]*runner.SessionSnapshot
+	setModelFn func(ctx context.Context, sid, model string, opts ...agent.SetModelOption) error
+	onPin      func(sid string)
+}
+
+func newInterleavedConfigRunner() *interleavedConfigRunner {
+	return &interleavedConfigRunner{
+		subs:     make(map[string][]func(runner.SessionEvent)),
+		openSnap: make(map[string]*runner.SessionSnapshot),
+	}
+}
+
+func (r *interleavedConfigRunner) OpenSession(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
+	r.mu.Lock()
+	snap := r.openSnap[sid]
+	r.mu.Unlock()
+	if snap == nil {
+		return &runner.SessionSnapshot{SessionID: sid, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, nil
+	}
+	return snap, nil
+}
+
+func (r *interleavedConfigRunner) SubscribeSnapshot(sid string, fn func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
+	r.mu.Lock()
+	r.subs[sid] = append(r.subs[sid], fn)
+	snap := r.openSnap[sid]
+	r.mu.Unlock()
+	return snap, func() {}, nil
+}
+
+func (r *interleavedConfigRunner) SetPinnedSession(sid string) {
+	if r.onPin != nil {
+		r.onPin(sid)
+	}
+}
+
+func (r *interleavedConfigRunner) SetModel(ctx context.Context, sid, model string, opts ...agent.SetModelOption) error {
+	if r.setModelFn != nil {
+		return r.setModelFn(ctx, sid, model, opts...)
+	}
+	return nil
+}
+
+func (r *interleavedConfigRunner) emitStatus(ev runner.SessionEvent) {
+	r.mu.Lock()
+	fns := slices.Clone(r.subs[ev.SessionID])
+	r.mu.Unlock()
+	for _, fn := range fns {
+		if fn != nil {
+			fn(ev)
+		}
+	}
+}
+
+// Regression test for PR #5 Round 2 P1: SetModel completing between S's
+// commitSession (stale gw-a snapshot) and flush must converge UI/provider/picker to gw-b.
+func TestAppStoreSetModelCompletionDuringSnapshotCommitWindow(t *testing.T) {
+	fr := newInterleavedConfigRunner()
+	fr.openSnap["S"] = &runner.SessionSnapshot{
+		SessionID: "S",
+		Model:     "gpt-4o",
+		Provider:  "gw-a",
+		Epoch:     1,
+		Seq:       1,
+		Status:    runner.SessionStatus{SessionID: "S", State: runner.StateIdle, Model: "gpt-4o", Provider: "gw-a"},
+	}
+	fr.openSnap["T"] = &runner.SessionSnapshot{
+		SessionID: "T",
+		Model:     "gpt-4o",
+		Provider:  "gw-a",
+		Epoch:     2,
+		Seq:       1,
+		Status:    runner.SessionStatus{SessionID: "T", State: runner.StateIdle, Model: "gpt-4o", Provider: "gw-a"},
+	}
+
+	modelStarted := make(chan struct{}, 1)
+	modelRelease := make(chan struct{})
+	fr.setModelFn = func(_ context.Context, sid, model string, _ ...agent.SetModelOption) error {
+		modelStarted <- struct{}{}
+		<-modelRelease
+		// Runner emits authoritative status with Provider=gw-b and Seq=2.
+		st := runner.SessionStatus{SessionID: sid, State: runner.StateIdle, Model: model, Provider: "gw-b"}
+		fr.emitStatus(runner.SessionEvent{SessionID: sid, Epoch: 1, Seq: 2, Kind: runner.SessionEventStatus, Status: &st})
+		return nil
+	}
+
+	pinReopenEntered := make(chan struct{}, 1)
+	pinReopenRelease := make(chan struct{})
+	var reopenIntercept sync.Mutex
+	interceptReopen := false
+	fr.onPin = func(sid string) {
+		reopenIntercept.Lock()
+		doBlock := interceptReopen && sid == "S"
+		reopenIntercept.Unlock()
+		if doBlock {
+			pinReopenEntered <- struct{}{}
+			<-pinReopenRelease
+		}
+	}
+
+	catalog := config.NewCatalog([]config.ModelEntry{
+		{ID: "gpt-4o", Label: "GPT-4o", Provider: "gw-a"},
+		{ID: "gpt-4o", Label: "GPT-4o", Provider: "gw-b"},
+	})
+	app := NewAppStore(fr, &fakeSidebarProjects{}, catalog)
+
+	tt := ui.NewTester(func() {
+		app.Bind(ui.Current())
+		ui.OnCleanup(app.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	// Initial bind of S on gw-a.
+	app.Chat.ApplySnapshot(fr.openSnap["S"])
+
+	// Start switching S from gw-a -> gw-b (blocks inside SetModel).
+	app.Composer.SelectedModel.Set("GPT-4o (gw-b)")
+	app.Composer.ApplySelectedModel()
+	<-modelStarted
+
+	// Switch to T, then re-open S with stale gw-a snapshot, pausing inside SetPinnedSession.
+	app.Chat.ApplySnapshot(fr.openSnap["T"])
+	reopenIntercept.Lock()
+	interceptReopen = true
+	reopenIntercept.Unlock()
+	app.Chat.OpenAndBind("S", runner.OpenOptions{})
+	<-pinReopenEntered
+
+	// Complete SetModel (emits authoritative gw-b status event & runs endConfigUpdate) BEFORE stale snapshot flushes.
+	close(modelRelease)
+	waitFor(t, tt, time.Second, func() bool {
+		return !app.Composer.configPendingBySession["S"]
+	}, "SetModel callback cleared pending flag before flush")
+
+	// Now allow stale snapshot flush to proceed.
+	close(pinReopenRelease)
+	waitFor(t, tt, time.Second, func() bool {
+		return app.Chat.SessionID.Peek() == "S" && app.Chat.Provider.Peek() == "gw-b"
+	}, "S converged to authoritative gw-b provider after flush")
+
+	if got := app.Composer.SelectedModel.Peek(); got != "GPT-4o (gw-b)" {
+		t.Fatalf("expected picker converged to GPT-4o (gw-b), got %q", got)
+	}
+	if app.Composer.ConfigPending.Peek() {
+		t.Fatal("expected ConfigPending=false after convergence")
 	}
 }
