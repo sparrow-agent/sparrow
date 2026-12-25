@@ -56,7 +56,8 @@ tidy-check: ## Check go.mod and go.sum without changing files
 	fi
 
 check-arch: ## Enforce zero MyGo imports in core/
-	@if go list -deps ./core/... | grep -E '^github\.com/egoist/mygo(/|$$)'; then \
+	@deps="$$(go list -deps ./core/...)" || exit 1; \
+	if printf '%s\n' "$$deps" | grep -E '^github\.com/egoist/mygo(/|$$)'; then \
 		echo "ERROR: core/ must not depend on github.com/egoist/mygo" >&2; \
 		exit 1; \
 	fi

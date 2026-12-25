@@ -3,6 +3,7 @@ package shellenv
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -149,5 +150,53 @@ func TestMergePATHDeduplicatesAndKeepsOrder(t *testing.T) {
 	want := "/opt/homebrew/bin:/usr/bin:/Users/dev/go/bin:/bin:/usr/sbin:/sbin"
 	if got != want {
 		t.Fatalf("mergePATH = %q, want %q", got, want)
+	}
+}
+
+func TestProbeEmptyMarkersDegradesGracefully(t *testing.T) {
+	mock := writeMockShell(t, `
+printf '\n__SPARROW_ENV_BEGIN__\0\0__SPARROW_ENV_END__\n'
+`)
+	res := Probe(context.Background(), ProbeOptions{
+		Shell:   mock,
+		BaseEnv: []string{"PATH=/usr/bin:/bin"},
+	})
+	if res.Applied {
+		t.Fatalf("expected Applied=false when marker payload is empty")
+	}
+	if !strings.Contains(res.Warning, "no environment entries") {
+		t.Fatalf("expected empty-env warning, got %q", res.Warning)
+	}
+	if res.PATHAfter != "/usr/bin:/bin" {
+		t.Fatalf("expected PATHAfter unchanged, got %q", res.PATHAfter)
+	}
+}
+
+func TestProbeNonZeroExitWithCompleteMarkersFails(t *testing.T) {
+	mock := writeMockShell(t, `
+printf '\n__SPARROW_ENV_BEGIN__\0PATH=/opt/homebrew/bin\0__SPARROW_ENV_END__\n'
+exit 1
+`)
+	res := Probe(context.Background(), ProbeOptions{
+		Shell:   mock,
+		BaseEnv: []string{"PATH=/usr/bin:/bin"},
+	})
+	if res.Applied {
+		t.Fatalf("expected Applied=false when shell exits non-zero even with complete markers")
+	}
+	if res.Warning == "" {
+		t.Fatalf("expected non-empty warning on non-zero exit")
+	}
+	if res.PATHAfter != "/usr/bin:/bin" {
+		t.Fatalf("expected PATHAfter unchanged, got %q", res.PATHAfter)
+	}
+}
+
+func TestProbeScriptPropagatesErrors(t *testing.T) {
+	// Exercise the actual shell control flow with a failing env command.
+	script := strings.Replace(probeScript, "/usr/bin/env -0", "false", 1)
+	out, err := exec.Command("/bin/sh", "-c", script).Output()
+	if err == nil || !strings.Contains(string(out), beginMarker) || strings.Contains(string(out), endMarker) {
+		t.Fatalf("failed env should stop before the end marker, output=%q err=%v", out, err)
 	}
 }

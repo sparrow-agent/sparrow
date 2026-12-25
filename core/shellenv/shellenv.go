@@ -18,7 +18,7 @@ const (
 	beginMarker = "__SPARROW_ENV_BEGIN__\x00"
 	endMarker   = "\x00__SPARROW_ENV_END__"
 
-	probeScript = `printf '\n__SPARROW_ENV_BEGIN__\0'; /usr/bin/env -0; printf '\0__SPARROW_ENV_END__\n'`
+	probeScript = `printf '\n__SPARROW_ENV_BEGIN__\0' && /usr/bin/env -0 && printf '\0__SPARROW_ENV_END__\n'`
 )
 
 // skippedVars lists shell-session variables that should not be copied back into
@@ -83,7 +83,7 @@ func Probe(ctx context.Context, opts ProbeOptions) ProbeResult {
 
 	cmd := exec.CommandContext(runCtx, shell, "-l", "-c", probeScript)
 	cmd.WaitDelay = 100 * time.Millisecond
-	if len(opts.BaseEnv) > 0 {
+	if opts.BaseEnv != nil {
 		cmd.Env = opts.BaseEnv
 	}
 	var stdout, stderr bytes.Buffer
@@ -234,6 +234,9 @@ func parseMarkedEnv(raw []byte) (map[string]string, error) {
 			continue
 		}
 		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no environment entries found between markers")
 	}
 	return out, nil
 }
