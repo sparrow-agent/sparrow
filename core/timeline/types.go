@@ -172,6 +172,7 @@ type UsageSnapshot struct {
 	TotalOutputTokens     int     `json:"totalOutputTokens"`
 	TotalCacheReadTokens  int     `json:"totalCacheReadTokens"`
 	TotalCacheWriteTokens int     `json:"totalCacheWriteTokens"`
+	TotalPromptTokens     int     `json:"totalPromptTokens,omitempty"` // per-usage normalized denominator for CacheHitRatio
 	TotalCostUSD          float64 `json:"totalCostUsd"`
 
 	ContextUsedTokens   int     `json:"contextUsedTokens"`
@@ -236,8 +237,36 @@ func ApplyContextWindow(u *UsageSnapshot, window int) {
 	}
 }
 
+// NormalizedPromptTokens returns the prompt token denominator for one usage
+// record according to the provider/API accounting convention.
+func NormalizedPromptTokens(input, cacheRead, cacheWrite int, provider, api string) int {
+	if isAnthropicAccounting(provider, api, cacheWrite) {
+		// Anthropic input_tokens excludes cache read and cache write tokens.
+		return input + cacheRead + cacheWrite
+	}
+	// OpenAI/Responses prompt_tokens already includes cached tokens.
+	return max(input, cacheRead)
+}
+
+// AccumulateUsage adds one usage record to u using the record's own provider
+// and API accounting convention, keeping CacheHitRatio accurate across model switches.
+func AccumulateUsage(u *UsageSnapshot, input, output, cacheRead, cacheWrite int, cost float64, provider, api string) {
+	if u == nil {
+		return
+	}
+	u.TotalInputTokens += input
+	u.TotalOutputTokens += output
+	u.TotalCacheReadTokens += cacheRead
+	u.TotalCacheWriteTokens += cacheWrite
+	u.TotalCostUSD += cost
+	u.TotalPromptTokens += NormalizedPromptTokens(input, cacheRead, cacheWrite, provider, api)
+	ComputeUsageRatios(u, provider, api)
+}
+
 // ComputeUsageRatios updates ContextUsageRatio, CacheHitRatio, and
-// HasCacheActivity on u using the provider's token accounting convention.
+// HasCacheActivity on u. When TotalPromptTokens is populated via
+// AccumulateUsage, that normalized cross-provider denominator is used; otherwise
+// it falls back to the supplied provider/api convention.
 func ComputeUsageRatios(u *UsageSnapshot, provider, api string) {
 	if u == nil {
 		return
@@ -248,13 +277,9 @@ func ComputeUsageRatios(u *UsageSnapshot, provider, api string) {
 		u.ContextUsageRatio = 0
 	}
 
-	var denom int
-	if isAnthropicAccounting(provider, api, u.TotalCacheWriteTokens) {
-		// Anthropic input_tokens excludes cache read and cache write tokens.
-		denom = u.TotalInputTokens + u.TotalCacheReadTokens + u.TotalCacheWriteTokens
-	} else {
-		// OpenAI/Responses prompt_tokens already includes cached tokens.
-		denom = max(u.TotalInputTokens, u.TotalCacheReadTokens)
+	denom := u.TotalPromptTokens
+	if denom <= 0 {
+		denom = NormalizedPromptTokens(u.TotalInputTokens, u.TotalCacheReadTokens, u.TotalCacheWriteTokens, provider, api)
 	}
 
 	if denom > 0 && (u.TotalCacheReadTokens > 0 || u.TotalCacheWriteTokens > 0) {

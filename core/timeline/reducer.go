@@ -519,21 +519,28 @@ func (r *Reducer) applyApprovalResolved(ev agent.ApprovalResolvedEvent) []Patch 
 }
 
 func (r *Reducer) applyUsage(ev agent.UsageEvent) []Patch {
-	r.usage.TotalInputTokens += ev.Usage.InputTokens
-	r.usage.TotalOutputTokens += ev.Usage.OutputTokens
-	r.usage.TotalCacheReadTokens += ev.Usage.CacheReadTokens
-	r.usage.TotalCacheWriteTokens += ev.Usage.CacheWriteTokens
-	r.usage.TotalCostUSD += ev.Usage.EstimatedCostUSD
 	if ev.Usage.ContextUsedTokens > 0 {
 		r.usage.ContextUsedTokens = ev.Usage.ContextUsedTokens
 	}
 	if ev.Usage.ContextWindowTokens > 0 {
 		r.usage.ContextWindowTokens = ev.Usage.ContextWindowTokens
 	}
-	if ev.Provider != "" {
-		r.lastProvider = ev.Provider
+	provider := ev.Provider
+	if provider != "" {
+		r.lastProvider = provider
+	} else {
+		provider = r.lastProvider
 	}
-	ComputeUsageRatios(&r.usage, r.lastProvider, "")
+	AccumulateUsage(
+		&r.usage,
+		ev.Usage.InputTokens,
+		ev.Usage.OutputTokens,
+		ev.Usage.CacheReadTokens,
+		ev.Usage.CacheWriteTokens,
+		ev.Usage.EstimatedCostUSD,
+		provider,
+		"",
+	)
 
 	if ev.Source == "" {
 		id := fmt.Sprintf("assistant:%s:%s", ev.TurnID, ev.MessageID)

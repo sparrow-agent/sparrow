@@ -28,6 +28,11 @@ type globalSubscriber struct {
 	fn func(GlobalEvent)
 }
 
+type queuedEvent struct {
+	session *SessionEvent
+	global  *GlobalEvent
+}
+
 // SessionManager orchestrates multiple concurrent agent sessions across projects,
 // mediating lifecycle, event reduction, approvals, conflict checks, and idle reaping.
 type SessionManager struct {
@@ -55,6 +60,8 @@ type SessionManager struct {
 	closed          bool
 	pinnedSessionID string
 	sessions        map[string]*managedSession
+	deleting        map[string]bool
+	sessionGen      map[string]uint64
 	nextSubID       uint64
 	subs            map[string][]sessionSubscriber
 	globalSubs      []globalSubscriber
@@ -65,9 +72,9 @@ type managedSession struct {
 	id     string
 	sess   sessionHandle
 	broker *approvalBroker
-	unsub  func()
 
 	mu            sync.Mutex
+	unsub         func()
 	closed        bool
 	title         string
 	cwd           string
@@ -87,6 +94,11 @@ type managedSession struct {
 	runCancel     context.CancelFunc
 	runDone       chan struct{}
 	reducer       *timeline.Reducer
+
+	// Ordered per-session event queue ensuring Patch/Status/Global events are
+	// delivered strictly in the order produced under ms.mu.
+	dispatching bool
+	eventQ      []queuedEvent
 }
 
 // NewManager creates and starts a SessionManager. opts.SessionStore must be non-nil.
@@ -135,6 +147,8 @@ func NewManager(opts Options) (*SessionManager, error) {
 		baseCancel:       baseCancel,
 		stopCh:           make(chan struct{}),
 		sessions:         make(map[string]*managedSession),
+		deleting:         make(map[string]bool),
+		sessionGen:       make(map[string]uint64),
 		subs:             make(map[string][]sessionSubscriber),
 	}
 
@@ -227,19 +241,25 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 		reducer:       reducer,
 	}
 
+	// Subscribe BEFORE publishing ms to m.sessions so no concurrent Send/Close/Delete
+	// can miss events or race on ms.unsub.
+	unsub := sess.Subscribe(ms.handleAgentEvent)
+	ms.mu.Lock()
+	ms.unsub = unsub
+	ms.mu.Unlock()
+
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		_ = sess.Close()
+		ms.closeHandle()
 		return nil, agent.ErrSessionClosed
 	}
 	m.sessions[ms.id] = ms
 	m.mu.Unlock()
 
-	ms.unsub = sess.Subscribe(ms.handleAgentEvent)
 	snap := ms.snapshot()
 	st := snap.Status
-	m.emitGlobal(GlobalEvent{SessionID: ms.id, Status: &st, ListDirty: true})
+	ms.enqueueAndFlush(nil, []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: true}})
 	return snap, nil
 }
 
@@ -252,11 +272,21 @@ func (m *SessionManager) OpenSession(ctx context.Context, sessionID string, opts
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if m.isClosed() {
+
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
 		return nil, agent.ErrSessionClosed
 	}
+	if m.deleting[sessionID] {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("%w: %s", session.ErrSessionNotFound, sessionID)
+	}
+	existing := m.sessions[sessionID]
+	gen := m.sessionGen[sessionID]
+	m.mu.RUnlock()
 
-	if existing := m.getSession(sessionID); existing != nil {
+	if existing != nil {
 		existing.touch(m.clock())
 		return existing.snapshot(), nil
 	}
@@ -272,6 +302,11 @@ func (m *SessionManager) OpenSession(ctx context.Context, sessionID string, opts
 		ms.closeHandle()
 		return nil, agent.ErrSessionClosed
 	}
+	if m.deleting[sessionID] || m.sessionGen[sessionID] != gen {
+		m.mu.Unlock()
+		ms.closeHandle()
+		return nil, fmt.Errorf("%w: %s", session.ErrSessionNotFound, sessionID)
+	}
 	if winner, exists := m.sessions[sessionID]; exists {
 		m.mu.Unlock()
 		ms.closeHandle()
@@ -281,9 +316,8 @@ func (m *SessionManager) OpenSession(ctx context.Context, sessionID string, opts
 	m.sessions[sessionID] = ms
 	m.mu.Unlock()
 
-	ms.unsub = ms.sess.Subscribe(ms.handleAgentEvent)
 	st := snap.Status
-	m.emitGlobal(GlobalEvent{SessionID: sessionID, Status: &st})
+	ms.enqueueAndFlush(nil, []GlobalEvent{{SessionID: sessionID, Status: &st}})
 	return snap, nil
 }
 
@@ -358,6 +392,13 @@ func (m *SessionManager) loadSession(ctx context.Context, sessionID string, opts
 		stamp:         stamp,
 		reducer:       reducer,
 	}
+
+	// Subscribe BEFORE returning ms so callers can safely publish it into m.sessions.
+	unsub := sess.Subscribe(ms.handleAgentEvent)
+	ms.mu.Lock()
+	ms.unsub = unsub
+	ms.mu.Unlock()
+
 	return ms, ms.snapshot(), nil
 }
 
@@ -424,27 +465,7 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 		return err
 	}
 	if conflictsBeforeSend(baseStamp, currentStamp) {
-		ms.mu.Lock()
-		ms.hasConflict = true
-		ms.runInFlight = false
-		st := ms.statusLocked()
-		ms.mu.Unlock()
-
-		m.emitSession(SessionEvent{
-			SessionID: sessionID,
-			Kind:      SessionEventConflict,
-			Message:   externalConflictMessage,
-		})
-		m.emitSession(SessionEvent{
-			SessionID: sessionID,
-			Kind:      SessionEventStatus,
-			Status:    &st,
-		})
-		m.emitGlobal(GlobalEvent{
-			SessionID: sessionID,
-			Status:    &st,
-			ListDirty: true,
-		})
+		ms.markConflictAndClear(false, false)
 		return ErrExternalConflict
 	}
 
@@ -457,10 +478,21 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	runCtx, runCancel := context.WithCancel(m.baseCtx)
 	runDone := make(chan struct{})
 
+	// Acquire m.mu before ms.mu so bgWG.Add is strictly serialized with Close's
+	// m.closed = true transition and cannot race with bgWG.Wait.
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		releaseBusy()
+		runCancel()
+		close(runDone)
+		return agent.ErrSessionClosed
+	}
 	ms.mu.Lock()
 	if ms.closed {
 		ms.runInFlight = false
 		ms.mu.Unlock()
+		m.mu.Unlock()
 		runCancel()
 		close(runDone)
 		return agent.ErrSessionClosed
@@ -483,28 +515,40 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	}
 	ms.hasSentMsg = true
 	st := ms.statusLocked()
-	ms.mu.Unlock()
 
-	m.emitSession(SessionEvent{SessionID: sessionID, Kind: SessionEventPatch, Patch: &userPatch})
-	m.emitSession(SessionEvent{SessionID: sessionID, Kind: SessionEventStatus, Status: &st})
-	m.emitGlobal(GlobalEvent{SessionID: sessionID, Status: &st})
-
+	m.bgWG.Add(1)
 	if autoTitle != "" {
 		m.bgWG.Add(1)
+	}
+	ms.mu.Unlock()
+	m.mu.Unlock()
+
+	ms.enqueueAndFlush(
+		[]SessionEvent{
+			{SessionID: sessionID, Kind: SessionEventPatch, Patch: &userPatch},
+			{SessionID: sessionID, Kind: SessionEventStatus, Status: &st},
+		},
+		[]GlobalEvent{{SessionID: sessionID, Status: &st}},
+	)
+
+	if autoTitle != "" {
 		go func(id, title string) {
 			defer m.bgWG.Done()
 			if err := session.UpdateTitle(m.store, id, title); err == nil {
-				m.emitGlobal(GlobalEvent{SessionID: id, ListDirty: true})
+				ms.enqueueAndFlush(nil, []GlobalEvent{{SessionID: id, ListDirty: true}})
 			}
 		}(sessionID, autoTitle)
 	}
 
-	m.bgWG.Add(1)
 	go func() {
 		defer m.bgWG.Done()
 		defer close(runDone)
 		defer runCancel()
 
+		if err := runCtx.Err(); err != nil {
+			ms.finishRun(err)
+			return
+		}
 		_, runErr := ms.sess.StreamContent(runCtx, parts, nil)
 		ms.finishRun(runErr)
 	}()
@@ -537,14 +581,13 @@ func (ms *managedSession) finishRun(runErr error) {
 
 	sessLeaf := ms.sess.LeafID()
 
-	for i := range fallbackPatches {
-		p := fallbackPatches[i]
-		ms.mgr.emitSession(SessionEvent{SessionID: ms.id, Kind: SessionEventPatch, Patch: &p})
-	}
-
 	// Post-run optimistic conflict check.
 	postStamp, stampErr := readStoreStamp(ms.mgr.store, ms.id, sessLeaf)
-	var conflictPatch *timeline.Patch
+	var sessEvents []SessionEvent
+	for i := range fallbackPatches {
+		p := fallbackPatches[i]
+		sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventPatch, Patch: &p})
+	}
 	detectedConflict := false
 
 	ms.mu.Lock()
@@ -554,7 +597,7 @@ func (ms *managedSession) finishRun(runErr error) {
 			ms.hasConflict = true
 			detectedConflict = true
 			p := ms.reducer.AppendNotice(timeline.NoticeWarning, timeline.NoticeConflict, "检测到外部修改冲突", externalConflictMessage)
-			conflictPatch = &p
+			sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventPatch, Patch: &p})
 		}
 	}
 	ms.state = StateIdle
@@ -565,18 +608,15 @@ func (ms *managedSession) finishRun(runErr error) {
 	st := ms.statusLocked()
 	ms.mu.Unlock()
 
-	if conflictPatch != nil {
-		ms.mgr.emitSession(SessionEvent{SessionID: ms.id, Kind: SessionEventPatch, Patch: conflictPatch})
-	}
 	if detectedConflict {
-		ms.mgr.emitSession(SessionEvent{
+		sessEvents = append(sessEvents, SessionEvent{
 			SessionID: ms.id,
 			Kind:      SessionEventConflict,
 			Message:   externalConflictMessage,
 		})
 	}
-	ms.mgr.emitSession(SessionEvent{SessionID: ms.id, Kind: SessionEventStatus, Status: &st})
-	ms.mgr.emitGlobal(GlobalEvent{SessionID: ms.id, Status: &st, ListDirty: detectedConflict})
+	sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventStatus, Status: &st})
+	ms.enqueueAndFlush(sessEvents, []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: detectedConflict}})
 }
 
 // Steer enqueues a steering message into an active run.
@@ -645,15 +685,23 @@ func (m *SessionManager) enqueue(ctx context.Context, sessionID string, req Send
 	patch := ms.reducer.AppendUserMessage(req.Text, imgRefs, kind)
 	ms.mu.Unlock()
 
-	m.emitSession(SessionEvent{SessionID: sessionID, Kind: SessionEventPatch, Patch: &patch})
+	ms.enqueueAndFlush([]SessionEvent{{SessionID: sessionID, Kind: SessionEventPatch, Patch: &patch}}, nil)
 	return nil
 }
 
-// Abort cancels the active run and any pending approvals for sessionID.
+// Abort cancels the active run (including a run that has been announced as
+// StateRunning before its StreamContent goroutine enters the SDK) and any
+// pending approvals for sessionID.
 func (m *SessionManager) Abort(sessionID string) error {
 	ms := m.getSession(sessionID)
 	if ms == nil {
 		return ErrSessionNotOpen
+	}
+	ms.mu.Lock()
+	cancel := ms.runCancel
+	ms.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 	ms.sess.Abort()
 	ms.broker.CancelAll()
@@ -669,8 +717,8 @@ func (m *SessionManager) ResolveApproval(sessionID, approvalID string, dec agent
 	return ms.broker.Resolve(approvalID, dec)
 }
 
-// SetModel switches the active model for an idle session and refreshes the
-// store baseline so subsequent sends do not raise false conflict warnings.
+// SetModel switches the active model for an idle session after verifying the
+// persisted session has not diverged externally.
 func (m *SessionManager) SetModel(ctx context.Context, sessionID, model string, opts ...agent.SetModelOption) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -682,39 +730,25 @@ func (m *SessionManager) SetModel(ctx context.Context, sessionID, model string, 
 	if ms == nil {
 		return ErrSessionNotOpen
 	}
-	if err := ms.beginIdleOp(false); err != nil {
+	preStamp, err := ms.beginIdleWriteOp(false)
+	if err != nil {
 		return err
 	}
 
-	err := ms.sess.SetModel(model, opts...)
-	var stamp storeStamp
-	var stampErr error
-	if err == nil {
-		stamp, stampErr = readStoreStamp(m.store, sessionID, ms.sess.LeafID())
-	}
+	opErr := ms.sess.SetModel(model, opts...)
+	sessLeaf := ms.sess.LeafID()
+	postStamp, stampErr := readStoreStamp(m.store, sessionID, sessLeaf)
 
-	ms.mu.Lock()
-	ms.opInFlight = false
-	if err == nil {
+	ms.finishIdleWriteOp(preStamp, sessLeaf, postStamp, stampErr, opErr, func() {
 		ms.model = ms.sess.Model()
 		ms.provider = ms.sess.Provider()
 		ms.thinkingLevel = ms.sess.ThinkingLevel()
-		if stampErr == nil {
-			ms.stamp = stamp
-		}
-		ms.lastActiveAt = m.clock()
-	}
-	st := ms.statusLocked()
-	ms.mu.Unlock()
-
-	if err == nil {
-		m.emitSession(SessionEvent{SessionID: sessionID, Kind: SessionEventStatus, Status: &st})
-		m.emitGlobal(GlobalEvent{SessionID: sessionID, Status: &st})
-	}
-	return err
+	}, false)
+	return opErr
 }
 
-// SetThinkingLevel updates the reasoning effort level for an idle session.
+// SetThinkingLevel updates the reasoning effort level for an idle session after
+// verifying the persisted session has not diverged externally.
 func (m *SessionManager) SetThinkingLevel(ctx context.Context, sessionID, level string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -726,37 +760,23 @@ func (m *SessionManager) SetThinkingLevel(ctx context.Context, sessionID, level 
 	if ms == nil {
 		return ErrSessionNotOpen
 	}
-	if err := ms.beginIdleOp(false); err != nil {
+	preStamp, err := ms.beginIdleWriteOp(false)
+	if err != nil {
 		return err
 	}
 
-	err := ms.sess.SetThinkingLevel(level)
-	var stamp storeStamp
-	var stampErr error
-	if err == nil {
-		stamp, stampErr = readStoreStamp(m.store, sessionID, ms.sess.LeafID())
-	}
+	opErr := ms.sess.SetThinkingLevel(level)
+	sessLeaf := ms.sess.LeafID()
+	postStamp, stampErr := readStoreStamp(m.store, sessionID, sessLeaf)
 
-	ms.mu.Lock()
-	ms.opInFlight = false
-	if err == nil {
+	ms.finishIdleWriteOp(preStamp, sessLeaf, postStamp, stampErr, opErr, func() {
 		ms.thinkingLevel = ms.sess.ThinkingLevel()
-		if stampErr == nil {
-			ms.stamp = stamp
-		}
-		ms.lastActiveAt = m.clock()
-	}
-	st := ms.statusLocked()
-	ms.mu.Unlock()
-
-	if err == nil {
-		m.emitSession(SessionEvent{SessionID: sessionID, Kind: SessionEventStatus, Status: &st})
-		m.emitGlobal(GlobalEvent{SessionID: sessionID, Status: &st})
-	}
-	return err
+	}, false)
+	return opErr
 }
 
-// Compact manually compacts context on an idle session.
+// Compact manually compacts context on an idle session after verifying the
+// persisted session has not diverged externally.
 func (m *SessionManager) Compact(ctx context.Context, sessionID, instructions string) (*agent.CompactionResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -768,36 +788,29 @@ func (m *SessionManager) Compact(ctx context.Context, sessionID, instructions st
 	if ms == nil {
 		return nil, ErrSessionNotOpen
 	}
-	if err := ms.beginIdleOp(true); err != nil {
+	preStamp, err := ms.beginIdleWriteOp(true)
+	if err != nil {
 		return nil, err
 	}
 
 	ms.mu.Lock()
 	startSt := ms.statusLocked()
 	ms.mu.Unlock()
-	m.emitSession(SessionEvent{SessionID: sessionID, Kind: SessionEventStatus, Status: &startSt})
-	m.emitGlobal(GlobalEvent{SessionID: sessionID, Status: &startSt})
+	ms.enqueueAndFlush(
+		[]SessionEvent{{SessionID: sessionID, Kind: SessionEventStatus, Status: &startSt}},
+		[]GlobalEvent{{SessionID: sessionID, Status: &startSt}},
+	)
 
 	var cOpts []agent.CompactOption
 	if strings.TrimSpace(instructions) != "" {
 		cOpts = append(cOpts, agent.WithCompactInstructions(instructions))
 	}
-	res, err := ms.sess.Compact(ctx, cOpts...)
-	stamp, stampErr := readStoreStamp(m.store, sessionID, ms.sess.LeafID())
+	res, opErr := ms.sess.Compact(ctx, cOpts...)
+	sessLeaf := ms.sess.LeafID()
+	postStamp, stampErr := readStoreStamp(m.store, sessionID, sessLeaf)
 
-	ms.mu.Lock()
-	ms.opInFlight = false
-	ms.state = StateIdle
-	if stampErr == nil {
-		ms.stamp = stamp
-	}
-	ms.lastActiveAt = m.clock()
-	endSt := ms.statusLocked()
-	ms.mu.Unlock()
-
-	m.emitSession(SessionEvent{SessionID: sessionID, Kind: SessionEventStatus, Status: &endSt})
-	m.emitGlobal(GlobalEvent{SessionID: sessionID, Status: &endSt})
-	return res, err
+	ms.finishIdleWriteOp(preStamp, sessLeaf, postStamp, stampErr, opErr, nil, true)
+	return res, opErr
 }
 
 // ReloadSession closes the existing in-memory handle (if idle), clears any
@@ -809,11 +822,16 @@ func (m *SessionManager) ReloadSession(ctx context.Context, sessionID string) (*
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if m.isClosed() {
-		return nil, agent.ErrSessionClosed
-	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, agent.ErrSessionClosed
+	}
+	if m.deleting[sessionID] {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", session.ErrSessionNotFound, sessionID)
+	}
 	old, exists := m.sessions[sessionID]
 	if exists {
 		old.mu.Lock()
@@ -826,6 +844,8 @@ func (m *SessionManager) ReloadSession(ctx context.Context, sessionID string) (*
 		delete(m.sessions, sessionID)
 		old.mu.Unlock()
 	}
+	m.sessionGen[sessionID]++
+	gen := m.sessionGen[sessionID]
 	m.mu.Unlock()
 
 	if old != nil {
@@ -843,6 +863,11 @@ func (m *SessionManager) ReloadSession(ctx context.Context, sessionID string) (*
 		ms.closeHandle()
 		return nil, agent.ErrSessionClosed
 	}
+	if m.deleting[sessionID] || m.sessionGen[sessionID] != gen {
+		m.mu.Unlock()
+		ms.closeHandle()
+		return nil, fmt.Errorf("%w: %s", session.ErrSessionNotFound, sessionID)
+	}
 	if winner, ok := m.sessions[sessionID]; ok {
 		m.mu.Unlock()
 		ms.closeHandle()
@@ -851,16 +876,19 @@ func (m *SessionManager) ReloadSession(ctx context.Context, sessionID string) (*
 	m.sessions[sessionID] = ms
 	m.mu.Unlock()
 
-	ms.unsub = ms.sess.Subscribe(ms.handleAgentEvent)
 	st := snap.Status
-	m.emitSession(SessionEvent{SessionID: sessionID, Kind: SessionEventReloaded, Snapshot: snap})
-	m.emitSession(SessionEvent{SessionID: sessionID, Kind: SessionEventStatus, Status: &st})
-	m.emitGlobal(GlobalEvent{SessionID: sessionID, Status: &st, ListDirty: true})
+	ms.enqueueAndFlush(
+		[]SessionEvent{
+			{SessionID: sessionID, Kind: SessionEventReloaded, Snapshot: snap},
+			{SessionID: sessionID, Kind: SessionEventStatus, Status: &st},
+		},
+		[]GlobalEvent{{SessionID: sessionID, Status: &st, ListDirty: true}},
+	)
 	return snap, nil
 }
 
 // DeleteSession closes an idle session handle (if loaded) and deletes it from
-// session.Store. Returns agent.ErrSessionBusy if a run or compaction is active.
+// session.Store while blocking concurrent Open/Reload for the same session ID.
 func (m *SessionManager) DeleteSession(ctx context.Context, sessionID string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -870,6 +898,10 @@ func (m *SessionManager) DeleteSession(ctx context.Context, sessionID string) er
 	}
 
 	m.mu.Lock()
+	if m.deleting[sessionID] {
+		m.mu.Unlock()
+		return agent.ErrSessionBusy
+	}
 	old, exists := m.sessions[sessionID]
 	if exists {
 		old.mu.Lock()
@@ -882,7 +914,15 @@ func (m *SessionManager) DeleteSession(ctx context.Context, sessionID string) er
 		delete(m.sessions, sessionID)
 		old.mu.Unlock()
 	}
+	m.deleting[sessionID] = true
+	m.sessionGen[sessionID]++
 	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		delete(m.deleting, sessionID)
+		m.mu.Unlock()
+	}()
 
 	if old != nil {
 		old.closeHandle()
@@ -1066,20 +1106,20 @@ func (ms *managedSession) handleAgentEvent(ev agent.Event) {
 		statusChanged = true
 	}
 
-	var st SessionStatus
+	sessEvents := make([]SessionEvent, 0, len(patches)+1)
+	for i := range patches {
+		p := patches[i]
+		sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventPatch, Patch: &p})
+	}
+	var globalEvents []GlobalEvent
 	if statusChanged {
-		st = ms.statusLocked()
+		st := ms.statusLocked()
+		sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventStatus, Status: &st})
+		globalEvents = []GlobalEvent{{SessionID: ms.id, Status: &st}}
 	}
 	ms.mu.Unlock()
 
-	for i := range patches {
-		p := patches[i]
-		ms.mgr.emitSession(SessionEvent{SessionID: ms.id, Kind: SessionEventPatch, Patch: &p})
-	}
-	if statusChanged {
-		ms.mgr.emitSession(SessionEvent{SessionID: ms.id, Kind: SessionEventStatus, Status: &st})
-		ms.mgr.emitGlobal(GlobalEvent{SessionID: ms.id, Status: &st})
-	}
+	ms.enqueueAndFlush(sessEvents, globalEvents)
 }
 
 func (ms *managedSession) onPendingApprovalChange(pendingCount int) {
@@ -1096,24 +1136,164 @@ func (ms *managedSession) onPendingApprovalChange(pendingCount int) {
 	st := ms.statusLocked()
 	ms.mu.Unlock()
 
-	ms.mgr.emitSession(SessionEvent{SessionID: ms.id, Kind: SessionEventStatus, Status: &st})
-	ms.mgr.emitGlobal(GlobalEvent{SessionID: ms.id, Status: &st})
+	ms.enqueueAndFlush(
+		[]SessionEvent{{SessionID: ms.id, Kind: SessionEventStatus, Status: &st}},
+		[]GlobalEvent{{SessionID: ms.id, Status: &st}},
+	)
 }
 
-func (ms *managedSession) beginIdleOp(compacting bool) error {
+func (ms *managedSession) beginIdleWriteOp(compacting bool) (storeStamp, error) {
 	ms.mu.Lock()
-	defer ms.mu.Unlock()
 	if ms.closed {
-		return agent.ErrSessionClosed
+		ms.mu.Unlock()
+		return storeStamp{}, agent.ErrSessionClosed
 	}
 	if ms.state != StateIdle || ms.runInFlight || ms.opInFlight {
-		return agent.ErrSessionBusy
+		ms.mu.Unlock()
+		return storeStamp{}, agent.ErrSessionBusy
+	}
+	if ms.hasConflict {
+		ms.mu.Unlock()
+		return storeStamp{}, ErrExternalConflict
 	}
 	ms.opInFlight = true
+	baseStamp := ms.stamp
 	if compacting {
 		ms.state = StateCompacting
 	}
-	return nil
+	ms.mu.Unlock()
+
+	sessLeaf := ms.sess.LeafID()
+	currentStamp, err := readStoreStamp(ms.mgr.store, ms.id, sessLeaf)
+	if err != nil {
+		ms.mu.Lock()
+		ms.opInFlight = false
+		if compacting {
+			ms.state = StateIdle
+		}
+		ms.mu.Unlock()
+		return storeStamp{}, err
+	}
+	if conflictsBeforeSend(baseStamp, currentStamp) {
+		ms.markConflictAndClear(true, compacting)
+		return storeStamp{}, ErrExternalConflict
+	}
+	return currentStamp, nil
+}
+
+func (ms *managedSession) finishIdleWriteOp(
+	preStamp storeStamp,
+	sessLeaf string,
+	postStamp storeStamp,
+	stampErr error,
+	opErr error,
+	onSuccess func(),
+	alwaysEmitStatus bool,
+) {
+	var sessEvents []SessionEvent
+	detectedConflict := false
+
+	ms.mu.Lock()
+	ms.opInFlight = false
+	ms.state = StateIdle
+	if opErr == nil && onSuccess != nil {
+		onSuccess()
+	}
+	if stampErr == nil {
+		ms.stamp = postStamp
+		if conflictsAfterRun(preStamp, sessLeaf, postStamp) && !ms.hasConflict {
+			ms.hasConflict = true
+			detectedConflict = true
+			p := ms.reducer.AppendNotice(timeline.NoticeWarning, timeline.NoticeConflict, "检测到外部修改冲突", externalConflictMessage)
+			sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventPatch, Patch: &p})
+		}
+	}
+	if opErr == nil {
+		ms.lastActiveAt = ms.mgr.clock()
+	}
+	st := ms.statusLocked()
+	ms.mu.Unlock()
+
+	if detectedConflict {
+		sessEvents = append(sessEvents, SessionEvent{
+			SessionID: ms.id,
+			Kind:      SessionEventConflict,
+			Message:   externalConflictMessage,
+		})
+	}
+	var globalEvents []GlobalEvent
+	if opErr == nil || alwaysEmitStatus || detectedConflict {
+		sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventStatus, Status: &st})
+		globalEvents = []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: detectedConflict}}
+	}
+	if len(sessEvents) > 0 || len(globalEvents) > 0 {
+		ms.enqueueAndFlush(sessEvents, globalEvents)
+	}
+}
+
+func (ms *managedSession) markConflictAndClear(isIdleOp, compacting bool) {
+	ms.mu.Lock()
+	ms.hasConflict = true
+	if isIdleOp {
+		ms.opInFlight = false
+		if compacting {
+			ms.state = StateIdle
+		}
+	} else {
+		ms.runInFlight = false
+	}
+	st := ms.statusLocked()
+	ms.mu.Unlock()
+
+	ms.enqueueAndFlush(
+		[]SessionEvent{
+			{SessionID: ms.id, Kind: SessionEventConflict, Message: externalConflictMessage},
+			{SessionID: ms.id, Kind: SessionEventStatus, Status: &st},
+		},
+		[]GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: true}},
+	)
+}
+
+func (ms *managedSession) enqueueAndFlush(sessEvents []SessionEvent, globalEvents []GlobalEvent) {
+	if len(sessEvents) == 0 && len(globalEvents) == 0 {
+		return
+	}
+	ms.mu.Lock()
+	for i := range sessEvents {
+		ev := sessEvents[i]
+		ms.eventQ = append(ms.eventQ, queuedEvent{session: &ev})
+	}
+	for i := range globalEvents {
+		ev := globalEvents[i]
+		ms.eventQ = append(ms.eventQ, queuedEvent{global: &ev})
+	}
+	if ms.dispatching {
+		ms.mu.Unlock()
+		return
+	}
+	ms.dispatching = true
+	ms.mu.Unlock()
+
+	for {
+		ms.mu.Lock()
+		if len(ms.eventQ) == 0 {
+			ms.dispatching = false
+			ms.mu.Unlock()
+			return
+		}
+		batch := ms.eventQ
+		ms.eventQ = nil
+		ms.mu.Unlock()
+
+		for _, q := range batch {
+			if q.session != nil {
+				ms.mgr.emitSession(*q.session)
+			}
+			if q.global != nil {
+				ms.mgr.emitGlobal(*q.global)
+			}
+		}
+	}
 }
 
 func (ms *managedSession) touch(now time.Time) {

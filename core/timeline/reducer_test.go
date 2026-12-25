@@ -485,3 +485,59 @@ func TestFromTranscriptLosslessReplay(t *testing.T) {
 		t.Fatalf("expected anthropic context used 440, got %d", snap.Usage.ContextUsedTokens)
 	}
 }
+
+func TestMixedProviderCacheHitRatioLiveAndReplay(t *testing.T) {
+	// Order 1: Anthropic (input=100, read=100 -> prompt=200), then OpenAI (input=100, read=50 -> prompt=100).
+	// Total read=150 / total prompt=300 => 0.5 regardless of provider order.
+	r1 := NewReducer(fixedClock(time.Unix(0, 0)))
+	r1.Apply(agent.UsageEvent{Provider: "anthropic", Usage: agent.Usage{InputTokens: 100, CacheReadTokens: 100}})
+	r1.Apply(agent.UsageEvent{Provider: "openai", Usage: agent.Usage{InputTokens: 100, CacheReadTokens: 50}})
+	u1 := r1.Snapshot().Usage
+	if !u1.HasCacheActivity || u1.TotalPromptTokens != 300 || math.Abs(u1.CacheHitRatio-0.5) > 1e-9 {
+		t.Fatalf("anthropic->openai cache ratio mismatch: %+v", u1)
+	}
+
+	// Order 2: OpenAI then Anthropic (with CacheWriteTokens > 0) must still give 150 / 350.
+	r2 := NewReducer(fixedClock(time.Unix(0, 0)))
+	r2.Apply(agent.UsageEvent{Provider: "openai", Usage: agent.Usage{InputTokens: 100, CacheReadTokens: 50}})
+	r2.Apply(agent.UsageEvent{Provider: "anthropic", Usage: agent.Usage{InputTokens: 100, CacheReadTokens: 100, CacheWriteTokens: 50}})
+	u2 := r2.Snapshot().Usage
+	want := 150.0 / 350.0
+	if !u2.HasCacheActivity || u2.TotalPromptTokens != 350 || math.Abs(u2.CacheHitRatio-want) > 1e-9 {
+		t.Fatalf("openai->anthropic cache ratio mismatch: got %+v want %v", u2, want)
+	}
+
+	// Replay matches live order 1.
+	tr := &session.Transcript{
+		Entries: []session.Entry{
+			{
+				ID:   "a1",
+				Type: session.EntryTypeMessage,
+				Message: &session.Message{
+					Role:     session.RoleAssistant,
+					Provider: "anthropic",
+					API:      "anthropic",
+					Usage:    &session.MessageUsage{InputTokens: 100, CacheReadTokens: 100},
+				},
+			},
+			{
+				ID:       "a2",
+				ParentID: "a1",
+				Type:     session.EntryTypeMessage,
+				Message: &session.Message{
+					Role:     session.RoleAssistant,
+					Provider: "openai",
+					API:      "openai",
+					Usage:    &session.MessageUsage{InputTokens: 100, CacheReadTokens: 50},
+				},
+			},
+		},
+	}
+	replayed, err := FromTranscript(tr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayed.Usage.TotalPromptTokens != u1.TotalPromptTokens || math.Abs(replayed.Usage.CacheHitRatio-u1.CacheHitRatio) > 1e-9 {
+		t.Fatalf("replay mixed-provider mismatch: replay=%+v live=%+v", replayed.Usage, u1)
+	}
+}

@@ -49,6 +49,51 @@ func TestRegistryPersistenceAndCorruptedJSON(t *testing.T) {
 	if _, err := NewService(store, badPath); err == nil {
 		t.Fatal("expected error for corrupted registry JSON")
 	}
+
+	// Failed save must not leave the project in memory.
+	blockerFile := filepath.Join(tmp, "not-a-dir")
+	if err := os.WriteFile(blockerFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	failPath := filepath.Join(blockerFile, "desktop-projects.json")
+	svcFail, err := NewService(store, "")
+	if err != nil {
+		t.Fatalf("NewService failPath: %v", err)
+	}
+	svcFail.registry.path = failPath
+	if err := svcFail.RegisterProject(projDir); err == nil {
+		t.Fatal("expected error when registry path parent is a file")
+	}
+	afterFail, err := svcFail.List(context.Background())
+	if err != nil {
+		t.Fatalf("List after failed register: %v", err)
+	}
+	if len(afterFail) != 0 {
+		t.Fatalf("failed registration must not appear in List, got %+v", afterFail)
+	}
+	// Switching to a valid registry path and saving another dir must not persist the failed entry.
+	goodPath := filepath.Join(tmp, "good-projects.json")
+	otherDir := filepath.Join(tmp, "repo-b")
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svcFail.registry.mu.Lock()
+	svcFail.registry.path = goodPath
+	svcFail.registry.mu.Unlock()
+	if err := svcFail.RegisterProject(otherDir); err != nil {
+		t.Fatalf("RegisterProject otherDir: %v", err)
+	}
+	reloadedGood, err := NewService(store, goodPath)
+	if err != nil {
+		t.Fatalf("reload goodPath: %v", err)
+	}
+	goodGroups, err := reloadedGood.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(goodGroups) != 1 || goodGroups[0].Cwd != otherDir {
+		t.Fatalf("failed entry leaked into persisted registry: %+v", goodGroups)
+	}
 }
 
 func TestListGroupingOrderingAndMissingDir(t *testing.T) {

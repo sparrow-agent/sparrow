@@ -16,6 +16,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow-agent/trust"
+	"github.com/sparrow-agent/sparrow/core/timeline"
 )
 
 type fakeSession struct {
@@ -908,5 +909,317 @@ func TestRealSDKSmoke(t *testing.T) {
 	var missErr *session.MissingCwdError
 	if !errors.As(err, &missErr) {
 		t.Fatalf("expected MissingCwdError, got %v", err)
+	}
+}
+
+func TestAbortImmediatelyInRunningCallbackCancelsLaunch(t *testing.T) {
+	store := session.NewMemoryStore()
+	streamCalled := atomic.Bool{}
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, func(fs *fakeSession) {
+		fs.streamHook = func(ctx context.Context, _ *fakeSession, _ []agent.ContentPart) (string, error) {
+			streamCalled.Store(true)
+			return "should not run", nil
+		}
+	})
+
+	snap, err := m.CreateSession(context.Background(), CreateOptions{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := snap.SessionID
+
+	idleCh := make(chan SessionStatus, 8)
+	abortedOnce := atomic.Bool{}
+	m.Subscribe(sid, func(ev SessionEvent) {
+		if ev.Kind == SessionEventStatus && ev.Status != nil {
+			if ev.Status.State == StateRunning && abortedOnce.CompareAndSwap(false, true) {
+				_ = m.Abort(sid)
+			}
+			if ev.Status.State == StateIdle {
+				idleCh <- *ev.Status
+			}
+		}
+	})
+
+	if err := m.Send(context.Background(), sid, SendRequest{Text: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	waitForStatus(t, idleCh, StateIdle)
+
+	if streamCalled.Load() {
+		t.Fatal("expected StreamContent not to execute after immediate Abort in StateRunning callback")
+	}
+}
+
+func TestIdleWriteOpsDetectExternalConflict(t *testing.T) {
+	for _, opName := range []string{"SetModel", "SetThinkingLevel", "Compact"} {
+		t.Run(opName, func(t *testing.T) {
+			store := session.NewMemoryStore()
+			m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
+
+			snap, err := m.CreateSession(context.Background(), CreateOptions{Cwd: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid := snap.SessionID
+
+			// External CLI appends entry before the idle write op.
+			tr, _ := store.Get(sid)
+			if _, err := store.Append(sid, session.Entry{
+				ID:        "cli-before-" + opName,
+				ParentID:  tr.LeafID,
+				Timestamp: time.Now().UTC(),
+				Type:      session.EntryTypeMessage,
+				Message:   &session.Message{Role: session.RoleUser, Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "cli"}}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			switch opName {
+			case "SetModel":
+				err = m.SetModel(context.Background(), sid, "claude-opus")
+			case "SetThinkingLevel":
+				err = m.SetThinkingLevel(context.Background(), sid, "high")
+			case "Compact":
+				_, err = m.Compact(context.Background(), sid, "")
+			}
+			if !errors.Is(err, ErrExternalConflict) {
+				t.Fatalf("%s: expected ErrExternalConflict, got %v", opName, err)
+			}
+			if err := m.Send(context.Background(), sid, SendRequest{Text: "after"}); !errors.Is(err, ErrExternalConflict) {
+				t.Fatalf("Send after conflicted %s: expected ErrExternalConflict, got %v", opName, err)
+			}
+		})
+	}
+}
+
+func TestSubscribeBeforePublishAndCloseRace(t *testing.T) {
+	store := session.NewMemoryStore()
+	subEntered := make(chan struct{})
+	releaseSub := make(chan struct{})
+
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
+	m.newHandleFunc = func(opts ...agent.Option) (sessionHandle, error) {
+		id := "sub-race"
+		cwd := t.TempDir()
+		_, err := store.Create(session.Header{Version: session.SchemaVersion, ID: id, Cwd: cwd, Model: "gpt-5"})
+		if err != nil {
+			return nil, err
+		}
+		return &blockingSubscribeFake{
+			fakeSession: newFakeSession(id, cwd, "gpt-5", "openai", "medium", store, trust.NewMemoryManager(), nil),
+			onSub: func() {
+				close(subEntered)
+				<-releaseSub
+			},
+		}, nil
+	}
+
+	createDone := make(chan error, 1)
+	go func() {
+		_, err := m.CreateSession(context.Background(), CreateOptions{Cwd: t.TempDir()})
+		createDone <- err
+	}()
+
+	<-subEntered
+	// While Subscribe is still running, session must NOT be visible in m.sessions.
+	if st := m.ActiveStatuses(); len(st) != 0 {
+		t.Fatalf("session published before Subscribe completed: %+v", st)
+	}
+	if err := m.Send(context.Background(), "sub-race", SendRequest{Text: "early"}); !errors.Is(err, ErrSessionNotOpen) {
+		t.Fatalf("expected ErrSessionNotOpen before Subscribe finished, got %v", err)
+	}
+
+	// Close while CreateSession is still subscribing; CreateSession must close the candidate cleanly.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- m.Close(context.Background())
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(releaseSub)
+
+	if err := <-createDone; !errors.Is(err, agent.ErrSessionClosed) {
+		t.Fatalf("expected ErrSessionClosed when Close wins, got %v", err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+type blockingSubscribeFake struct {
+	*fakeSession
+	onSub func()
+}
+
+func (b *blockingSubscribeFake) Subscribe(fn func(agent.Event)) func() {
+	if b.onSub != nil {
+		b.onSub()
+	}
+	return b.fakeSession.Subscribe(fn)
+}
+
+func TestDeleteMutuallyExcludedWithConcurrentOpen(t *testing.T) {
+	store := session.NewMemoryStore()
+	hdr, err := store.Create(session.Header{Version: session.SchemaVersion, ID: "del-race", Cwd: t.TempDir(), Model: "gpt-5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resumeEntered := make(chan struct{})
+	releaseResume := make(chan struct{})
+
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
+	m.resumeHandleFunc = func(_ context.Context, s session.Store, id string, _ ...agent.Option) (sessionHandle, error) {
+		close(resumeEntered)
+		<-releaseResume
+		tr, err := s.Get(id)
+		if err != nil {
+			return nil, err
+		}
+		return newFakeSession(id, tr.Header.Cwd, tr.Header.Model, "openai", "medium", s, trust.NewMemoryManager(), nil), nil
+	}
+
+	openErrCh := make(chan error, 1)
+	go func() {
+		_, err := m.OpenSession(context.Background(), hdr.ID, OpenOptions{})
+		openErrCh <- err
+	}()
+
+	<-resumeEntered
+	if err := m.DeleteSession(context.Background(), hdr.ID); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	close(releaseResume)
+
+	if err := <-openErrCh; !errors.Is(err, session.ErrSessionNotFound) {
+		t.Fatalf("expected concurrent Open during Delete to fail with ErrSessionNotFound, got %v", err)
+	}
+	if st := m.ActiveStatuses(); len(st) != 0 {
+		t.Fatalf("deleted session leaked into ActiveStatuses: %+v", st)
+	}
+}
+
+func TestCloseWaitsForSendRegisteredBackgroundWork(t *testing.T) {
+	store := session.NewMemoryStore()
+	statusBlocked := make(chan struct{})
+	releaseStatus := make(chan struct{})
+	streamEntered := make(chan struct{})
+	streamExited := atomic.Bool{}
+
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, func(fs *fakeSession) {
+		fs.streamHook = func(ctx context.Context, _ *fakeSession, _ []agent.ContentPart) (string, error) {
+			close(streamEntered)
+			<-ctx.Done()
+			time.Sleep(20 * time.Millisecond)
+			streamExited.Store(true)
+			return "", ctx.Err()
+		}
+	})
+
+	snap, err := m.CreateSession(context.Background(), CreateOptions{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := snap.SessionID
+	ms := m.getSession(sid)
+	blockedOnce := atomic.Bool{}
+	m.Subscribe(sid, func(ev SessionEvent) {
+		if ev.Kind == SessionEventStatus && ev.Status != nil && ev.Status.State == StateRunning && blockedOnce.CompareAndSwap(false, true) {
+			close(statusBlocked)
+			<-releaseStatus
+		}
+	})
+
+	sendDone := make(chan error, 1)
+	go func() {
+		sendDone <- m.Send(context.Background(), sid, SendRequest{Text: "auto titled"})
+	}()
+
+	<-statusBlocked
+	// Close runs while Send is still paused inside its status callback.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- m.Close(context.Background())
+	}()
+	time.Sleep(15 * time.Millisecond)
+	close(releaseStatus)
+
+	if err := <-sendDone; err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// Regardless of whether runCtx canceled before entering StreamContent or inside it,
+	// Close must not return while runInFlight is still true or after entering without exiting.
+	ms.mu.Lock()
+	stillInFlight := ms.runInFlight
+	ms.mu.Unlock()
+	if stillInFlight {
+		t.Fatal("expected runInFlight to be false once Close returned")
+	}
+	select {
+	case <-streamEntered:
+		if !streamExited.Load() {
+			t.Fatal("expected Close to wait for StreamContent to exit")
+		}
+	default:
+	}
+}
+
+func TestOrderedEventDeliveryUnderConcurrentEmit(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
+
+	snap, err := m.CreateSession(context.Background(), CreateOptions{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := snap.SessionID
+	ms := m.getSession(sid)
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	blockedOnce := atomic.Bool{}
+
+	var mu sync.Mutex
+	var ops []timeline.PatchOp
+	var texts []string
+	m.Subscribe(sid, func(ev SessionEvent) {
+		if ev.Kind != SessionEventPatch || ev.Patch == nil || ev.Patch.Item == nil {
+			return
+		}
+		if blockedOnce.CompareAndSwap(false, true) {
+			close(firstEntered)
+			<-releaseFirst
+		}
+		mu.Lock()
+		ops = append(ops, ev.Patch.Op)
+		if ev.Patch.Item.Assistant != nil {
+			texts = append(texts, ev.Patch.Item.Assistant.Text)
+		}
+		mu.Unlock()
+	})
+
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		ms.handleAgentEvent(agent.MessageDeltaEvent{TurnID: "t1", MessageID: "m1", Text: "a"})
+	}()
+
+	<-firstEntered
+	// While goroutine A is blocked emitting OpAppend, goroutine B produces OpUpdate + MessageEnd.
+	ms.handleAgentEvent(agent.MessageDeltaEvent{TurnID: "t1", MessageID: "m1", Text: "b"})
+	ms.handleAgentEvent(agent.MessageEndEvent{TurnID: "t1", MessageID: "m1", Text: "ab"})
+	close(releaseFirst)
+	<-doneA
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ops) != 3 || ops[0] != timeline.OpAppend || ops[1] != timeline.OpUpdate || ops[2] != timeline.OpUpdate {
+		t.Fatalf("expected strictly ordered [append update update], got %v", ops)
+	}
+	if len(texts) != 3 || texts[0] != "a" || texts[1] != "ab" || texts[2] != "ab" {
+		t.Fatalf("expected strictly ordered [a ab ab], got %v", texts)
 	}
 }

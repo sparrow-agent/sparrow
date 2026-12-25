@@ -123,22 +123,33 @@ func FromTranscript(tr *session.Transcript, res *session.BranchResolution) (Snap
 					}
 				}
 				if msg.Usage != nil {
-					usage.TotalInputTokens += msg.Usage.InputTokens
-					usage.TotalOutputTokens += msg.Usage.OutputTokens
-					usage.TotalCacheReadTokens += msg.Usage.CacheReadTokens
-					usage.TotalCacheWriteTokens += msg.Usage.CacheWriteTokens
-					usage.TotalCostUSD += msg.Usage.EstimatedCostUSD
-					if msg.Provider != "" {
-						lastProvider = msg.Provider
+					prov := msg.Provider
+					if prov != "" {
+						lastProvider = prov
+					} else {
+						prov = lastProvider
 					}
-					if msg.API != "" {
-						lastAPI = msg.API
+					api := msg.API
+					if api != "" {
+						lastAPI = api
+					} else {
+						api = lastAPI
 					}
-					if isAnthropicAccounting(msg.Provider, msg.API, msg.Usage.CacheWriteTokens) {
+					if isAnthropicAccounting(prov, api, msg.Usage.CacheWriteTokens) {
 						usage.ContextUsedTokens = msg.Usage.InputTokens + msg.Usage.CacheReadTokens + msg.Usage.CacheWriteTokens + msg.Usage.OutputTokens
 					} else {
 						usage.ContextUsedTokens = msg.Usage.InputTokens + msg.Usage.OutputTokens
 					}
+					AccumulateUsage(
+						&usage,
+						msg.Usage.InputTokens,
+						msg.Usage.OutputTokens,
+						msg.Usage.CacheReadTokens,
+						msg.Usage.CacheWriteTokens,
+						msg.Usage.EstimatedCostUSD,
+						prov,
+						api,
+					)
 				}
 
 			case session.RoleToolResult:
@@ -205,14 +216,22 @@ func FromTranscript(tr *session.Transcript, res *session.BranchResolution) (Snap
 			if e.Usage == nil {
 				continue
 			}
-			usage.TotalInputTokens += e.Usage.InputTokens
-			usage.TotalOutputTokens += e.Usage.OutputTokens
-			usage.TotalCacheReadTokens += e.Usage.CacheReadTokens
-			usage.TotalCacheWriteTokens += e.Usage.CacheWriteTokens
-			usage.TotalCostUSD += e.Usage.EstimatedCostUSD
-			if e.Usage.Provider != "" {
-				lastProvider = e.Usage.Provider
+			prov := e.Usage.Provider
+			if prov != "" {
+				lastProvider = prov
+			} else {
+				prov = lastProvider
 			}
+			AccumulateUsage(
+				&usage,
+				e.Usage.InputTokens,
+				e.Usage.OutputTokens,
+				e.Usage.CacheReadTokens,
+				e.Usage.CacheWriteTokens,
+				e.Usage.EstimatedCostUSD,
+				prov,
+				"",
+			)
 		}
 	}
 

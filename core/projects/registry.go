@@ -68,11 +68,19 @@ func (r *projectRegistry) register(cwd string, now time.Time) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.entries[key] = registryRecord{
+	next := make(map[string]registryRecord, len(r.entries)+1)
+	for k, v := range r.entries {
+		next[k] = v
+	}
+	next[key] = registryRecord{
 		Cwd:          cleaned,
 		RegisteredAt: now.UTC(),
 	}
-	return r.saveLocked()
+	if err := r.saveEntriesLocked(next); err != nil {
+		return err
+	}
+	r.entries = next
+	return nil
 }
 
 func (r *projectRegistry) snapshot() []registryRecord {
@@ -85,7 +93,7 @@ func (r *projectRegistry) snapshot() []registryRecord {
 	return out
 }
 
-func (r *projectRegistry) saveLocked() error {
+func (r *projectRegistry) saveEntriesLocked(entries map[string]registryRecord) error {
 	if r.path == "" {
 		return nil
 	}
@@ -94,8 +102,8 @@ func (r *projectRegistry) saveLocked() error {
 		return fmt.Errorf("projects: create registry dir: %w", err)
 	}
 
-	records := make([]registryRecord, 0, len(r.entries))
-	for _, rec := range r.entries {
+	records := make([]registryRecord, 0, len(entries))
+	for _, rec := range entries {
 		records = append(records, rec)
 	}
 	sort.Slice(records, func(i, j int) bool {
