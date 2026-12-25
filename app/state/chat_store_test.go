@@ -544,3 +544,162 @@ func TestChatStateResolveApprovalResetsOnError(t *testing.T) {
 		return !row.Approval.Peek().Submitting
 	}, "Submitting reset after error")
 }
+
+func TestChatStateReloadNoDoubleResetAndClearsStaleBufferedState(t *testing.T) {
+	fr := newFakeChatRunner()
+	cs := NewChatState(fr, ChatStateOptions{CoalesceInterval: 80 * time.Millisecond})
+	var syncCount atomic.Int64
+	cs.opts.OnSessionSynced = func(*runner.SessionSnapshot) {
+		syncCount.Add(1)
+	}
+
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ui.Text(cs.Title)
+	}, 400, 200)
+	defer tt.Close()
+
+	cs.BindExisting(&runner.SessionSnapshot{
+		SessionID: "s1",
+		Title:     "Initial",
+		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+		Timeline: timeline.Snapshot{
+			Usage: timeline.UsageSnapshot{TotalInputTokens: 10},
+		},
+	})
+	syncCount.Store(0)
+
+	// When ReloadSession emits SessionEventReloaded (like real SessionManager),
+	// ReloadCurrent must not enqueue a second duplicate reset.
+	fr.reloadFn = func(_ context.Context, sid string) (*runner.SessionSnapshot, error) {
+		snap := &runner.SessionSnapshot{
+			SessionID: sid,
+			Title:     "ReloadedOnce",
+			Status:    runner.SessionStatus{SessionID: sid, State: runner.StateIdle},
+			Timeline: timeline.Snapshot{
+				Usage: timeline.UsageSnapshot{TotalInputTokens: 50},
+				Queue: timeline.QueueState{SteerCount: 0},
+			},
+		}
+		// Buffer stale status/usage/queue before the reload event arrives in the same batch.
+		staleStatus := runner.SessionStatus{SessionID: sid, State: runner.StateRunning, Model: "stale-model"}
+		fr.emit(sid, runner.SessionEvent{
+			SessionID: sid,
+			Kind:      runner.SessionEventStatus,
+			Status:    &staleStatus,
+		})
+		fr.emit(sid, runner.SessionEvent{
+			SessionID: sid,
+			Kind:      runner.SessionEventPatch,
+			Patch: &timeline.Patch{
+				Op:    timeline.OpUpdate,
+				Usage: timeline.UsageSnapshot{TotalInputTokens: 999},
+				Queue: timeline.QueueState{SteerCount: 7},
+			},
+		})
+		fr.emit(sid, runner.SessionEvent{
+			SessionID: sid,
+			Kind:      runner.SessionEventReloaded,
+			Snapshot:  snap,
+		})
+		return snap, nil
+	}
+
+	cs.ReloadCurrent()
+	waitFor(t, tt, time.Second, func() bool {
+		return cs.Title.Peek() == "ReloadedOnce"
+	}, "reload applied")
+	time.Sleep(20 * time.Millisecond)
+	tt.Frame()
+
+	if got := syncCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 OnSessionSynced call on reload, got %d", got)
+	}
+	if got := cs.Model.Peek(); got == "stale-model" {
+		t.Fatalf("expected stale pre-reload status discarded, got model=%q", got)
+	}
+	if got := cs.Usage.Peek().TotalInputTokens; got != 50 {
+		t.Fatalf("expected stale pre-reload usage discarded, got %d", got)
+	}
+	if got := cs.Queue.Peek().SteerCount; got != 0 {
+		t.Fatalf("expected stale pre-reload queue discarded, got %d", got)
+	}
+
+	// Verify fallback when ReloadSession returns snapshot without emitting SessionEventReloaded.
+	fr.reloadFn = func(_ context.Context, sid string) (*runner.SessionSnapshot, error) {
+		return &runner.SessionSnapshot{
+			SessionID: sid,
+			Title:     "ReloadedFallback",
+			Status:    runner.SessionStatus{SessionID: sid, State: runner.StateIdle},
+		}, nil
+	}
+	cs.ReloadCurrent()
+	waitFor(t, tt, time.Second, func() bool {
+		return cs.Title.Peek() == "ReloadedFallback"
+	}, "fallback reload applied")
+	if got := syncCount.Load(); got != 2 {
+		t.Fatalf("expected 2 OnSessionSynced calls total, got %d", got)
+	}
+}
+
+func TestChatStateEnqueueInitialSnapshotPreservesConflict(t *testing.T) {
+	fr := newFakeChatRunner()
+	cs := NewChatState(fr, ChatStateOptions{CoalesceInterval: 20 * time.Millisecond})
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ui.Text(cs.ConflictMsg)
+	}, 400, 200)
+	defer tt.Close()
+
+	cs.BindExisting(&runner.SessionSnapshot{
+		SessionID: "s1",
+		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+	})
+
+	cs.bufMu.Lock()
+	gen := cs.sessionGen
+	cs.bufMu.Unlock()
+
+	fr.emit("s1", runner.SessionEvent{
+		SessionID: "s1",
+		Kind:      runner.SessionEventConflict,
+		Message:   "post-subscribe conflict",
+	})
+	cs.enqueueInitialSnapshot(gen, &runner.SessionSnapshot{
+		SessionID: "s1",
+		Title:     "Opened",
+		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+	})
+	tt.Frame()
+
+	if got := cs.ConflictMsg.Peek(); got != "post-subscribe conflict" {
+		t.Fatalf("expected post-subscribe conflict preserved, got %q", got)
+	}
+}
+
+func TestChatStateOpenAndBindDoesNotPinOnError(t *testing.T) {
+	fr := newFakeChatRunner()
+	fr.openFn = func(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
+		return nil, &session.MissingCwdError{SessionID: sid, OriginalCwd: "/missing"}
+	}
+	cs := NewChatState(fr, ChatStateOptions{})
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ui.Text(cs.Title)
+	}, 400, 200)
+	defer tt.Close()
+
+	cs.OpenAndBind("missing-pin", runner.OpenOptions{})
+	time.Sleep(30 * time.Millisecond)
+	tt.Frame()
+
+	fr.mu.Lock()
+	pinned := fr.pinnedID
+	fr.mu.Unlock()
+	if pinned != "" {
+		t.Fatalf("expected failed OpenAndBind not to pin session, got %q", pinned)
+	}
+}

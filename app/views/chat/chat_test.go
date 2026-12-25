@@ -737,4 +737,73 @@ func TestMarkdownOnLinkAndImagePreviewAndThemeSwitch(t *testing.T) {
 	if owns := tt.OwnedWrites(); len(owns) != 0 {
 		t.Fatalf("unexpected OwnedWrites: %v", owns)
 	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}
+
+func TestChatViewNoticeBannerVariantsNoUntrackedReads(t *testing.T) {
+	fr := newFakeRunner()
+	cs := state.NewChatState(fr, state.ChatStateOptions{CoalesceInterval: 5 * time.Millisecond})
+	tt := ui.NewTester(func() {
+		View(cs, nil)
+	}, 960, 640)
+	defer tt.Close()
+
+	cs.BindExisting(&runner.SessionSnapshot{
+		SessionID: "s1",
+		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+		Timeline: timeline.Snapshot{
+			Items: []timeline.Item{
+				{
+					ID:     "n1",
+					Kind:   timeline.ItemNotice,
+					Notice: &timeline.NoticeItem{Kind: timeline.NoticeCompaction, Level: timeline.NoticeInfo, Title: "上下文压缩", Body: "120k → 38k"},
+				},
+				{
+					ID:     "n2",
+					Kind:   timeline.ItemNotice,
+					Notice: &timeline.NoticeItem{Kind: timeline.NoticeConflict, Level: timeline.NoticeWarning, Title: "外部冲突", Body: "请刷新"},
+				},
+				{
+					ID:     "n3",
+					Kind:   timeline.ItemNotice,
+					Notice: &timeline.NoticeItem{Kind: timeline.NoticeErrorKind, Level: timeline.NoticeError, Title: "错误", Body: "detail"},
+				},
+				{
+					ID:     "n4",
+					Kind:   timeline.ItemNotice,
+					Notice: &timeline.NoticeItem{Kind: timeline.NoticeAbort, Level: timeline.NoticeInfo, Title: ""},
+				},
+				{
+					ID:     "n5",
+					Kind:   timeline.ItemNotice,
+					Notice: &timeline.NoticeItem{Kind: timeline.NoticeQueue, Level: timeline.NoticeWarning, Title: "队列提示", Body: "warn"},
+				},
+			},
+		},
+	})
+	tt.Frame()
+
+	// Switch level on n5 from Warning to Error to confirm DynamicOn tracks Level.
+	updated := timeline.Item{
+		ID:     "n5",
+		Kind:   timeline.ItemNotice,
+		Notice: &timeline.NoticeItem{Kind: timeline.NoticeQueue, Level: timeline.NoticeError, Title: "队列错误", Body: "err"},
+	}
+	fr.emit("s1", runner.SessionEvent{
+		SessionID: "s1",
+		Kind:      runner.SessionEventPatch,
+		Patch:     &timeline.Patch{Op: timeline.OpUpdate, Item: &updated},
+	})
+	waitFrame(t, tt, time.Second, func() bool {
+		return tt.HasText("队列错误") && tt.HasText("已中止本次生成") && tt.HasText("上下文压缩")
+	}, "all notice variants rendered")
+
+	if owns := tt.OwnedWrites(); len(owns) != 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", owns)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
 }

@@ -150,6 +150,7 @@ type ChatState struct {
 	bufMu             sync.Mutex
 	ctx               *ui.Context
 	sessionGen        uint64
+	reloadedCount     uint64
 	unsub             func()
 	coalesceInterval  time.Duration
 	flushScheduled    bool
@@ -260,7 +261,6 @@ func (s *ChatState) OpenAndBind(sessionID string, opts runner.OpenOptions) {
 		oldUnsub()
 	}
 	s.ConflictMsg.Set("")
-	s.runner.SetPinnedSession(sessionID)
 
 	go func() {
 		snap, err := s.runner.OpenSession(s.baseCtx, sessionID, opts)
@@ -286,9 +286,10 @@ func (s *ChatState) OpenAndBind(sessionID string, opts runner.OpenOptions) {
 			return
 		}
 
-		if s.disposed.Load() {
+		if s.isStale(gen) {
 			return
 		}
+		s.runner.SetPinnedSession(sessionID)
 
 		unsub := s.runner.Subscribe(sessionID, func(ev runner.SessionEvent) {
 			s.enqueueEvent(gen, ev)
@@ -372,6 +373,7 @@ func (s *ChatState) ReloadCurrent() {
 	}
 	s.bufMu.Lock()
 	gen := s.sessionGen
+	beforeReload := s.reloadedCount
 	s.bufMu.Unlock()
 
 	go func() {
@@ -389,11 +391,16 @@ func (s *ChatState) ReloadCurrent() {
 			return
 		}
 		if snap != nil {
-			s.enqueueEvent(gen, runner.SessionEvent{
-				SessionID: sid,
-				Kind:      runner.SessionEventReloaded,
-				Snapshot:  snap,
-			})
+			s.bufMu.Lock()
+			needFallback := !s.disposed.Load() && s.sessionGen == gen && s.reloadedCount == beforeReload
+			s.bufMu.Unlock()
+			if needFallback {
+				s.enqueueEvent(gen, runner.SessionEvent{
+					SessionID: sid,
+					Kind:      runner.SessionEventReloaded,
+					Snapshot:  snap,
+				})
+			}
 		}
 	}()
 }
@@ -501,6 +508,16 @@ func (s *ChatState) postUI(gen uint64, fn func()) {
 	})
 }
 
+func (s *ChatState) isStale(gen uint64) bool {
+	if s.disposed.Load() {
+		return true
+	}
+	s.bufMu.Lock()
+	stale := s.sessionGen != gen
+	s.bufMu.Unlock()
+	return stale
+}
+
 func (s *ChatState) enqueueInitialSnapshot(gen uint64, snap *runner.SessionSnapshot) {
 	if snap == nil || s.disposed.Load() {
 		return
@@ -512,8 +529,6 @@ func (s *ChatState) enqueueInitialSnapshot(gen uint64, snap *runner.SessionSnaps
 	}
 	s.pendingReset = snap
 	s.pendingDeleted = false
-	s.hasConflict = true
-	s.latestConflict = ""
 	s.stopTimerLocked()
 	c := s.ctx
 	if c == nil {
@@ -543,11 +558,15 @@ func (s *ChatState) enqueueEvent(gen uint64, ev runner.SessionEvent) {
 		immediate = true
 	case runner.SessionEventReloaded:
 		if ev.Snapshot != nil {
+			s.reloadedCount++
 			s.pendingReset = ev.Snapshot
 			s.pendingResetPatch = nil
 			s.pendingOrder = nil
 			clear(s.pendingItems)
-			s.hasConflict = true
+			s.hasUsage = false
+			s.hasQueue = false
+			s.hasStatus = false
+			s.hasConflict = !ev.Snapshot.Status.HasConflict
 			s.latestConflict = ""
 			s.pendingDeleted = false
 			immediate = true
@@ -688,7 +707,8 @@ func (s *ChatState) flush(gen uint64) {
 
 	if batch.resetSnap != nil {
 		s.applySnapshotUI(gen, batch.resetSnap)
-	} else if batch.resetPatch != nil && batch.resetPatch.Snapshot != nil {
+	}
+	if batch.resetPatch != nil && batch.resetPatch.Snapshot != nil {
 		s.resetTimelineUI(gen, batch.resetPatch.Snapshot.Items)
 		s.Usage.Set(batch.resetPatch.Usage)
 		s.Queue.Set(batch.resetPatch.Queue)
@@ -769,7 +789,11 @@ func (s *ChatState) applySnapshotUI(gen uint64, snap *runner.SessionSnapshot) {
 	s.Status.Set(snap.Status)
 	s.Usage.Set(snap.Timeline.Usage)
 	s.Queue.Set(snap.Timeline.Queue)
-	if !snap.Status.HasConflict {
+	if snap.Status.HasConflict {
+		if s.ConflictMsg.Peek() == "" {
+			s.ConflictMsg.Set("会话在外部被修改，请重新加载以同步最新内容。")
+		}
+	} else {
 		s.ConflictMsg.Set("")
 	}
 	s.resetTimelineUI(gen, snap.Timeline.Items)
@@ -915,7 +939,7 @@ func (s *ChatState) populateRow(gen uint64, row *TimelineRow, item timeline.Item
 
 func (s *ChatState) decodeRowImages(gen uint64, row *TimelineRow, refs []timeline.ImageRef) {
 	for i, ref := range refs {
-		if s.disposed.Load() {
+		if s.isStale(gen) {
 			return
 		}
 		raw, err := base64.StdEncoding.DecodeString(ref.Data)

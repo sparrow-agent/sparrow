@@ -8,13 +8,19 @@ import (
 	"github.com/sparrow-agent/sparrow/core/timeline"
 )
 
+type noticeVariant struct {
+	kind  timeline.NoticeKind
+	level timeline.NoticeLevel
+}
+
 // NoticeBanner renders compaction, conflict, abort, error, and informational
 // timeline notice rows.
 func NoticeBanner(row *state.TimelineRow, onReload func()) {
-	ui.DynamicOn(func() timeline.NoticeKind {
-		return row.Notice.Get().Kind
-	}, func(kind timeline.NoticeKind) {
-		switch kind {
+	ui.DynamicOn(func() noticeVariant {
+		n := row.Notice.Get()
+		return noticeVariant{kind: n.Kind, level: n.Level}
+	}, func(v noticeVariant) {
+		switch v.kind {
 		case timeline.NoticeCompaction:
 			ui.Row().Style(s.Width(s.Fill), s.MaxWidth(820), s.Align(s.Center), s.Gap(8), s.Padding(4, 0)).Children(func() {
 				ui.Box().Style(s.Height(1), s.Grow(1), s.Background(s.Palette.Border))
@@ -71,7 +77,7 @@ func NoticeBanner(row *state.TimelineRow, onReload func()) {
 
 		default:
 			st := theme.NoticeCard
-			switch row.Notice.Get().Level {
+			switch v.level {
 			case timeline.NoticeWarning:
 				st = s.Of(theme.BannerWarning, s.MaxWidth(820))
 			case timeline.NoticeError:
