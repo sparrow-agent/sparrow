@@ -102,6 +102,7 @@ type ChatStateOptions struct {
 	CoalesceInterval time.Duration
 	OnMissingCwd     func(sessionID string, err *session.MissingCwdError)
 	OnSessionSynced  func(snap *runner.SessionSnapshot)
+	OnSessionDeleted func(sessionID string)
 }
 
 type pendingItemOp struct {
@@ -494,6 +495,20 @@ func (s *ChatState) ApplySnapshot(snap *runner.SessionSnapshot) {
 	gen := s.sessionGen
 	s.bufMu.Unlock()
 	s.applySnapshotUI(gen, snap)
+}
+
+// DisplayedSessionID returns the currently displayed and committed session ID,
+// matching the stale-commit guard used by ReloadCurrent and ResolveApproval.
+func (s *ChatState) DisplayedSessionID() (string, bool) {
+	if s == nil || s.disposed.Load() {
+		return "", false
+	}
+	s.bufMu.Lock()
+	defer s.bufMu.Unlock()
+	if s.disposed.Load() || s.sessionGen != s.displayedGen || s.activeSessionID != s.displayedSessionID || s.displayedSessionID == "" {
+		return "", false
+	}
+	return s.displayedSessionID, true
 }
 
 // ReloadCurrent reloads the active session from disk in a background goroutine.
@@ -954,6 +969,9 @@ func (s *ChatState) flush(gen uint64) {
 		}
 		s.clearSessionUI()
 		s.clearPinnedIfMatches(batch.deletedSID)
+		if s.opts.OnSessionDeleted != nil {
+			s.opts.OnSessionDeleted(batch.deletedSID)
+		}
 		return
 	}
 

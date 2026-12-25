@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/sparrow-agent/sparrow-agent/agent"
+	"github.com/sparrow-agent/sparrow/core/timeline"
 )
 
 // ToolOutputTruncateBytes is the default preview cap for tool output blocks.
@@ -146,4 +150,154 @@ func ShortenPath(cwd string) string {
 		return "~" + cleanCwd[len(cleanHome):]
 	}
 	return cwd
+}
+
+// UsageLevel classifies context window pressure for status bar coloring.
+type UsageLevel int
+
+const (
+	UsageNormal UsageLevel = iota
+	UsageWarning
+	UsageDanger
+)
+
+// FormatTokenCount formats a token count compactly (e.g. 512, 1.5k, 54k, 1.2M).
+func FormatTokenCount(n int) string {
+	if n < 0 {
+		n = 0
+	}
+	if n < 1000 {
+		return fmt.Sprintf("%d", n)
+	}
+	if n < 10_000 {
+		tenths := math.Round(float64(n) / 100.0)
+		if tenths >= 100 {
+			return "10k"
+		}
+		return strings.TrimSuffix(fmt.Sprintf("%.1f", tenths/10.0), ".0") + "k"
+	}
+	if n < 1_000_000 {
+		k := int(math.Round(float64(n) / 1000.0))
+		if k >= 1000 {
+			return "1M"
+		}
+		return fmt.Sprintf("%dk", k)
+	}
+	v := math.Round(float64(n)/100_000.0) / 10.0
+	return strings.TrimSuffix(fmt.Sprintf("%.1f", v), ".0") + "M"
+}
+
+// FormatContextUsage formats context window usage and returns its alert level.
+func FormatContextUsage(u timeline.UsageSnapshot) (string, UsageLevel) {
+	if u.ContextWindowTokens > 0 {
+		ratio := u.ContextUsageRatio
+		if ratio == 0 && u.ContextUsedTokens > 0 {
+			ratio = float64(u.ContextUsedTokens) / float64(u.ContextWindowTokens)
+		}
+		if ratio < 0 {
+			ratio = 0
+		}
+		if ratio > 1 {
+			ratio = 1
+		}
+		pct := int(math.Round(ratio * 100))
+		text := fmt.Sprintf("Ctx %d%% (%s/%s)", pct, FormatTokenCount(u.ContextUsedTokens), FormatTokenCount(u.ContextWindowTokens))
+		switch {
+		case ratio >= 0.95:
+			return text, UsageDanger
+		case ratio >= 0.80:
+			return text, UsageWarning
+		default:
+			return text, UsageNormal
+		}
+	}
+	if u.ContextUsedTokens > 0 {
+		return fmt.Sprintf("Ctx %s", FormatTokenCount(u.ContextUsedTokens)), UsageNormal
+	}
+	return "Ctx —", UsageNormal
+}
+
+// FormatCacheHit formats the prompt cache hit ratio.
+func FormatCacheHit(u timeline.UsageSnapshot) string {
+	if !u.HasCacheActivity {
+		return "Cache —"
+	}
+	ratio := u.CacheHitRatio
+	if ratio < 0 {
+		ratio = 0
+	}
+	if ratio > 1 {
+		ratio = 1
+	}
+	return fmt.Sprintf("Cache %d%%", int(math.Round(ratio*100)))
+}
+
+// FormatCostUSD formats cumulative session cost in USD.
+func FormatCostUSD(cost float64) string {
+	if cost <= 0 {
+		return "$0.00"
+	}
+	if cost < 0.001 {
+		return "<$0.001"
+	}
+	return fmt.Sprintf("$%.3f", cost)
+}
+
+// FormatCompactToast formats the completion toast message for manual compaction.
+func FormatCompactToast(res *agent.CompactionResult) string {
+	if res == nil {
+		return "压缩完成"
+	}
+	return fmt.Sprintf("压缩完成：%s → %s tokens", FormatTokenCount(res.TokensBefore), FormatTokenCount(res.TokensAfter))
+}
+
+// FormatRelativeTime formats a session timestamp relative to now.
+func FormatRelativeTime(t, now time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	d := now.Sub(t)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return "刚刚"
+	case d < time.Hour:
+		return fmt.Sprintf("%d 分钟前", int(d/time.Minute))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%d 小时前", int(d/time.Hour))
+	case d < 7*24*time.Hour:
+		return fmt.Sprintf("%d 天前", int(d/(24*time.Hour)))
+	case t.Year() == now.Year():
+		return t.Format("01-02")
+	default:
+		return t.Format("2006-01-02")
+	}
+}
+
+// ShortModelName returns the trailing model segment after the last slash.
+func ShortModelName(model string) string {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(trimmed, "/"); idx >= 0 && idx+1 < len(trimmed) {
+		return trimmed[idx+1:]
+	}
+	return trimmed
+}
+
+// FormatFileSize formats a byte count compactly for attachment previews.
+func FormatFileSize(n int) string {
+	if n < 0 {
+		n = 0
+	}
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	if n < 1024*1024 {
+		return fmt.Sprintf("%.1f KB", float64(n)/1024.0)
+	}
+	return fmt.Sprintf("%.1f MB", float64(n)/(1024.0*1024.0))
 }

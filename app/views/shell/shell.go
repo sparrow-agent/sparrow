@@ -1,3 +1,5 @@
+// Package shell wires the sidebar, conversation view, composer, and Stage 0
+// environment diagnostics modal into the root desktop window view.
 package shell
 
 import (
@@ -7,10 +9,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/app/theme"
-	"github.com/sparrow-agent/sparrow/core/health"
+	"github.com/sparrow-agent/sparrow/app/views/chat"
+	"github.com/sparrow-agent/sparrow/app/views/composer"
+	"github.com/sparrow-agent/sparrow/app/views/sidebar"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 )
 
@@ -26,55 +33,66 @@ var diagCommands = []cmdCheck{
 	{label: "node", bin: "node", args: []string{"-v"}},
 }
 
-// View builds the Stage 0 split-pane AppShell with theme switching and P4
-// environment diagnostics. It runs once per window mount.
-func View(envRes shellenv.ProbeResult) func() {
-	return func() {
-		sidebarW := ui.NewSignal[float32](240)
-		mode := ui.NewSignal(theme.CurrentMode())
-		info := health.Check()
+// View builds the split-pane desktop AppShell wiring sidebar, chat stream,
+// composer, and the environment diagnostics modal.
+func View(
+	getWin func() *mygo.Window,
+	mgr state.AppRunner,
+	proj state.SidebarProjects,
+	catalog *config.Catalog,
+	envRes shellenv.ProbeResult,
+) func() {
+	return viewWithOptions(getWin, mgr, proj, catalog, envRes, sidebar.Options{})
+}
 
-		ui.Split(sidebarW, func() {
-			sidebar(info, mode)
-		}, func() {
-			ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-				ui.Column().Style(theme.MainPanel).Children(func() {
-					ui.Text("Stage 0 — Sparrow AppShell").Style(theme.Title)
-					ui.Text("Native GPU UI powered by MyGo v1.0.0-beta.16 (no WebView, no local HTTP port).").Style(theme.Muted)
+func viewWithOptions(
+	getWin func() *mygo.Window,
+	mgr state.AppRunner,
+	proj state.SidebarProjects,
+	catalog *config.Catalog,
+	envRes shellenv.ProbeResult,
+	sidebarOpts sidebar.Options,
+) func() {
+	return func() {
+		c := ui.Current()
+		appStore := state.NewAppStore(mgr, proj, catalog)
+		appStore.Bind(c)
+		ui.OnCleanup(appStore.Dispose)
+
+		sidebarW := ui.NewSignal[float32](280)
+		diagOpen := ui.NewSignal(false)
+
+		sidebarOpts.OnOpenDiagnostics = func() {
+			diagOpen.Set(true)
+		}
+
+		ui.Dialog(diagOpen, func(panel ui.Element) {
+			panel.Style(s.Width(640), s.MaxWidth(760), s.Gap(12))
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+				ui.Text("环境诊断").Style(theme.Title)
+				ui.Button("关闭").OnClick(func() {
+					diagOpen.Set(false)
+				})
+			})
+			ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(460)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
 					EnvDiagnosticsSection(envRes)
 				})
 			})
-		}).Reset(240).Style(theme.Page)
-	}
-}
-
-func sidebar(info health.Info, mode *ui.Signal[theme.Mode]) {
-	ui.Column().Style(theme.Sidebar).Children(func() {
-		ui.Text("Sparrow").Style(theme.Title)
-		ui.Text("Stage 0 Scaffold").Style(theme.Muted)
-		ui.Box().Style(theme.Rule)
-
-		ui.Column().Style(s.Gap(6)).Children(func() {
-			ui.Text("SDK Wiring").Style(theme.Subtitle)
-			ui.Textf("Session Schema: v%d", info.SessionSchemaVersion).Style(theme.Muted)
-			ui.Text("Core MyGo Deps: 0").Style(theme.Muted)
 		})
 
-		ui.Box().Style(theme.Rule)
-
-		ui.Column().Style(s.Gap(8)).Children(func() {
-			ui.Text("Appearance").Style(theme.Subtitle)
-			ui.Text(func() string { return "Current: " + string(mode.Get()) }).Style(theme.Muted)
-			ui.Row().Style(s.Gap(6)).Children(func() {
-				ui.Button("Light").OnClick(func() { theme.Apply(theme.ModeLight, mode) })
-				ui.Button("Dark").OnClick(func() { theme.Apply(theme.ModeDark, mode) })
-				ui.Button("System").OnClick(func() { theme.Apply(theme.ModeSystem, mode) })
+		ui.Split(sidebarW, func() {
+			sidebar.View(appStore.Sidebar, getWin, sidebarOpts)
+		}, func() {
+			chat.View(appStore.Chat, func() {
+				composer.View(appStore.Composer, appStore.Chat)
 			})
-		})
-
-		ui.Box().Style(s.Grow(1))
-		ui.Text("Sessions & projects will land in Stage 1.").Style(theme.Muted)
-	})
+		}).Limits(ui.SplitLimits{
+			FirstMin:  220,
+			FirstMax:  480,
+			SecondMin: 400,
+		}).Reset(280).Style(theme.Page)
+	}
 }
 
 // EnvDiagnosticsSection renders the login-shell probe diff and interactive

@@ -128,6 +128,28 @@ var (
 		s.Font("Menlo"),
 		s.TextColor(s.Palette.Text),
 	)
+	SidebarItem = s.Of(
+		s.Width(s.Fill),
+		s.Padding(6, 8),
+		s.Radius(6),
+		s.Gap(2),
+	)
+	SidebarItemActive = s.Of(
+		s.Width(s.Fill),
+		s.Padding(6, 8),
+		s.Radius(6),
+		s.Gap(2),
+		s.Background(s.Palette.Selection),
+	)
+	ComposerCard = s.Of(
+		s.Width(s.Fill),
+		s.Padding(10, 12),
+		s.Gap(8),
+		s.Radius(10),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Background(s.Palette.Surface),
+	)
 )
 
 // CurrentMode returns the current MyGo theme source mapped to Mode.
