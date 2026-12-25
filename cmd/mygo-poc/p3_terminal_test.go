@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,18 +36,16 @@ func TestP3SlowDownloadAllowsCancelAndRetry(t *testing.T) {
 	ts := newTerminalState()
 	var calls, starts atomic.Int32
 	release := make(chan struct{})
-	defer close(release)
+	finishDownload := sync.OnceFunc(func() { close(release) })
+	defer finishDownload()
 	ts.libraryPath = func() (string, error) {
-		switch calls.Add(1) {
-		case 1:
+		if calls.Add(1) == 1 {
 			select {
 			case <-release:
-				return "canceled", nil
+				return "", errors.New("download failed")
 			case <-time.After(3 * time.Second):
 				return "", errors.New("UI blocked on library lookup")
 			}
-		case 2:
-			return "", errors.New("download failed")
 		}
 		return "cached", nil
 	}
@@ -54,7 +53,11 @@ func TestP3SlowDownloadAllowsCancelAndRetry(t *testing.T) {
 		starts.Add(1)
 		return nil, errors.New("test shell failure")
 	}
-	tt := ui.NewTester(func() { p3TerminalView(ts) }, 1120, 780)
+	tab := ui.NewSignal(0)
+	tt := ui.NewTester(func() {
+		ui.TabPanels(tab, func() { p3TerminalView(ts) }, func() { ui.Text("Other tab") })
+	}, 1120, 780)
+	defer ts.sessions.Wait()
 	defer tt.Close()
 	if calls.Load() != 0 {
 		t.Fatal("P3 mounted with an eager library lookup")
@@ -66,15 +69,27 @@ func TestP3SlowDownloadAllowsCancelAndRetry(t *testing.T) {
 	if !shows("Startup canceled") {
 		t.Fatalf("close while loading: %v", tt.Texts())
 	}
-	// Shutdown must not wait for the still-blocked download.
+	// Neither cancellation nor tab disposal should wait on the download.
 	ts.sessions.Wait()
+	for range 5 {
+		clickP3(t, tt, "New Terminal")
+		tab.Set(1)
+		tt.Frame()
+		ts.sessions.Wait()
+		tab.Set(0)
+		tt.Frame()
+	}
 	clickP3(t, tt, "New Terminal")
+	finishDownload()
 	waitP3(t, tt, func() bool { return shows("download failed") })
+	if calls.Load() != 1 || starts.Load() != 0 {
+		t.Fatalf("expected one shared lookup and no shell, got %d lookups and %d starts", calls.Load(), starts.Load())
+	}
 	clickP3(t, tt, "New Terminal")
 	waitP3(t, tt, func() bool { return shows("test shell failure") })
 	ts.sessions.Wait()
-	if starts.Load() != 1 {
-		t.Fatalf("got %d shell starts, want only the successful lookup", starts.Load())
+	if calls.Load() != 2 || starts.Load() != 1 {
+		t.Fatalf("expected one retry and one shell start, got %d lookups and %d starts", calls.Load(), starts.Load())
 	}
 }
 

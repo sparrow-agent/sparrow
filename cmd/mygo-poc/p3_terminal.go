@@ -18,46 +18,62 @@ type terminalState struct {
 	libraryPath func() (string, error)
 	newTerminal func(terminal.Options) (*terminal.Terminal, error)
 	sessions    sync.WaitGroup
+
+	lookupMu sync.Mutex
+	pending  *libraryLookup
 }
 
 func newTerminalState() *terminalState {
 	return &terminalState{libraryPath: terminal.LibraryPath, newTerminal: terminal.New}
 }
 
-// LibraryPath may download for minutes and has no cancellation API. Resolve
-// it separately so a failed download can be retried before New calls Load
-// (which caches even its first error), and shutdown never waits on the network.
-func (ts *terminalState) resolve(ctx context.Context) (string, error) {
-	type result struct {
-		path string
-		err  error
+type libraryLookup struct {
+	done chan struct{}
+	path string
+	err  error
+}
+
+// LibraryPath can spend minutes downloading or waiting on a file lock.
+// Share one lookup across tab mounts. Each session can stop waiting without
+// canceling the download, and a failed lookup can be retried before New
+// calls Load (which caches even its first error).
+func (ts *terminalState) lookup() *libraryLookup {
+	ts.lookupMu.Lock()
+	defer ts.lookupMu.Unlock()
+	if ts.pending != nil {
+		return ts.pending
 	}
-	done := make(chan result, 1)
+	call := &libraryLookup{done: make(chan struct{})}
+	ts.pending = call
 	go func() {
-		path, err := ts.libraryPath()
-		done <- result{path, err}
+		call.path, call.err = ts.libraryPath()
+		ts.lookupMu.Lock()
+		ts.pending = nil
+		close(call.done)
+		ts.lookupMu.Unlock()
 	}()
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case r := <-done:
-		return r.path, r.err
-	}
+	return call
 }
 
 func (ts *terminalState) start(ctx context.Context, c *ui.Context, dir string, ready func(string, *terminal.Terminal, error)) {
+	call := ts.lookup()
 	ts.sessions.Go(func() {
-		path, err := ts.resolve(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-call.done:
+		}
 		if ctx.Err() != nil {
 			return
 		}
 		var term *terminal.Terminal
+		err := call.err
 		if err == nil {
 			term, err = ts.newTerminal(terminal.Options{Dir: dir, Command: []string{"/bin/zsh", "-l"}})
 		}
 		c.Post(func() {
 			if ctx.Err() == nil {
-				ready(path, term, err)
+				ready(call.path, term, err)
 			}
 		})
 		if err != nil {
