@@ -1,0 +1,546 @@
+package state
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/sparrow-agent/sparrow-agent/agent"
+	"github.com/sparrow-agent/sparrow-agent/session"
+	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/timeline"
+)
+
+type fakeChatRunner struct {
+	mu           sync.Mutex
+	openFn       func(ctx context.Context, sessionID string, opts runner.OpenOptions) (*runner.SessionSnapshot, error)
+	snapshotFn   func(sessionID string) (*runner.SessionSnapshot, error)
+	reloadFn     func(ctx context.Context, sessionID string) (*runner.SessionSnapshot, error)
+	resolveFn    func(sessionID, approvalID string, dec agent.ApprovalDecision) error
+	pinnedID     string
+	subs         map[string][]func(runner.SessionEvent)
+	unsubCount   atomic.Int64
+	activeSubs   atomic.Int64
+	reloadCalls  atomic.Int64
+	resolveCalls []resolveCall
+}
+
+type resolveCall struct {
+	sessionID  string
+	approvalID string
+	dec        agent.ApprovalDecision
+}
+
+func newFakeChatRunner() *fakeChatRunner {
+	return &fakeChatRunner{
+		subs: make(map[string][]func(runner.SessionEvent)),
+	}
+}
+
+func (f *fakeChatRunner) OpenSession(ctx context.Context, sessionID string, opts runner.OpenOptions) (*runner.SessionSnapshot, error) {
+	if f.openFn != nil {
+		return f.openFn(ctx, sessionID, opts)
+	}
+	return &runner.SessionSnapshot{
+		SessionID: sessionID,
+		Title:     "Test Session",
+		Status:    runner.SessionStatus{SessionID: sessionID, State: runner.StateIdle},
+	}, nil
+}
+
+func (f *fakeChatRunner) Snapshot(sessionID string) (*runner.SessionSnapshot, error) {
+	if f.snapshotFn != nil {
+		return f.snapshotFn(sessionID)
+	}
+	return nil, runner.ErrSessionNotOpen
+}
+
+func (f *fakeChatRunner) ReloadSession(ctx context.Context, sessionID string) (*runner.SessionSnapshot, error) {
+	f.reloadCalls.Add(1)
+	if f.reloadFn != nil {
+		return f.reloadFn(ctx, sessionID)
+	}
+	return &runner.SessionSnapshot{
+		SessionID: sessionID,
+		Title:     "Reloaded",
+		Status:    runner.SessionStatus{SessionID: sessionID, State: runner.StateIdle},
+	}, nil
+}
+
+func (f *fakeChatRunner) ResolveApproval(sessionID, approvalID string, dec agent.ApprovalDecision) error {
+	f.mu.Lock()
+	f.resolveCalls = append(f.resolveCalls, resolveCall{sessionID: sessionID, approvalID: approvalID, dec: dec})
+	fn := f.resolveFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(sessionID, approvalID, dec)
+	}
+	return nil
+}
+
+func (f *fakeChatRunner) Subscribe(sessionID string, fn func(runner.SessionEvent)) func() {
+	f.mu.Lock()
+	idx := len(f.subs[sessionID])
+	f.subs[sessionID] = append(f.subs[sessionID], fn)
+	f.mu.Unlock()
+	f.activeSubs.Add(1)
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			f.unsubCount.Add(1)
+			f.activeSubs.Add(-1)
+			f.mu.Lock()
+			if idx < len(f.subs[sessionID]) {
+				f.subs[sessionID][idx] = nil
+			}
+			f.mu.Unlock()
+		})
+	}
+}
+
+func (f *fakeChatRunner) SetPinnedSession(sessionID string) {
+	f.mu.Lock()
+	f.pinnedID = sessionID
+	f.mu.Unlock()
+}
+
+func (f *fakeChatRunner) emit(sessionID string, ev runner.SessionEvent) {
+	f.mu.Lock()
+	fns := slices.Clone(f.subs[sessionID])
+	f.mu.Unlock()
+	for _, fn := range fns {
+		if fn != nil {
+			fn(ev)
+		}
+	}
+}
+
+func waitFor(t *testing.T, tt *ui.Tester, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if cond() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	tt.Frame()
+	if !cond() {
+		t.Fatalf("timed out waiting for: %s", msg)
+	}
+}
+
+func makeTinyPNGBase64(t *testing.T) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func TestFormatHelpers(t *testing.T) {
+	t.Run("FormatJSONArgs", func(t *testing.T) {
+		if got := FormatJSONArgs(nil); got != "" {
+			t.Fatalf("nil args: got %q", got)
+		}
+		if got := FormatJSONArgs(json.RawMessage("   ")); got != "" {
+			t.Fatalf("blank args: got %q", got)
+		}
+		if got := FormatJSONArgs(json.RawMessage(`{"a":1}`)); !strings.Contains(got, "\n  \"a\": 1\n") {
+			t.Fatalf("pretty args mismatch: %q", got)
+		}
+		if got := FormatJSONArgs(json.RawMessage(" {bad json ")); got != "{bad json" {
+			t.Fatalf("invalid json fallback mismatch: %q", got)
+		}
+	})
+
+	t.Run("ExtractToolSummary", func(t *testing.T) {
+		longCmd := "echo " + strings.Repeat("中", 100) + "\nsecond line"
+		gotBash := ExtractToolSummary("bash", json.RawMessage(`{"command":`+mustQuote(t, longCmd)+`}`))
+		if strings.Contains(gotBash, "second line") || !strings.HasSuffix(gotBash, "…") {
+			t.Fatalf("bash multiline/truncation mismatch: %q", gotBash)
+		}
+		if n := utf8.RuneCountInString(gotBash); n != 81 {
+			t.Fatalf("expected 80 runes + ellipsis (81), got %d (%q)", n, gotBash)
+		}
+		if got := ExtractToolSummary("read", json.RawMessage(`{"path":"app/main.go"}`)); got != "app/main.go" {
+			t.Fatalf("read path: got %q", got)
+		}
+		if got := ExtractToolSummary("write", json.RawMessage(`{"file_path":"a/b.go"}`)); got != "a/b.go" {
+			t.Fatalf("write file_path: got %q", got)
+		}
+		if got := ExtractToolSummary("edit", json.RawMessage(`{"path":"x.go"}`)); got != "x.go" {
+			t.Fatalf("edit path: got %q", got)
+		}
+		if got := ExtractToolSummary("grep", json.RawMessage(`{"pattern":"TODO"}`)); got != "TODO" {
+			t.Fatalf("grep pattern: got %q", got)
+		}
+		if got := ExtractToolSummary("find", json.RawMessage(`{"query":"*.go"}`)); got != "*.go" {
+			t.Fatalf("find query: got %q", got)
+		}
+		if got := ExtractToolSummary("custom", json.RawMessage(`{ "k": "v", "n": 2 }`)); got != `{"k":"v","n":2}` {
+			t.Fatalf("custom compact: got %q", got)
+		}
+	})
+
+	t.Run("TruncateOutput", func(t *testing.T) {
+		p, trunc, _ := TruncateOutput("short", 10)
+		if trunc || p != "short" {
+			t.Fatalf("expected no truncation, got %q trunc=%v", p, trunc)
+		}
+		cjk := strings.Repeat("汉", 4000) // 12000 bytes, 3 bytes/rune
+		p, trunc, kib := TruncateOutput(cjk, ToolOutputTruncateBytes)
+		if !trunc {
+			t.Fatal("expected truncation")
+		}
+		if !utf8.ValidString(p) {
+			t.Fatal("truncated output split a UTF-8 rune")
+		}
+		if len(p) > ToolOutputTruncateBytes {
+			t.Fatalf("truncated output %d exceeds cap %d", len(p), ToolOutputTruncateBytes)
+		}
+		if kib < 11.7 || kib > 11.8 {
+			t.Fatalf("unexpected totalKiB: %.2f", kib)
+		}
+	})
+
+	t.Run("Durations", func(t *testing.T) {
+		if got := FormatDuration(0); got != "" {
+			t.Fatalf("0 duration: %q", got)
+		}
+		if got := FormatDuration(42 * time.Millisecond); got != "42ms" {
+			t.Fatalf("ms duration: %q", got)
+		}
+		if got := FormatDuration(2500 * time.Millisecond); got != "2.5s" {
+			t.Fatalf("s duration: %q", got)
+		}
+		if got := FormatDuration(65 * time.Second); got != "1m5s" {
+			t.Fatalf("m duration: %q", got)
+		}
+		if got := FormatThinkingDuration(900 * time.Millisecond); got != "" {
+			t.Fatalf("sub-1s thinking duration should be empty, got %q", got)
+		}
+		if got := FormatThinkingDuration(3400 * time.Millisecond); got != "3s" {
+			t.Fatalf("thinking duration: %q", got)
+		}
+	})
+
+	t.Run("ShortenPath", func(t *testing.T) {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			t.Skip("no home dir")
+		}
+		if got := ShortenPath(home); got != "~" {
+			t.Fatalf("home dir: got %q", got)
+		}
+		if got := ShortenPath(filepath.Join(home, "proj", "sparrow")); got != "~/proj/sparrow" {
+			t.Fatalf("sub path: got %q", got)
+		}
+		if got := ShortenPath("/tmp/other"); got != "/tmp/other" {
+			t.Fatalf("outside home: got %q", got)
+		}
+	})
+}
+
+func mustQuote(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestChatStateCoalescingAndImmediateEvents(t *testing.T) {
+	fr := newFakeChatRunner()
+	cs := NewChatState(fr, ChatStateOptions{CoalesceInterval: 40 * time.Millisecond})
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ui.Text(func() string { return fmt.Sprintf("%d", len(cs.Items.Get())) })
+	}, 400, 200)
+	defer tt.Close()
+
+	cs.BindExisting(&runner.SessionSnapshot{
+		SessionID: "s1",
+		Title:     "Coalesce",
+		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+	})
+
+	var sb strings.Builder
+	for i := range 100 {
+		sb.WriteByte('a')
+		it := timeline.Item{
+			ID:        "a1",
+			Kind:      timeline.ItemAssistant,
+			Assistant: &timeline.AssistantItem{Text: sb.String(), Streaming: true},
+		}
+		op := timeline.OpUpdate
+		if i == 0 {
+			op = timeline.OpAppend
+		}
+		fr.emit("s1", runner.SessionEvent{
+			SessionID: "s1",
+			Kind:      runner.SessionEventPatch,
+			Patch:     &timeline.Patch{Op: op, Item: &it},
+		})
+	}
+
+	// Before the 40ms timer fires, items should still be empty (coalesced).
+	tt.Frame()
+	if got := len(cs.Items.Peek()); got != 0 {
+		t.Fatalf("expected deltas to coalesce before interval, got %d items", got)
+	}
+
+	waitFor(t, tt, time.Second, func() bool {
+		items := cs.Items.Peek()
+		return len(items) == 1 && len(items[0].Text.Peek()) == 100
+	}, "coalesced 100 deltas flushed")
+
+	rowPtr := cs.Items.Peek()[0]
+
+	// ApprovalRequired flushes immediately without waiting for coalesce interval.
+	apItem := timeline.Item{
+		ID:   "approval:ap1",
+		Kind: timeline.ItemApproval,
+		Approval: &timeline.ApprovalItem{
+			ApprovalID: "ap1",
+			ToolCallID: "t1",
+			ToolName:   "bash",
+			Summary:    "rm -rf tmp",
+			Status:     timeline.ApprovalPending,
+		},
+	}
+	fr.emit("s1", runner.SessionEvent{
+		SessionID: "s1",
+		Kind:      runner.SessionEventPatch,
+		Patch:     &timeline.Patch{Op: timeline.OpAppend, Item: &apItem},
+	})
+	tt.Frame()
+	if len(cs.Items.Peek()) != 2 {
+		t.Fatalf("expected immediate approval flush, got %d items", len(cs.Items.Peek()))
+	}
+	if cs.Items.Peek()[0] != rowPtr {
+		t.Fatal("existing row pointer changed on append")
+	}
+
+	// Conflict flushes immediately.
+	fr.emit("s1", runner.SessionEvent{
+		SessionID: "s1",
+		Kind:      runner.SessionEventConflict,
+		Message:   "modified externally",
+	})
+	tt.Frame()
+	if got := cs.ConflictMsg.Peek(); got != "modified externally" {
+		t.Fatalf("expected immediate conflict msg, got %q", got)
+	}
+}
+
+func TestChatStateOpenAndBindMissingCwdAndSessionSwitch(t *testing.T) {
+	fr := newFakeChatRunner()
+	var missingSeen string
+	var missingCwd string
+
+	fr.openFn = func(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
+		if sid == "missing" {
+			return nil, &session.MissingCwdError{SessionID: sid, OriginalCwd: "/gone/path"}
+		}
+		return &runner.SessionSnapshot{
+			SessionID: sid,
+			Title:     "Title-" + sid,
+			Status:    runner.SessionStatus{SessionID: sid, State: runner.StateIdle},
+			Timeline: timeline.Snapshot{
+				Items: []timeline.Item{
+					{
+						ID:       "th1",
+						Kind:     timeline.ItemThinking,
+						Thinking: &timeline.ThinkingItem{Text: "deep thought", Streaming: false},
+					},
+				},
+			},
+		}, nil
+	}
+
+	cs := NewChatState(fr, ChatStateOptions{
+		CoalesceInterval: 5 * time.Millisecond,
+		OnMissingCwd: func(sid string, err *session.MissingCwdError) {
+			missingSeen = sid
+			missingCwd = err.OriginalCwd
+		},
+	})
+
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ui.Text(cs.Title)
+	}, 400, 200)
+	defer tt.Close()
+
+	// Missing cwd invokes callback without leaving subscriptions.
+	cs.OpenAndBind("missing", runner.OpenOptions{})
+	waitFor(t, tt, time.Second, func() bool { return missingSeen == "missing" }, "missing cwd callback")
+	if missingCwd != "/gone/path" {
+		t.Fatalf("unexpected missing cwd: %q", missingCwd)
+	}
+	if fr.activeSubs.Load() != 0 {
+		t.Fatalf("expected 0 active subs after missing cwd, got %d", fr.activeSubs.Load())
+	}
+
+	// Open session A and expand thinking block.
+	cs.OpenAndBind("sA", runner.OpenOptions{})
+	waitFor(t, tt, time.Second, func() bool { return cs.SessionID.Peek() == "sA" && len(cs.Items.Peek()) == 1 }, "sA opened")
+	cs.ToggleExpanded(cs.Items.Peek()[0])
+	if !cs.Items.Peek()[0].Expanded.Peek() {
+		t.Fatal("expected thinking row expanded")
+	}
+
+	// Reload keeps expanded state via expandedCache.
+	fr.reloadFn = func(_ context.Context, sid string) (*runner.SessionSnapshot, error) {
+		return &runner.SessionSnapshot{
+			SessionID: sid,
+			Title:     "Reloaded-" + sid,
+			Status:    runner.SessionStatus{SessionID: sid, State: runner.StateIdle},
+			Timeline: timeline.Snapshot{
+				Items: []timeline.Item{
+					{
+						ID:       "th1",
+						Kind:     timeline.ItemThinking,
+						Thinking: &timeline.ThinkingItem{Text: "deep thought updated", Streaming: false},
+					},
+				},
+			},
+		}, nil
+	}
+	cs.ReloadCurrent()
+	waitFor(t, tt, time.Second, func() bool { return cs.Title.Peek() == "Reloaded-sA" }, "sA reloaded")
+	if !cs.Items.Peek()[0].Expanded.Peek() {
+		t.Fatal("expected expanded state preserved across reload")
+	}
+
+	// Switch to session B; stale event emitted for sA must be dropped.
+	cs.OpenAndBind("sB", runner.OpenOptions{})
+	waitFor(t, tt, time.Second, func() bool { return cs.SessionID.Peek() == "sB" }, "sB opened")
+	if fr.activeSubs.Load() != 1 {
+		t.Fatalf("expected exactly 1 active sub after switch, got %d", fr.activeSubs.Load())
+	}
+	fr.emit("sA", runner.SessionEvent{
+		SessionID: "sA",
+		Kind:      runner.SessionEventConflict,
+		Message:   "stale conflict",
+	})
+	tt.Frame()
+	if cs.ConflictMsg.Peek() != "" {
+		t.Fatalf("stale sA event leaked into sB: %q", cs.ConflictMsg.Peek())
+	}
+}
+
+func TestChatStateAsyncImageDecodeAndFailure(t *testing.T) {
+	fr := newFakeChatRunner()
+	cs := NewChatState(fr, ChatStateOptions{})
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ui.Text(cs.Title)
+	}, 400, 200)
+	defer tt.Close()
+
+	validPNG := makeTinyPNGBase64(t)
+	cs.BindExisting(&runner.SessionSnapshot{
+		SessionID: "img-sess",
+		Title:     "Images",
+		Status:    runner.SessionStatus{SessionID: "img-sess", State: runner.StateIdle},
+		Timeline: timeline.Snapshot{
+			Items: []timeline.Item{
+				{
+					ID:   "u1",
+					Kind: timeline.ItemUser,
+					User: &timeline.UserItem{
+						Text: "check images",
+						Images: []timeline.ImageRef{
+							{MIMEType: "image/png", Data: validPNG},
+							{MIMEType: "image/png", Data: "!!!not-base64!!!"},
+						},
+					},
+				},
+			},
+		},
+	})
+
+	waitFor(t, tt, 2*time.Second, func() bool {
+		imgs := cs.Items.Peek()[0].Images.Peek()
+		return len(imgs) == 2 && imgs[0].Decoded && imgs[1].Decoded
+	}, "images decoded")
+
+	imgs := cs.Items.Peek()[0].Images.Peek()
+	if imgs[0].Failed || imgs[0].Source == nil {
+		t.Fatalf("expected valid PNG decoded, got failed=%v source=%v", imgs[0].Failed, imgs[0].Source)
+	}
+	if !imgs[1].Failed || imgs[1].Source != nil {
+		t.Fatalf("expected invalid image marked failed, got failed=%v source=%v", imgs[1].Failed, imgs[1].Source)
+	}
+}
+
+func TestChatStateResolveApprovalResetsOnError(t *testing.T) {
+	fr := newFakeChatRunner()
+	var errToReturn = errors.New("boom")
+	fr.resolveFn = func(_, _ string, _ agent.ApprovalDecision) error {
+		return errToReturn
+	}
+	cs := NewChatState(fr, ChatStateOptions{})
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ui.Text(cs.Title)
+	}, 400, 200)
+	defer tt.Close()
+
+	cs.BindExisting(&runner.SessionSnapshot{
+		SessionID: "ap-sess",
+		Status:    runner.SessionStatus{SessionID: "ap-sess", State: runner.StateAwaitingApproval},
+		Timeline: timeline.Snapshot{
+			Items: []timeline.Item{
+				{
+					ID:   "approval:a1",
+					Kind: timeline.ItemApproval,
+					Approval: &timeline.ApprovalItem{
+						ApprovalID: "a1",
+						ToolCallID: "t1",
+						ToolName:   "bash",
+						Status:     timeline.ApprovalPending,
+					},
+				},
+			},
+		},
+	})
+
+	row := cs.Items.Peek()[0]
+	cs.ResolveApproval("a1", agent.ApprovalDecision{Allow: true, Scope: agent.ApprovalScopeOnce})
+	if !row.Approval.Peek().Submitting {
+		t.Fatal("expected Submitting=true immediately on ResolveApproval")
+	}
+
+	waitFor(t, tt, time.Second, func() bool {
+		return !row.Approval.Peek().Submitting
+	}, "Submitting reset after error")
+}

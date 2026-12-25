@@ -1,0 +1,102 @@
+package components
+
+import (
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/sparrow-agent/sparrow/app/state"
+	"github.com/sparrow-agent/sparrow/app/theme"
+	"github.com/sparrow-agent/sparrow/core/timeline"
+)
+
+// NoticeBanner renders compaction, conflict, abort, error, and informational
+// timeline notice rows.
+func NoticeBanner(row *state.TimelineRow, onReload func()) {
+	ui.DynamicOn(func() timeline.NoticeKind {
+		return row.Notice.Get().Kind
+	}, func(kind timeline.NoticeKind) {
+		switch kind {
+		case timeline.NoticeCompaction:
+			ui.Row().Style(s.Width(s.Fill), s.MaxWidth(820), s.Align(s.Center), s.Gap(8), s.Padding(4, 0)).Children(func() {
+				ui.Box().Style(s.Height(1), s.Grow(1), s.Background(s.Palette.Border))
+				ui.Text(func() string {
+					n := row.Notice.Get()
+					if n.Body != "" {
+						return n.Title + " · " + n.Body
+					}
+					return n.Title
+				}).Style(theme.Muted)
+				ui.Box().Style(s.Height(1), s.Grow(1), s.Background(s.Palette.Border))
+			})
+
+		case timeline.NoticeConflict:
+			ui.Row().Style(theme.BannerWarning, s.MaxWidth(820), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+				ui.Text(func() string {
+					n := row.Notice.Get()
+					if n.Body != "" {
+						return n.Title + "：" + n.Body
+					}
+					return n.Title
+				}).Selectable().Style(theme.Body, s.Grow(1))
+				ui.Button("重新加载").OnClick(func() {
+					if onReload != nil {
+						onReload()
+					}
+				})
+			})
+
+		case timeline.NoticeErrorKind:
+			ui.Column().Style(theme.BannerError, s.MaxWidth(820)).Children(func() {
+				ui.Show(func() bool { return row.Notice.Get().Title != "" }, func() {
+					ui.Text(func() string { return row.Notice.Get().Title }).
+						Style(theme.Subtitle, s.TextColor(s.Palette.Danger))
+				})
+				ui.Show(func() bool { return row.Notice.Get().Body != "" }, func() {
+					ui.Text(func() string { return row.Notice.Get().Body }).
+						Selectable().
+						Style(theme.Body)
+				})
+			})
+
+		case timeline.NoticeAbort:
+			ui.Row().Style(s.Width(s.Fill), s.MaxWidth(820), s.Align(s.Center), s.Gap(8), s.Padding(4, 0)).Children(func() {
+				ui.Box().Style(s.Height(1), s.Grow(1), s.Background(s.Palette.Border))
+				ui.Text(func() string {
+					if t := row.Notice.Get().Title; t != "" {
+						return t
+					}
+					return "已中止本次生成"
+				}).Style(theme.Muted)
+				ui.Box().Style(s.Height(1), s.Grow(1), s.Background(s.Palette.Border))
+			})
+
+		default:
+			st := theme.NoticeCard
+			switch row.Notice.Get().Level {
+			case timeline.NoticeWarning:
+				st = s.Of(theme.BannerWarning, s.MaxWidth(820))
+			case timeline.NoticeError:
+				st = s.Of(theme.BannerError, s.MaxWidth(820))
+			}
+			ui.Column().Style(st).Children(func() {
+				ui.Show(func() bool { return row.Notice.Get().Title != "" }, func() {
+					ui.Text(func() string { return row.Notice.Get().Title }).Style(theme.Body)
+				})
+				ui.Show(func() bool { return row.Notice.Get().Body != "" }, func() {
+					ui.Text(func() string { return row.Notice.Get().Body }).Selectable().Style(theme.Muted)
+				})
+			})
+		}
+	})
+}
+
+// ConflictBanner renders the sticky top external-modification warning bar.
+func ConflictBanner(msg *ui.Signal[string], onReload func()) {
+	ui.Row().Style(theme.BannerWarning, s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+		ui.Text(msg).Selectable().Style(theme.Body, s.Grow(1))
+		ui.Button("重新加载").OnClick(func() {
+			if onReload != nil {
+				onReload()
+			}
+		})
+	})
+}
