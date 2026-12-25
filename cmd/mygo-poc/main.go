@@ -46,9 +46,9 @@ func main() {
 
 	envRes := shellenv.Apply(context.Background(), shellenv.ProbeOptions{})
 
+	termState := newTerminalState()
 	mygo.App.WhenReady(func() {
-		var closeHook func()
-		win := mygo.NewWindow(mygo.WindowOptions{
+		mygo.NewWindow(mygo.WindowOptions{
 			Title:  "MyGo PoC Suite — Stage 0 (v1.0.0-beta.16)",
 			Width:  1120,
 			Height: 780,
@@ -57,9 +57,6 @@ func main() {
 				tab := ui.NewSignal(initialTab)
 				mode := ui.NewSignal(theme.CurrentMode())
 				metrics := newMetricsCollector(c)
-
-				termState := newTerminalState()
-				closeHook = termState.closeAll
 
 				ui.Column().Style(theme.Page).Children(func() {
 					// Top navigation & theme toggle bar
@@ -96,14 +93,12 @@ func main() {
 				})
 			}),
 		})
-		win.OnClosed(func() {
-			if closeHook != nil {
-				closeHook()
-			}
-		})
 	})
 
-	if err := mygo.App.Run(); err != nil {
+	err := mygo.App.Run()
+	// View cleanup cancels any active shell. Wait off the event loop for its exit.
+	termState.sessions.Wait()
+	if err != nil {
 		log.Fatal(err)
 	}
 }
