@@ -1484,3 +1484,123 @@ func TestAtomicApplyToEnqueueOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestSubscribeSnapshotAtomicSeqAndErrors(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
+
+	// Not open -> ErrSessionNotOpen.
+	if _, _, err := m.SubscribeSnapshot("missing", func(SessionEvent) {}); !errors.Is(err, ErrSessionNotOpen) {
+		t.Fatalf("expected ErrSessionNotOpen, got %v", err)
+	}
+	if _, _, err := m.SubscribeSnapshot("missing", nil); err == nil {
+		t.Fatal("expected error for nil callback")
+	}
+
+	snap, err := m.CreateSession(context.Background(), CreateOptions{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := snap.SessionID
+	ms := m.getSession(sid)
+
+	// Emit one event before subscribing so snap.Seq > 0.
+	ms.handleAgentEvent(agent.MessageDeltaEvent{TurnID: "t1", MessageID: "m1", Text: "before"})
+
+	var mu sync.Mutex
+	var got []SessionEvent
+	subSnap, unsub, err := m.SubscribeSnapshot(sid, func(ev SessionEvent) {
+		mu.Lock()
+		got = append(got, ev)
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("SubscribeSnapshot failed: %v", err)
+	}
+	if subSnap.Seq == 0 {
+		t.Fatalf("expected subSnap.Seq > 0 after pre-subscribe event, got 0")
+	}
+
+	ms.handleAgentEvent(agent.MessageDeltaEvent{TurnID: "t1", MessageID: "m1", Text: "after1"})
+	ms.handleAgentEvent(agent.MessageDeltaEvent{TurnID: "t1", MessageID: "m1", Text: "after2"})
+
+	mu.Lock()
+	if len(got) != 2 {
+		t.Fatalf("expected 2 post-subscribe events, got %d", len(got))
+	}
+	if got[0].Seq <= subSnap.Seq || got[1].Seq <= got[0].Seq {
+		t.Fatalf("expected strictly increasing Seq > %d, got %d, %d", subSnap.Seq, got[0].Seq, got[1].Seq)
+	}
+	mu.Unlock()
+
+	unsub()
+	ms.handleAgentEvent(agent.MessageDeltaEvent{TurnID: "t1", MessageID: "m1", Text: "after-unsub"})
+
+	mu.Lock()
+	if len(got) != 2 {
+		t.Fatalf("expected no events after unsub, got %d", len(got))
+	}
+	mu.Unlock()
+
+	if err := m.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.SubscribeSnapshot(sid, func(SessionEvent) {}); !errors.Is(err, agent.ErrSessionClosed) {
+		t.Fatalf("expected ErrSessionClosed after Close, got %v", err)
+	}
+}
+
+func TestStaleHandleEpochDroppedAfterReload(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
+
+	snap, err := m.CreateSession(context.Background(), CreateOptions{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := snap.SessionID
+	oldMS := m.getSession(sid)
+	oldEpoch := snap.Epoch
+	if oldEpoch == 0 {
+		t.Fatal("expected non-zero initial handle epoch")
+	}
+
+	// Simulate an old handle dispatcher emitting a stale Conflict after reload.
+	reloaded, err := m.ReloadSession(context.Background(), sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Epoch <= oldEpoch {
+		t.Fatalf("expected reloaded epoch > %d, got %d", oldEpoch, reloaded.Epoch)
+	}
+
+	var mu sync.Mutex
+	var conflicts []SessionEvent
+	var statuses []SessionEvent
+	_, unsub, err := m.SubscribeSnapshot(sid, func(ev SessionEvent) {
+		mu.Lock()
+		switch ev.Kind {
+		case SessionEventConflict:
+			conflicts = append(conflicts, ev)
+		case SessionEventStatus:
+			statuses = append(statuses, ev)
+		}
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsub()
+
+	// Even with a higher Seq than the reloaded handle's Seq, old Epoch must be dropped.
+	m.emitSession(SessionEvent{SessionID: sid, Epoch: oldEpoch, Seq: 999, Kind: SessionEventConflict, Message: "stale conflict"})
+	staleStatus := SessionStatus{SessionID: sid, State: StateRunning, HasConflict: true}
+	m.emitSession(SessionEvent{SessionID: sid, Epoch: oldEpoch, Seq: 1000, Kind: SessionEventStatus, Status: &staleStatus})
+	_ = oldMS
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(conflicts) != 0 || len(statuses) != 0 {
+		t.Fatalf("expected stale epoch events dropped, got conflicts=%d statuses=%d", len(conflicts), len(statuses))
+	}
+}

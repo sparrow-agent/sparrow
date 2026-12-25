@@ -63,6 +63,7 @@ type SessionManager struct {
 	deleting        map[string]bool
 	sessionGen      map[string]uint64
 	nextSubID       uint64
+	nextHandleEpoch uint64
 	subs            map[string][]sessionSubscriber
 	globalSubs      []globalSubscriber
 }
@@ -97,6 +98,8 @@ type managedSession struct {
 
 	// Ordered per-session event queue ensuring Patch/Status/Global events are
 	// delivered strictly in the order produced under ms.mu.
+	epoch       uint64
+	eventSeq    uint64
 	dispatching bool
 	eventQ      []queuedEvent
 }
@@ -256,7 +259,11 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 		ms.closeHandle()
 		return nil, agent.ErrSessionClosed
 	}
+	m.nextHandleEpoch++
+	epoch := m.nextHandleEpoch
 	ms.mu.Lock()
+	ms.epoch = epoch
+	snap.Epoch = epoch
 	ms.unsub = unsub
 	shouldDispatch := ms.enqueueLocked(nil, []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: true}})
 	ms.mu.Unlock()
@@ -319,8 +326,12 @@ func (m *SessionManager) OpenSession(ctx context.Context, sessionID string, opts
 		winner.touch(m.clock())
 		return winner.snapshot(), nil
 	}
-	st := snap.Status
+	m.nextHandleEpoch++
+	epoch := m.nextHandleEpoch
 	ms.mu.Lock()
+	ms.epoch = epoch
+	snap.Epoch = epoch
+	st := snap.Status
 	shouldDispatch := ms.enqueueLocked(nil, []GlobalEvent{{SessionID: sessionID, Status: &st}})
 	ms.mu.Unlock()
 	m.sessions[sessionID] = ms
@@ -912,8 +923,12 @@ func (m *SessionManager) ReloadSession(ctx context.Context, sessionID string) (*
 		ms.closeHandle()
 		return winner.snapshot(), nil
 	}
-	st := snap.Status
+	m.nextHandleEpoch++
+	epoch := m.nextHandleEpoch
 	ms.mu.Lock()
+	ms.epoch = epoch
+	snap.Epoch = epoch
+	st := snap.Status
 	shouldDispatch := ms.enqueueLocked(
 		[]SessionEvent{
 			{SessionID: sessionID, Kind: SessionEventReloaded, Snapshot: snap},
@@ -993,6 +1008,39 @@ func (m *SessionManager) Subscribe(sessionID string, fn func(SessionEvent)) func
 	m.subs[sessionID] = append(m.subs[sessionID], sessionSubscriber{id: id, fn: fn})
 	m.mu.Unlock()
 
+	return m.makeUnsub(sessionID, id)
+}
+
+// SubscribeSnapshot atomically registers fn for sessionID's future events and
+// captures the current SessionSnapshot under m.mu -> ms.mu. Every mutation
+// already reflected in snap has Seq <= snap.Seq, and every subsequent mutation
+// is guaranteed to be delivered to fn with Seq > snap.Seq.
+func (m *SessionManager) SubscribeSnapshot(sessionID string, fn func(SessionEvent)) (*SessionSnapshot, func(), error) {
+	if fn == nil {
+		return nil, nil, fmt.Errorf("runner: subscriber callback must not be nil")
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, nil, agent.ErrSessionClosed
+	}
+	ms := m.sessions[sessionID]
+	if ms == nil {
+		m.mu.Unlock()
+		return nil, nil, ErrSessionNotOpen
+	}
+	m.nextSubID++
+	id := m.nextSubID
+	m.subs[sessionID] = append(m.subs[sessionID], sessionSubscriber{id: id, fn: fn})
+	ms.mu.Lock()
+	snap := ms.snapshotLocked()
+	ms.mu.Unlock()
+	m.mu.Unlock()
+
+	return snap, m.makeUnsub(sessionID, id), nil
+}
+
+func (m *SessionManager) makeUnsub(sessionID string, id uint64) func() {
 	return func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -1316,7 +1364,10 @@ func (ms *managedSession) enqueueLocked(sessEvents []SessionEvent, globalEvents 
 		return false
 	}
 	for i := range sessEvents {
+		ms.eventSeq++
 		ev := sessEvents[i]
+		ev.Epoch = ms.epoch
+		ev.Seq = ms.eventSeq
 		ms.eventQ = append(ms.eventQ, queuedEvent{session: &ev})
 	}
 	for i := range globalEvents {
@@ -1383,6 +1434,10 @@ func (ms *managedSession) statusLocked() SessionStatus {
 func (ms *managedSession) snapshot() *SessionSnapshot {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
+	return ms.snapshotLocked()
+}
+
+func (ms *managedSession) snapshotLocked() *SessionSnapshot {
 	return &SessionSnapshot{
 		SessionID:     ms.id,
 		Title:         ms.title,
@@ -1390,6 +1445,8 @@ func (ms *managedSession) snapshot() *SessionSnapshot {
 		Model:         ms.model,
 		Provider:      ms.provider,
 		ThinkingLevel: ms.thinkingLevel,
+		Epoch:         ms.epoch,
+		Seq:           ms.eventSeq,
 		Status:        ms.statusLocked(),
 		Timeline:      ms.reducer.Snapshot(),
 	}
@@ -1490,6 +1547,20 @@ func (m *SessionManager) prepareContentParts(provider, model string, req SendReq
 
 func (m *SessionManager) emitSession(ev SessionEvent) {
 	m.mu.RLock()
+	if ev.Epoch != 0 && ev.Kind != SessionEventDeleted {
+		cur := m.sessions[ev.SessionID]
+		if cur == nil {
+			m.mu.RUnlock()
+			return
+		}
+		cur.mu.Lock()
+		curEpoch := cur.epoch
+		cur.mu.Unlock()
+		if curEpoch != ev.Epoch {
+			m.mu.RUnlock()
+			return
+		}
+	}
 	list := m.subs[ev.SessionID]
 	var fns []func(SessionEvent)
 	if len(list) > 0 {

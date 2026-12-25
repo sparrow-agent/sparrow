@@ -94,8 +94,13 @@ type SessionSnapshot struct {
 	Model         string
 	Provider      string
 	ThinkingLevel string
-	Status        SessionStatus
-	Timeline      timeline.Snapshot
+	// Epoch is the monotonic handle epoch assigned when this session handle is
+	// published; it advances across ReloadSession and reaper re-opens.
+	Epoch uint64
+	// Seq is the monotonic per-handle event sequence included in this snapshot.
+	Seq      uint64
+	Status   SessionStatus
+	Timeline timeline.Snapshot
 }
 
 // SessionEventKind discriminates events emitted on per-session subscriptions.
@@ -117,11 +122,16 @@ const (
 // SessionEvent is delivered to subscribers registered via Subscribe.
 type SessionEvent struct {
 	SessionID string
-	Kind      SessionEventKind
-	Patch     *timeline.Patch
-	Status    *SessionStatus
-	Snapshot  *SessionSnapshot // populated when Kind == SessionEventReloaded
-	Message   string           // populated when Kind == SessionEventConflict
+	// Epoch identifies the managed session handle that produced this event.
+	Epoch uint64
+	// Seq is the monotonic per-handle sequence number assigned when enqueued
+	// (0 for unsequenced events such as SessionEventDeleted).
+	Seq      uint64
+	Kind     SessionEventKind
+	Patch    *timeline.Patch
+	Status   *SessionStatus
+	Snapshot *SessionSnapshot // populated when Kind == SessionEventReloaded
+	Message  string           // populated when Kind == SessionEventConflict
 }
 
 // GlobalEvent notifies sidebar and app-level observers about status changes or

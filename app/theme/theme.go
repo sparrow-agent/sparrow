@@ -50,6 +50,84 @@ var (
 	Muted    = s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 	Mono     = s.Of(s.FontSize(12), s.Font("Menlo"), s.TextColor(s.Palette.Text))
 	Rule     = s.Of(s.Height(1), s.Width(s.Fill), s.Background(s.Palette.Border))
+
+	UserBubble = s.Of(
+		s.Padding(10, 14),
+		s.Radius(12),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.MaxWidth(680),
+		s.Gap(8),
+	)
+	AssistantWrap = s.Of(
+		s.Width(s.Fill),
+		s.MaxWidth(820),
+		s.Gap(6),
+	)
+	ThinkingCard = s.Of(
+		s.Padding(8, 12),
+		s.Radius(8),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Gap(6),
+		s.Width(s.Fill),
+		s.MaxWidth(820),
+	)
+	ToolCard = s.Of(
+		s.Padding(10, 12),
+		s.Radius(8),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Gap(6),
+		s.Width(s.Fill),
+		s.MaxWidth(820),
+	)
+	ApprovalCard = s.Of(
+		s.Padding(12, 14),
+		s.Radius(8),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(2),
+		s.BorderColor(s.Palette.Warning),
+		s.Gap(8),
+		s.Width(s.Fill),
+		s.MaxWidth(820),
+	)
+	BannerWarning = s.Of(
+		s.Padding(8, 12),
+		s.Radius(6),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Warning),
+		s.Background(s.Palette.Surface),
+		s.Gap(8),
+		s.Width(s.Fill),
+	)
+	BannerError = s.Of(
+		s.Padding(8, 12),
+		s.Radius(6),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Danger),
+		s.Background(s.Palette.Surface),
+		s.Gap(6),
+		s.Width(s.Fill),
+	)
+	NoticeCard = s.Of(
+		s.Padding(6, 12),
+		s.Radius(6),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Background(s.Palette.Surface),
+		s.Gap(6),
+		s.Width(s.Fill),
+		s.MaxWidth(820),
+	)
+	CodeMono = s.Of(
+		s.FontSize(12),
+		s.Font("Menlo"),
+		s.TextColor(s.Palette.Text),
+	)
 )
 
 // CurrentMode returns the current MyGo theme source mapped to Mode.

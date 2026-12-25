@@ -1,0 +1,208 @@
+// Package chat implements the virtualized main conversation view.
+package chat
+
+import (
+	"strings"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
+	"github.com/sparrow-agent/sparrow/app/components"
+	"github.com/sparrow-agent/sparrow/app/state"
+	"github.com/sparrow-agent/sparrow/app/theme"
+	"github.com/sparrow-agent/sparrow/core/timeline"
+)
+
+// NewMarkdownOptions returns the shared markdown.Options used for assistant
+// streaming replies, restricting external links to http, https, and mailto.
+func NewMarkdownOptions() *markdown.Options {
+	return &markdown.Options{
+		PreserveLineBreaks: true,
+		OnLink: func(rawURL string) bool {
+			if strings.HasPrefix(rawURL, "http://") ||
+				strings.HasPrefix(rawURL, "https://") ||
+				strings.HasPrefix(rawURL, "mailto:") {
+				return false
+			}
+			return true
+		},
+		CodeBlock: func(b *markdown.CodeBlockView) {
+			markdown.DefaultCodeBlock(b)
+		},
+	}
+}
+
+// View renders the main conversation view with header bar, external conflict
+// banner, virtualized timeline list, image preview dialog, and bottom composer slot.
+func View(chat *state.ChatState, composerSlot func()) {
+	viewWithOptions(chat, composerSlot, NewMarkdownOptions(), nil)
+}
+
+func viewWithOptions(chat *state.ChatState, composerSlot func(), mdOpts *markdown.Options, onRowMount func(*state.TimelineRow)) {
+	c := ui.Current()
+	chat.Bind(c)
+	ui.OnCleanup(chat.Dispose)
+
+	if mdOpts == nil {
+		mdOpts = NewMarkdownOptions()
+	}
+
+	previewImg := ui.NewSignal[*state.DecodedImage](nil)
+	ui.DialogFor(previewImg, func(img *state.DecodedImage, panel ui.Element) {
+		panel.Style(s.Gap(12), s.Align(s.Center))
+		ui.Image(func() ui.ImageSource { return img.Source }).
+			Style(s.MaxWidth(760), s.MaxHeight(520), s.Radius(6))
+		ui.Button("关闭").OnClick(func() {
+			previewImg.Set(nil)
+		})
+	})
+
+	var list *ui.ListElement[*state.TimelineRow, string]
+
+	toggleRow := func(row *state.TimelineRow) {
+		if list != nil && list.Valid() {
+			list.HoldPlace()
+		}
+		chat.ToggleExpanded(row)
+	}
+
+	ui.Column().Style(
+		s.Grow(1),
+		s.MinHeight(0),
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(s.Palette.Background),
+	).Children(func() {
+		// HeaderBar
+		ui.Row().Style(
+			s.NoShrink(true),
+			s.Width(s.Fill),
+			s.Padding(10, 16),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(s.Palette.Border),
+			s.Background(s.Palette.Surface),
+			s.Gap(12),
+		).Children(func() {
+			ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Text(func() string {
+					if t := chat.Title.Get(); t != "" {
+						return t
+					}
+					if chat.SessionID.Get() == "" {
+						return "Sparrow"
+					}
+					return "新会话"
+				}).Style(theme.Subtitle, s.NoWrap(true), s.MaxLines(1))
+				ui.Show(func() bool { return chat.Cwd.Get() != "" }, func() {
+					ui.Text(func() string {
+						return state.ShortenPath(chat.Cwd.Get())
+					}).Style(theme.Muted, s.NoWrap(true), s.MaxLines(1))
+				})
+			})
+
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Show(func() bool { return chat.Model.Get() != "" }, func() {
+					ui.Badge(chat.Model)
+				})
+				ui.Show(func() bool {
+					th := chat.Thinking.Get()
+					return th != "" && th != "off"
+				}, func() {
+					ui.Badge(func() string { return "Thinking: " + chat.Thinking.Get() })
+				})
+			})
+		})
+
+		// ConflictBanner
+		ui.Show(func() bool { return chat.ConflictMsg.Get() != "" }, func() {
+			ui.Column().Style(s.NoShrink(true), s.Width(s.Fill), s.Padding(8, 16, 0, 16)).Children(func() {
+				components.ConflictBanner(chat.ConflictMsg, chat.ReloadCurrent)
+			})
+		})
+
+		// MessageArea — strictly bounded for virtualized ui.List (never inside ScrollView).
+		ui.Column().Style(
+			s.Grow(1),
+			s.MinHeight(0),
+			s.Width(s.Fill),
+			s.Position(s.Relative),
+		).Children(func() {
+			list = ui.List(chat.Items, func(r *state.TimelineRow) string { return r.ID }, func(row *state.TimelineRow, _ ui.ListRow) {
+				if onRowMount != nil {
+					onRowMount(row)
+				}
+				switch row.Kind {
+				case timeline.ItemUser:
+					components.UserBubble(row, func(img *state.DecodedImage) {
+						previewImg.Set(img)
+					})
+				case timeline.ItemThinking:
+					components.ThinkingBlock(row, toggleRow)
+				case timeline.ItemAssistant:
+					components.AssistantMarkdown(row, mdOpts)
+				case timeline.ItemToolCall:
+					components.ToolCallCard(row, toggleRow)
+				case timeline.ItemApproval:
+					components.ApprovalCard(row, chat.ResolveApproval)
+				case timeline.ItemNotice:
+					components.NoticeBanner(row, chat.ReloadCurrent)
+				}
+			}).
+				FollowEnd().
+				EstimatedRowHeight(96).
+				RowStyle(s.Padding(6, 16)).
+				Label("Conversation timeline").
+				Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill))
+
+			// Empty state rendered inside the list only when Items is empty.
+			list.Children(func() {
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Height(s.Fill),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Gap(6),
+					s.Padding(24),
+				).Children(func() {
+					ui.Text(func() string {
+						if chat.SessionID.Get() == "" {
+							return "选择或新建一个会话"
+						}
+						return "开始对话"
+					}).Style(theme.Subtitle)
+					ui.Text(func() string {
+						if chat.SessionID.Get() == "" {
+							return "从左侧栏打开已有会话，或点击「新建会话」选择项目目录。"
+						}
+						return "在下方输入任务指令，支持多行输入、截图粘贴与文件拖拽。"
+					}).Style(theme.Muted)
+				})
+			})
+
+			// Floating jump-to-bottom button when scrolled away from end.
+			ui.Show(func() bool {
+				return len(chat.Items.Get()) > 0 && list != nil && !list.AtEnd()
+			}, func() {
+				ui.Box().Style(
+					s.Position(s.Absolute),
+					s.Bottom(16),
+					s.Right(20),
+					s.ZIndex(10),
+				).Children(func() {
+					ui.Button("↓ 回到底部").OnClick(func() {
+						if list != nil && list.Valid() {
+							list.ScrollToEnd()
+						}
+					})
+				})
+			})
+		})
+
+		// ComposerSlot
+		if composerSlot != nil {
+			composerSlot()
+		}
+	})
+}
