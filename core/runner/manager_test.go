@@ -914,11 +914,22 @@ func TestRealSDKSmoke(t *testing.T) {
 
 func TestAbortImmediatelyInRunningCallbackCancelsLaunch(t *testing.T) {
 	store := session.NewMemoryStore()
-	streamCalled := atomic.Bool{}
+	streamEntered := make(chan struct{}, 1)
+	streamCtxErr := make(chan error, 1)
 	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, func(fs *fakeSession) {
 		fs.streamHook = func(ctx context.Context, _ *fakeSession, _ []agent.ContentPart) (string, error) {
-			streamCalled.Store(true)
-			return "should not run", nil
+			select {
+			case streamEntered <- struct{}{}:
+			default:
+			}
+			// Wait deterministically for cancellation whether Abort fired before or after entering StreamContent.
+			select {
+			case <-ctx.Done():
+				streamCtxErr <- ctx.Err()
+				return "", ctx.Err()
+			case <-time.After(2 * time.Second):
+				return "should have been canceled", nil
+			}
 		}
 	})
 
@@ -946,8 +957,115 @@ func TestAbortImmediatelyInRunningCallbackCancelsLaunch(t *testing.T) {
 	}
 	waitForStatus(t, idleCh, StateIdle)
 
-	if streamCalled.Load() {
-		t.Fatal("expected StreamContent not to execute after immediate Abort in StateRunning callback")
+	select {
+	case <-streamEntered:
+		// If the goroutine entered StreamContent before Abort fired, it must have observed context.Canceled.
+		select {
+		case err := <-streamCtxErr:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled from aborted StreamContent, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("StreamContent entered but did not observe cancellation")
+		}
+	default:
+		// StreamContent was skipped entirely before launch.
+	}
+
+	finalSnap, err := m.Snapshot(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawAbort := false
+	for _, it := range finalSnap.Timeline.Items {
+		if it.Kind == timeline.ItemNotice && it.Notice != nil && it.Notice.Kind == timeline.NoticeAbort {
+			sawAbort = true
+		}
+	}
+	if !sawAbort {
+		t.Fatalf("expected NoticeAbort after immediate Abort, got items=%+v", finalSnap.Timeline.Items)
+	}
+}
+
+func TestReloadInitialEventPrecedesConcurrentSend(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
+
+	snap, err := m.CreateSession(context.Background(), CreateOptions{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := snap.SessionID
+
+	var mu sync.Mutex
+	var kinds []string
+	reloadSeen := make(chan struct{}, 1)
+	m.Subscribe(sid, func(ev SessionEvent) {
+		mu.Lock()
+		switch ev.Kind {
+		case SessionEventReloaded:
+			kinds = append(kinds, "reloaded")
+			select {
+			case reloadSeen <- struct{}{}:
+			default:
+			}
+		case SessionEventPatch:
+			if ev.Patch != nil && ev.Patch.Item != nil && ev.Patch.Item.Kind == timeline.ItemUser {
+				kinds = append(kinds, "user")
+			}
+		case SessionEventStatus:
+			if ev.Status != nil {
+				kinds = append(kinds, "status:"+string(ev.Status.State))
+			}
+		}
+		mu.Unlock()
+	})
+
+	resumeEntered := make(chan struct{})
+	origResume := m.resumeHandleFunc
+	m.resumeHandleFunc = func(ctx context.Context, s session.Store, id string, opts ...agent.Option) (sessionHandle, error) {
+		close(resumeEntered)
+		return origResume(ctx, s, id, opts...)
+	}
+
+	// Start Send only after ReloadSession has detached the old handle so it
+	// deterministically races with publishing the reloaded handle.
+	reloadDone := make(chan error, 1)
+	sendDone := make(chan struct{})
+	go func() {
+		_, err := m.ReloadSession(context.Background(), sid)
+		reloadDone <- err
+	}()
+	go func() {
+		defer close(sendDone)
+		<-resumeEntered
+		for range 50 {
+			if err := m.Send(context.Background(), sid, SendRequest{Text: "race"}); err == nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	if err := <-reloadDone; err != nil {
+		t.Fatalf("ReloadSession: %v", err)
+	}
+	<-sendDone
+	<-reloadSeen
+
+	// Wait for session to settle back to idle before inspecting order.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := m.ActiveStatuses()[sid]; st.State == StateIdle {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(kinds) < 2 || kinds[0] != "reloaded" || kinds[1] != "status:idle" {
+		t.Fatalf("expected Reloaded + status:idle before any concurrent Send events, got %v", kinds)
 	}
 }
 

@@ -244,24 +244,25 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 	// Subscribe BEFORE publishing ms to m.sessions so no concurrent Send/Close/Delete
 	// can miss events or race on ms.unsub.
 	unsub := sess.Subscribe(ms.handleAgentEvent)
-	ms.mu.Lock()
-	ms.unsub = unsub
-	ms.mu.Unlock()
+	snap := ms.snapshot()
+	st := snap.Status
 
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
+		ms.mu.Lock()
+		ms.unsub = unsub
+		ms.mu.Unlock()
 		ms.closeHandle()
 		return nil, agent.ErrSessionClosed
 	}
+	ms.mu.Lock()
+	ms.unsub = unsub
+	shouldDispatch := ms.enqueueLocked(nil, []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: true}})
+	ms.mu.Unlock()
 	m.sessions[ms.id] = ms
 	m.mu.Unlock()
 
-	snap := ms.snapshot()
-	st := snap.Status
-	ms.mu.Lock()
-	shouldDispatch := ms.enqueueLocked(nil, []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: true}})
-	ms.mu.Unlock()
 	if shouldDispatch {
 		ms.flushEvents()
 	}
@@ -318,13 +319,13 @@ func (m *SessionManager) OpenSession(ctx context.Context, sessionID string, opts
 		winner.touch(m.clock())
 		return winner.snapshot(), nil
 	}
-	m.sessions[sessionID] = ms
-	m.mu.Unlock()
-
 	st := snap.Status
 	ms.mu.Lock()
 	shouldDispatch := ms.enqueueLocked(nil, []GlobalEvent{{SessionID: sessionID, Status: &st}})
 	ms.mu.Unlock()
+	m.sessions[sessionID] = ms
+	m.mu.Unlock()
+
 	if shouldDispatch {
 		ms.flushEvents()
 	}
@@ -911,9 +912,6 @@ func (m *SessionManager) ReloadSession(ctx context.Context, sessionID string) (*
 		ms.closeHandle()
 		return winner.snapshot(), nil
 	}
-	m.sessions[sessionID] = ms
-	m.mu.Unlock()
-
 	st := snap.Status
 	ms.mu.Lock()
 	shouldDispatch := ms.enqueueLocked(
@@ -924,6 +922,9 @@ func (m *SessionManager) ReloadSession(ctx context.Context, sessionID string) (*
 		[]GlobalEvent{{SessionID: sessionID, Status: &st, ListDirty: true}},
 	)
 	ms.mu.Unlock()
+	m.sessions[sessionID] = ms
+	m.mu.Unlock()
+
 	if shouldDispatch {
 		ms.flushEvents()
 	}
