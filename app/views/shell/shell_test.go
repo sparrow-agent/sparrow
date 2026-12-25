@@ -1,0 +1,125 @@
+package shell
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/sparrow-agent/sparrow-agent/agent"
+	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow-agent/session"
+	"github.com/sparrow-agent/sparrow/app/theme"
+	"github.com/sparrow-agent/sparrow/app/views/sidebar"
+	"github.com/sparrow-agent/sparrow/core/projects"
+	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/shellenv"
+)
+
+type stubAppRunner struct{}
+
+func (stubAppRunner) CreateSession(context.Context, runner.CreateOptions) (*runner.SessionSnapshot, error) {
+	return &runner.SessionSnapshot{SessionID: "s1", Status: runner.SessionStatus{SessionID: "s1", State: runner.StateIdle}}, nil
+}
+func (stubAppRunner) OpenSession(context.Context, string, runner.OpenOptions) (*runner.SessionSnapshot, error) {
+	return nil, runner.ErrSessionNotOpen
+}
+func (stubAppRunner) Snapshot(string) (*runner.SessionSnapshot, error) {
+	return nil, runner.ErrSessionNotOpen
+}
+func (stubAppRunner) ReloadSession(context.Context, string) (*runner.SessionSnapshot, error) {
+	return nil, runner.ErrSessionNotOpen
+}
+func (stubAppRunner) ResolveApproval(string, string, agent.ApprovalDecision) error { return nil }
+func (stubAppRunner) Subscribe(string, func(runner.SessionEvent)) func()           { return func() {} }
+func (stubAppRunner) SubscribeSnapshot(string, func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
+	return nil, nil, runner.ErrSessionNotOpen
+}
+func (stubAppRunner) SetPinnedSession(string)                                    {}
+func (stubAppRunner) DeleteSession(context.Context, string) error                { return nil }
+func (stubAppRunner) SubscribeGlobal(func(runner.GlobalEvent)) func()            { return func() {} }
+func (stubAppRunner) ActiveStatuses() map[string]runner.SessionStatus            { return nil }
+func (stubAppRunner) Send(context.Context, string, runner.SendRequest) error     { return nil }
+func (stubAppRunner) Steer(context.Context, string, runner.SendRequest) error    { return nil }
+func (stubAppRunner) FollowUp(context.Context, string, runner.SendRequest) error { return nil }
+func (stubAppRunner) Abort(string) error                                         { return nil }
+func (stubAppRunner) SetModel(context.Context, string, string, ...agent.SetModelOption) error {
+	return nil
+}
+func (stubAppRunner) SetThinkingLevel(context.Context, string, string) error { return nil }
+func (stubAppRunner) Compact(context.Context, string, string) (*agent.CompactionResult, error) {
+	return &agent.CompactionResult{}, nil
+}
+
+type stubProjects struct{}
+
+func (stubProjects) List(context.Context) ([]projects.ProjectView, error) {
+	return []projects.ProjectView{
+		{
+			Cwd:    "/work/demo",
+			Name:   "demo",
+			Exists: true,
+			Sessions: []session.Summary{
+				{ID: "s1", Title: "Hello Sparrow", Model: "claude-sonnet-4"},
+			},
+		},
+	}, nil
+}
+func (stubProjects) RegisterProject(string) error { return nil }
+func (stubProjects) ForkToNewCwd(string, string, string) (*session.Summary, error) {
+	return &session.Summary{ID: "fork-1"}, nil
+}
+
+func TestShellViewIntegrationDiagnosticsAndTheme(t *testing.T) {
+	envRes := shellenv.ProbeResult{
+		Shell:      "/bin/zsh",
+		Applied:    true,
+		PATHBefore: "/usr/bin:/bin",
+		PATHAfter:  "/opt/homebrew/bin:/usr/bin:/bin",
+	}
+	catalog := config.NewCatalog([]config.ModelEntry{
+		{ID: "claude-sonnet-4", Label: "Sonnet 4", Provider: "anthropic"},
+	})
+
+	tt := ui.NewTester(viewWithOptions(nil, stubAppRunner{}, stubProjects{}, catalog, envRes, sidebar.Options{
+		ApplyTheme: func(_ theme.Mode, sig *ui.Signal[theme.Mode]) { sig.Set(theme.ModeDark) },
+	}), 1280, 800)
+	defer tt.Close()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("Hello Sparrow") {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !tt.HasText("Hello Sparrow") {
+		t.Fatalf("expected session rendered in shell sidebar, texts=%v", tt.Texts())
+	}
+
+	// Open and close diagnostics modal.
+	if err := tt.Click("环境诊断"); err != nil {
+		t.Fatalf("open diagnostics modal: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("Login Shell PATH Probe (core/shellenv)") {
+		t.Fatalf("expected diagnostics section in modal, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("关闭"); err != nil {
+		t.Fatalf("close diagnostics modal: %v", err)
+	}
+	tt.Frame()
+
+	for _, dark := range []bool{false, true, false} {
+		tt.SetDark(dark)
+		tt.Frame()
+	}
+
+	if owns := tt.OwnedWrites(); len(owns) != 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", owns)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}

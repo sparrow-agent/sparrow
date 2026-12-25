@@ -1,0 +1,267 @@
+package state
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/sparrow-agent/sparrow-agent/agent"
+	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow-agent/session"
+	"github.com/sparrow-agent/sparrow/core/runner"
+)
+
+type stubFullAppRunner struct {
+	mu         sync.Mutex
+	deleted    []string
+	deleteDone chan string
+	globalSubs []func(runner.GlobalEvent)
+}
+
+func (r *stubFullAppRunner) OpenSession(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
+	return &runner.SessionSnapshot{SessionID: sid, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, nil
+}
+func (r *stubFullAppRunner) Snapshot(string) (*runner.SessionSnapshot, error) {
+	return nil, runner.ErrSessionNotOpen
+}
+func (r *stubFullAppRunner) ReloadSession(_ context.Context, sid string) (*runner.SessionSnapshot, error) {
+	return &runner.SessionSnapshot{SessionID: sid, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, nil
+}
+func (r *stubFullAppRunner) ResolveApproval(string, string, agent.ApprovalDecision) error { return nil }
+func (r *stubFullAppRunner) Subscribe(string, func(runner.SessionEvent)) func()           { return func() {} }
+func (r *stubFullAppRunner) SubscribeSnapshot(sid string, _ func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
+	return &runner.SessionSnapshot{SessionID: sid, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, func() {}, nil
+}
+func (r *stubFullAppRunner) SetPinnedSession(string) {}
+func (r *stubFullAppRunner) CreateSession(_ context.Context, opts runner.CreateOptions) (*runner.SessionSnapshot, error) {
+	return &runner.SessionSnapshot{SessionID: "created", Cwd: opts.Cwd, Model: opts.Model, Provider: opts.Provider}, nil
+}
+func (r *stubFullAppRunner) DeleteSession(_ context.Context, sid string) error {
+	r.mu.Lock()
+	r.deleted = append(r.deleted, sid)
+	ch := r.deleteDone
+	r.mu.Unlock()
+	if ch != nil {
+		ch <- sid
+	}
+	return nil
+}
+func (r *stubFullAppRunner) SubscribeGlobal(fn func(runner.GlobalEvent)) func() {
+	r.mu.Lock()
+	r.globalSubs = append(r.globalSubs, fn)
+	r.mu.Unlock()
+	return func() {}
+}
+func (r *stubFullAppRunner) ActiveStatuses() map[string]runner.SessionStatus            { return nil }
+func (r *stubFullAppRunner) Send(context.Context, string, runner.SendRequest) error     { return nil }
+func (r *stubFullAppRunner) Steer(context.Context, string, runner.SendRequest) error    { return nil }
+func (r *stubFullAppRunner) FollowUp(context.Context, string, runner.SendRequest) error { return nil }
+func (r *stubFullAppRunner) Abort(string) error                                         { return nil }
+func (r *stubFullAppRunner) SetModel(context.Context, string, string, ...agent.SetModelOption) error {
+	return nil
+}
+func (r *stubFullAppRunner) SetThinkingLevel(context.Context, string, string) error { return nil }
+func (r *stubFullAppRunner) Compact(context.Context, string, string) (*agent.CompactionResult, error) {
+	return &agent.CompactionResult{}, nil
+}
+
+func TestAppStoreDeleteInactiveSessionClearsDraftAttachmentsAndLateDecode(t *testing.T) {
+	fr := &stubFullAppRunner{deleteDone: make(chan string, 1)}
+	fp := &fakeSidebarProjects{}
+	app := NewAppStore(fr, fp, config.NewCatalog(nil))
+
+	tt := ui.NewTester(func() {
+		app.Bind(ui.Current())
+		ui.OnCleanup(app.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	// Populate session A with draft and an in-flight image decode.
+	app.Chat.ApplySnapshot(&runner.SessionSnapshot{
+		SessionID: "A",
+		Status:    runner.SessionStatus{SessionID: "A", State: runner.StateIdle},
+	})
+	app.Composer.Draft.Set("draft A")
+	app.Composer.AddImageBytes("a.png", "image/png", testPNGBytes(t))
+
+	// Switch to B, then delete inactive session A via Sidebar.
+	app.Chat.ApplySnapshot(&runner.SessionSnapshot{
+		SessionID: "B",
+		Status:    runner.SessionStatus{SessionID: "B", State: runner.StateIdle},
+	})
+	app.Sidebar.ConfirmDelete(&session.Summary{ID: "A"})
+	<-fr.deleteDone
+
+	waitFor(t, tt, time.Second, func() bool {
+		return app.Composer.deletedSessions["A"] && app.Composer.reservedSlotsBySession["A"] == 0
+	}, "inactive session A cleaned up after delete")
+
+	// Give any late decode goroutine time to flush and assert A stays absent.
+	time.Sleep(20 * time.Millisecond)
+	tt.Frame()
+
+	if _, exists := app.Composer.draftsBySession["A"]; exists {
+		t.Fatal("expected deleted session A draft removed")
+	}
+	if _, exists := app.Composer.attachmentsBySession["A"]; exists {
+		t.Fatal("expected deleted session A attachments removed and late decode dropped")
+	}
+	if app.Sidebar.ActiveSessionID.Peek() != "B" {
+		t.Fatalf("expected active session B untouched, got %q", app.Sidebar.ActiveSessionID.Peek())
+	}
+}
+
+type interleavedConfigRunner struct {
+	stubFullAppRunner
+	mu         sync.Mutex
+	subs       map[string][]func(runner.SessionEvent)
+	openSnap   map[string]*runner.SessionSnapshot
+	setModelFn func(ctx context.Context, sid, model string, opts ...agent.SetModelOption) error
+	onPin      func(sid string)
+}
+
+func newInterleavedConfigRunner() *interleavedConfigRunner {
+	return &interleavedConfigRunner{
+		subs:     make(map[string][]func(runner.SessionEvent)),
+		openSnap: make(map[string]*runner.SessionSnapshot),
+	}
+}
+
+func (r *interleavedConfigRunner) OpenSession(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
+	r.mu.Lock()
+	snap := r.openSnap[sid]
+	r.mu.Unlock()
+	if snap == nil {
+		return &runner.SessionSnapshot{SessionID: sid, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, nil
+	}
+	return snap, nil
+}
+
+func (r *interleavedConfigRunner) SubscribeSnapshot(sid string, fn func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
+	r.mu.Lock()
+	r.subs[sid] = append(r.subs[sid], fn)
+	snap := r.openSnap[sid]
+	r.mu.Unlock()
+	return snap, func() {}, nil
+}
+
+func (r *interleavedConfigRunner) SetPinnedSession(sid string) {
+	if r.onPin != nil {
+		r.onPin(sid)
+	}
+}
+
+func (r *interleavedConfigRunner) SetModel(ctx context.Context, sid, model string, opts ...agent.SetModelOption) error {
+	if r.setModelFn != nil {
+		return r.setModelFn(ctx, sid, model, opts...)
+	}
+	return nil
+}
+
+func (r *interleavedConfigRunner) emitStatus(ev runner.SessionEvent) {
+	r.mu.Lock()
+	fns := slices.Clone(r.subs[ev.SessionID])
+	r.mu.Unlock()
+	for _, fn := range fns {
+		if fn != nil {
+			fn(ev)
+		}
+	}
+}
+
+// Regression test for PR #5 Round 2 P1: SetModel completing between S's
+// commitSession (stale gw-a snapshot) and flush must converge UI/provider/picker to gw-b.
+func TestAppStoreSetModelCompletionDuringSnapshotCommitWindow(t *testing.T) {
+	fr := newInterleavedConfigRunner()
+	fr.openSnap["S"] = &runner.SessionSnapshot{
+		SessionID: "S",
+		Model:     "gpt-4o",
+		Provider:  "gw-a",
+		Epoch:     1,
+		Seq:       1,
+		Status:    runner.SessionStatus{SessionID: "S", State: runner.StateIdle, Model: "gpt-4o", Provider: "gw-a"},
+	}
+	fr.openSnap["T"] = &runner.SessionSnapshot{
+		SessionID: "T",
+		Model:     "gpt-4o",
+		Provider:  "gw-a",
+		Epoch:     2,
+		Seq:       1,
+		Status:    runner.SessionStatus{SessionID: "T", State: runner.StateIdle, Model: "gpt-4o", Provider: "gw-a"},
+	}
+
+	modelStarted := make(chan struct{}, 1)
+	modelRelease := make(chan struct{})
+	fr.setModelFn = func(_ context.Context, sid, model string, _ ...agent.SetModelOption) error {
+		modelStarted <- struct{}{}
+		<-modelRelease
+		// Runner emits authoritative status with Provider=gw-b and Seq=2.
+		st := runner.SessionStatus{SessionID: sid, State: runner.StateIdle, Model: model, Provider: "gw-b"}
+		fr.emitStatus(runner.SessionEvent{SessionID: sid, Epoch: 1, Seq: 2, Kind: runner.SessionEventStatus, Status: &st})
+		return nil
+	}
+
+	pinReopenEntered := make(chan struct{}, 1)
+	pinReopenRelease := make(chan struct{})
+	var reopenIntercept sync.Mutex
+	interceptReopen := false
+	fr.onPin = func(sid string) {
+		reopenIntercept.Lock()
+		doBlock := interceptReopen && sid == "S"
+		reopenIntercept.Unlock()
+		if doBlock {
+			pinReopenEntered <- struct{}{}
+			<-pinReopenRelease
+		}
+	}
+
+	catalog := config.NewCatalog([]config.ModelEntry{
+		{ID: "gpt-4o", Label: "GPT-4o", Provider: "gw-a"},
+		{ID: "gpt-4o", Label: "GPT-4o", Provider: "gw-b"},
+	})
+	app := NewAppStore(fr, &fakeSidebarProjects{}, catalog)
+
+	tt := ui.NewTester(func() {
+		app.Bind(ui.Current())
+		ui.OnCleanup(app.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	// Initial bind of S on gw-a.
+	app.Chat.ApplySnapshot(fr.openSnap["S"])
+
+	// Start switching S from gw-a -> gw-b (blocks inside SetModel).
+	app.Composer.SelectedModel.Set("GPT-4o (gw-b)")
+	app.Composer.ApplySelectedModel()
+	<-modelStarted
+
+	// Switch to T, then re-open S with stale gw-a snapshot, pausing inside SetPinnedSession.
+	app.Chat.ApplySnapshot(fr.openSnap["T"])
+	reopenIntercept.Lock()
+	interceptReopen = true
+	reopenIntercept.Unlock()
+	app.Chat.OpenAndBind("S", runner.OpenOptions{})
+	<-pinReopenEntered
+
+	// Complete SetModel (emits authoritative gw-b status event & runs endConfigUpdate) BEFORE stale snapshot flushes.
+	close(modelRelease)
+	waitFor(t, tt, time.Second, func() bool {
+		return !app.Composer.configPendingBySession["S"]
+	}, "SetModel callback cleared pending flag before flush")
+
+	// Now allow stale snapshot flush to proceed.
+	close(pinReopenRelease)
+	waitFor(t, tt, time.Second, func() bool {
+		return app.Chat.SessionID.Peek() == "S" && app.Chat.Provider.Peek() == "gw-b"
+	}, "S converged to authoritative gw-b provider after flush")
+
+	if got := app.Composer.SelectedModel.Peek(); got != "GPT-4o (gw-b)" {
+		t.Fatalf("expected picker converged to GPT-4o (gw-b), got %q", got)
+	}
+	if app.Composer.ConfigPending.Peek() {
+		t.Fatal("expected ConfigPending=false after convergence")
+	}
+}

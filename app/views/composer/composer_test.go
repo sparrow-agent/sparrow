@@ -1,0 +1,325 @@
+package composer
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/transfer"
+	"github.com/egoist/mygo/ui"
+	"github.com/sparrow-agent/sparrow-agent/agent"
+	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow/app/state"
+	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/timeline"
+)
+
+type stubRunner struct {
+	mu            sync.Mutex
+	sendErr       error
+	sends         []runner.SendRequest
+	steers        []runner.SendRequest
+	followUps     []runner.SendRequest
+	aborts        []string
+	compacts      []string
+	setModelCalls []string
+	setThinkCalls []string
+}
+
+func (r *stubRunner) OpenSession(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
+	return &runner.SessionSnapshot{SessionID: sid, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, nil
+}
+func (r *stubRunner) Snapshot(string) (*runner.SessionSnapshot, error) {
+	return nil, runner.ErrSessionNotOpen
+}
+func (r *stubRunner) ReloadSession(_ context.Context, sid string) (*runner.SessionSnapshot, error) {
+	return &runner.SessionSnapshot{SessionID: sid, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, nil
+}
+func (r *stubRunner) ResolveApproval(string, string, agent.ApprovalDecision) error { return nil }
+func (r *stubRunner) Subscribe(string, func(runner.SessionEvent)) func()           { return func() {} }
+func (r *stubRunner) SubscribeSnapshot(string, func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
+	return nil, nil, runner.ErrSessionNotOpen
+}
+func (r *stubRunner) SetPinnedSession(string) {}
+func (r *stubRunner) Send(_ context.Context, _ string, req runner.SendRequest) error {
+	r.mu.Lock()
+	r.sends = append(r.sends, req)
+	err := r.sendErr
+	r.mu.Unlock()
+	return err
+}
+func (r *stubRunner) Steer(_ context.Context, _ string, req runner.SendRequest) error {
+	r.mu.Lock()
+	r.steers = append(r.steers, req)
+	r.mu.Unlock()
+	return nil
+}
+func (r *stubRunner) FollowUp(_ context.Context, _ string, req runner.SendRequest) error {
+	r.mu.Lock()
+	r.followUps = append(r.followUps, req)
+	r.mu.Unlock()
+	return nil
+}
+func (r *stubRunner) Abort(sid string) error {
+	r.mu.Lock()
+	r.aborts = append(r.aborts, sid)
+	r.mu.Unlock()
+	return nil
+}
+func (r *stubRunner) SetModel(_ context.Context, _, model string, _ ...agent.SetModelOption) error {
+	r.mu.Lock()
+	r.setModelCalls = append(r.setModelCalls, model)
+	r.mu.Unlock()
+	return nil
+}
+func (r *stubRunner) SetThinkingLevel(_ context.Context, _, level string) error {
+	r.mu.Lock()
+	r.setThinkCalls = append(r.setThinkCalls, level)
+	r.mu.Unlock()
+	return nil
+}
+func (r *stubRunner) Compact(_ context.Context, sid, _ string) (*agent.CompactionResult, error) {
+	r.mu.Lock()
+	r.compacts = append(r.compacts, sid)
+	r.mu.Unlock()
+	return &agent.CompactionResult{TokensBefore: 100000, TokensAfter: 25000}, nil
+}
+
+func makePNGBytes(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	img.Set(0, 0, color.RGBA{R: 20, G: 180, B: 100, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func waitFrame(t *testing.T, tt *ui.Tester, timeout time.Duration, cond func() bool, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if cond() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	tt.Frame()
+	if !cond() {
+		t.Fatalf("timed out waiting for %s; texts=%v", desc, tt.Texts())
+	}
+}
+
+func TestComposerIMEKeyRoutingAndAbortShortcut(t *testing.T) {
+	fr := &stubRunner{}
+	chat := state.NewChatState(fr, state.ChatStateOptions{})
+	cs := state.NewComposerState(fr, chat, config.NewCatalog([]config.ModelEntry{
+		{ID: "claude-sonnet-4", Label: "Sonnet 4", Provider: "anthropic"},
+	}))
+
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		ui.OnCleanup(func() {
+			cs.Dispose()
+			chat.Dispose()
+		})
+		View(cs, chat)
+	}, 960, 320)
+	defer tt.Close()
+
+	chat.ApplySnapshot(&runner.SessionSnapshot{
+		SessionID: "s1",
+		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+	})
+	cs.OnSessionSwitching("", "s1")
+	tt.Frame()
+
+	if err := tt.Focus("Message composer"); err != nil {
+		t.Fatalf("focus composer: %v", err)
+	}
+
+	// 1. IME composing: Enter MUST NOT send.
+	tt.Compose("zhongwen", 8)
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	time.Sleep(15 * time.Millisecond)
+	tt.Frame()
+	fr.mu.Lock()
+	sendsWhileComposing := len(fr.sends)
+	fr.mu.Unlock()
+	if sendsWhileComposing != 0 {
+		t.Fatalf("expected 0 sends while IME composing, got %d", sendsWhileComposing)
+	}
+
+	// Commit composition and test idle Enter -> Send.
+	tt.Type("中文")
+	tt.Key(0, ui.KeyEnter)
+	waitFrame(t, tt, time.Second, func() bool {
+		fr.mu.Lock()
+		defer fr.mu.Unlock()
+		return len(fr.sends) == 1 && fr.sends[0].Text == "中文"
+	}, "idle Enter triggered Send")
+
+	// 2. Shift+Enter inserts newline rather than sending.
+	cs.Draft.Set("line1")
+	tt.Frame()
+	tt.Key(ui.Shift, ui.KeyEnter)
+	tt.Frame()
+	time.Sleep(15 * time.Millisecond)
+	fr.mu.Lock()
+	sendsAfterShiftEnter := len(fr.sends)
+	fr.mu.Unlock()
+	if sendsAfterShiftEnter != 1 {
+		t.Fatalf("Shift+Enter must not send, got %d sends", sendsAfterShiftEnter)
+	}
+
+	// 3. Running state: Enter -> FollowUp, Alt+Enter -> Steer, Cmd+. -> Abort.
+	chat.Status.Set(runner.SessionStatus{SessionID: "s1", State: runner.StateRunning})
+	chat.Queue.Set(timeline.QueueState{SteerCount: 1, FollowUpCount: 2})
+	waitFrame(t, tt, time.Second, func() bool {
+		return tt.HasText("Steer: 1") && tt.HasText("Follow-up: 2") && tt.HasText("插队引导") && tt.HasText("排队续发") && tt.HasText("中止")
+	}, "running controls and queue badges visible")
+
+	cs.Draft.Set("follow up msg")
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	waitFrame(t, tt, time.Second, func() bool {
+		fr.mu.Lock()
+		defer fr.mu.Unlock()
+		return len(fr.followUps) == 1
+	}, "running Enter triggered FollowUp")
+
+	cs.Draft.Set("steer msg")
+	tt.Frame()
+	tt.Key(ui.Alt, ui.KeyEnter)
+	waitFrame(t, tt, time.Second, func() bool {
+		fr.mu.Lock()
+		defer fr.mu.Unlock()
+		return len(fr.steers) == 1
+	}, "running Alt+Enter triggered Steer")
+
+	tt.Key(ui.Cmd, ui.KeyPeriod)
+	waitFrame(t, tt, time.Second, func() bool {
+		fr.mu.Lock()
+		defer fr.mu.Unlock()
+		return len(fr.aborts) == 1 && fr.aborts[0] == "s1"
+	}, "Cmd+. triggered Abort")
+
+	if owns := tt.OwnedWrites(); len(owns) != 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", owns)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}
+
+func TestComposerPasteDropFailureRetentionAndUsageBar(t *testing.T) {
+	fr := &stubRunner{sendErr: errors.New("boom")}
+	chat := state.NewChatState(fr, state.ChatStateOptions{})
+	cs := state.NewComposerState(fr, chat, config.NewCatalog([]config.ModelEntry{
+		{ID: "claude-sonnet-4", Label: "Sonnet 4", Provider: "anthropic"},
+	}))
+
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		ui.OnCleanup(func() {
+			cs.Dispose()
+			chat.Dispose()
+		})
+		View(cs, chat)
+	}, 960, 360)
+	defer tt.Close()
+
+	chat.ApplySnapshot(&runner.SessionSnapshot{
+		SessionID: "s1",
+		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+		Timeline: timeline.Snapshot{
+			Usage: timeline.UsageSnapshot{
+				ContextUsedTokens:   54000,
+				ContextWindowTokens: 128000,
+				ContextUsageRatio:   0.42,
+				HasCacheActivity:    true,
+				CacheHitRatio:       0.78,
+				TotalCostUSD:        0.042,
+			},
+		},
+	})
+	cs.OnSessionSwitching("", "s1")
+	waitFrame(t, tt, time.Second, func() bool {
+		return tt.HasText("Ctx 42% (54k/128k)") && tt.HasText("Cache 78%") && tt.HasText("$0.042")
+	}, "usage bar formatted")
+
+	// Paste PNG from clipboard -> thumbnail preview appears.
+	pngBytes := makePNGBytes(t)
+	tt.SetClipboardData(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, pngBytes))))
+	if err := tt.Focus("Message composer"); err != nil {
+		t.Fatalf("focus composer: %v", err)
+	}
+	tt.Key(ui.Cmd, ui.KeyV)
+	waitFrame(t, tt, time.Second, func() bool {
+		return len(cs.Attachments.Peek()) == 1 && tt.HasText("clipboard.png")
+	}, "clipboard PNG attached")
+
+	// Drop invalid file -> inline warning shown.
+	badFile := filepath.Join(t.TempDir(), "doc.pdf")
+	if err := os.WriteFile(badFile, []byte("pdf"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, ok := tt.Find("Message composer")
+	if !ok {
+		t.Fatal("composer rect not found")
+	}
+	tt.DropFiles(r.Center(), badFile)
+	waitFrame(t, tt, time.Second, func() bool {
+		return tt.HasText("不支持的文件格式")
+	}, "unsupported file warning shown")
+
+	// Send fails -> draft AND attachment preserved.
+	cs.Draft.Set("keep draft on failure")
+	tt.Frame()
+	if err := tt.Click("发送"); err != nil {
+		t.Fatalf("click send: %v", err)
+	}
+	waitFrame(t, tt, time.Second, func() bool {
+		return tt.HasText("发送失败")
+	}, "send failure shown")
+	if cs.Draft.Peek() != "keep draft on failure" || len(cs.Attachments.Peek()) != 1 {
+		t.Fatalf("draft/attachment lost on send error: %q / %d", cs.Draft.Peek(), len(cs.Attachments.Peek()))
+	}
+
+	// Remove attachment via UI button.
+	if err := tt.Click("移除附件 clipboard.png"); err != nil {
+		t.Fatalf("remove attachment: %v", err)
+	}
+	tt.Frame()
+	if len(cs.Attachments.Peek()) != 0 {
+		t.Fatal("expected attachment removed")
+	}
+
+	// Compact button invokes runner.Compact.
+	if err := tt.Click("Compact"); err != nil {
+		t.Fatalf("click compact: %v", err)
+	}
+	waitFrame(t, tt, time.Second, func() bool {
+		fr.mu.Lock()
+		defer fr.mu.Unlock()
+		return len(fr.compacts) == 1
+	}, "compact called")
+
+	if owns := tt.OwnedWrites(); len(owns) != 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", owns)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}

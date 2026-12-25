@@ -55,6 +55,7 @@ type SessionStatus struct {
 	PendingApprovals int
 	HasConflict      bool
 	Model            string
+	Provider         string
 	ThinkingLevel    string
 	LastError        string
 }
@@ -75,6 +76,7 @@ type SendRequest struct {
 type CreateOptions struct {
 	Cwd           string
 	Model         string
+	Provider      string
 	ThinkingLevel string
 	Title         string
 }

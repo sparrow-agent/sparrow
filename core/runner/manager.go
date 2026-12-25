@@ -186,8 +186,18 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 
 	aOpts := m.buildAgentOptions()
 	aOpts = append(aOpts, agent.WithWorkingDir(cleanedCwd))
-	if model := strings.TrimSpace(opts.Model); model != "" {
+	model := strings.TrimSpace(opts.Model)
+	provider := strings.TrimSpace(opts.Provider)
+	if model != "" {
 		aOpts = append(aOpts, agent.WithModel(model))
+	}
+	if provider != "" {
+		aOpts = append(aOpts, agent.WithProvider(provider))
+		if m.catalog != nil {
+			if entry, ok := m.catalog.Lookup(provider, model); ok {
+				aOpts = append(aOpts, agent.WithModelConfig(entry))
+			}
+		}
 	}
 	if thinking := strings.TrimSpace(opts.ThinkingLevel); thinking != "" {
 		aOpts = append(aOpts, agent.WithThinkingLevel(thinking))
@@ -1426,6 +1436,7 @@ func (ms *managedSession) statusLocked() SessionStatus {
 		PendingApprovals: ms.broker.PendingCount(),
 		HasConflict:      ms.hasConflict,
 		Model:            ms.model,
+		Provider:         ms.provider,
 		ThinkingLevel:    ms.thinkingLevel,
 		LastError:        ms.lastError,
 	}
