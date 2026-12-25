@@ -28,17 +28,19 @@ import (
 )
 
 type fakeChatRunner struct {
-	mu           sync.Mutex
-	openFn       func(ctx context.Context, sessionID string, opts runner.OpenOptions) (*runner.SessionSnapshot, error)
-	snapshotFn   func(sessionID string) (*runner.SessionSnapshot, error)
-	reloadFn     func(ctx context.Context, sessionID string) (*runner.SessionSnapshot, error)
-	resolveFn    func(sessionID, approvalID string, dec agent.ApprovalDecision) error
-	pinnedID     string
-	subs         map[string][]func(runner.SessionEvent)
-	unsubCount   atomic.Int64
-	activeSubs   atomic.Int64
-	reloadCalls  atomic.Int64
-	resolveCalls []resolveCall
+	mu                  sync.Mutex
+	openFn              func(ctx context.Context, sessionID string, opts runner.OpenOptions) (*runner.SessionSnapshot, error)
+	snapshotFn          func(sessionID string) (*runner.SessionSnapshot, error)
+	subscribeSnapshotFn func(sessionID string, fn func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error)
+	reloadFn            func(ctx context.Context, sessionID string) (*runner.SessionSnapshot, error)
+	resolveFn           func(sessionID, approvalID string, dec agent.ApprovalDecision) error
+	pinFn               func(sessionID string)
+	pinnedID            string
+	subs                map[string][]func(runner.SessionEvent)
+	unsubCount          atomic.Int64
+	activeSubs          atomic.Int64
+	reloadCalls         atomic.Int64
+	resolveCalls        []resolveCall
 }
 
 type resolveCall struct {
@@ -115,10 +117,27 @@ func (f *fakeChatRunner) Subscribe(sessionID string, fn func(runner.SessionEvent
 	}
 }
 
+func (f *fakeChatRunner) SubscribeSnapshot(sessionID string, fn func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
+	if f.subscribeSnapshotFn != nil {
+		return f.subscribeSnapshotFn(sessionID, fn)
+	}
+	unsub := f.Subscribe(sessionID, fn)
+	snap, err := f.Snapshot(sessionID)
+	if err != nil {
+		unsub()
+		return nil, nil, err
+	}
+	return snap, unsub, nil
+}
+
 func (f *fakeChatRunner) SetPinnedSession(sessionID string) {
 	f.mu.Lock()
 	f.pinnedID = sessionID
+	fn := f.pinFn
 	f.mu.Unlock()
+	if fn != nil {
+		fn(sessionID)
+	}
 }
 
 func (f *fakeChatRunner) emit(sessionID string, ev runner.SessionEvent) {
@@ -272,9 +291,32 @@ func mustQuote(t *testing.T, s string) string {
 	return string(b)
 }
 
+type manualTimer struct {
+	stopped atomic.Bool
+}
+
+func (m *manualTimer) Stop() bool {
+	return m.stopped.CompareAndSwap(false, true)
+}
+
 func TestChatStateCoalescingAndImmediateEvents(t *testing.T) {
 	fr := newFakeChatRunner()
 	cs := NewChatState(fr, ChatStateOptions{CoalesceInterval: 40 * time.Millisecond})
+
+	var timerMu sync.Mutex
+	var timerCalls int
+	var pendingTimer *manualTimer
+	var pendingFn func()
+	cs.afterFunc = func(_ time.Duration, fn func()) flushTimer {
+		mt := &manualTimer{}
+		timerMu.Lock()
+		timerCalls++
+		pendingTimer = mt
+		pendingFn = fn
+		timerMu.Unlock()
+		return mt
+	}
+
 	tt := ui.NewTester(func() {
 		cs.Bind(ui.Current())
 		ui.OnCleanup(cs.Dispose)
@@ -307,18 +349,31 @@ func TestChatStateCoalescingAndImmediateEvents(t *testing.T) {
 		})
 	}
 
-	// Before the 40ms timer fires, items should still be empty (coalesced).
+	// Deterministic contract check: before the scheduled flush runs, Frame must NOT apply deltas.
 	tt.Frame()
+	timerMu.Lock()
+	gotCalls := timerCalls
+	mt := pendingTimer
+	fire := pendingFn
+	timerMu.Unlock()
+	if gotCalls != 1 || fire == nil {
+		t.Fatalf("expected exactly 1 coalesced timer schedule, got %d", gotCalls)
+	}
 	if got := len(cs.Items.Peek()); got != 0 {
-		t.Fatalf("expected deltas to coalesce before interval, got %d items", got)
+		t.Fatalf("expected deltas held until coalesced flush triggers, got %d items", got)
 	}
 
-	waitFor(t, tt, time.Second, func() bool {
-		items := cs.Items.Peek()
-		return len(items) == 1 && len(items[0].Text.Peek()) == 100
-	}, "coalesced 100 deltas flushed")
+	// Manually fire the coalesced timer.
+	if !mt.stopped.Load() {
+		fire()
+	}
+	tt.Frame()
+	items := cs.Items.Peek()
+	if len(items) != 1 || len(items[0].Text.Peek()) != 100 {
+		t.Fatalf("expected 1 coalesced item with 100 bytes, got len=%d", len(items))
+	}
 
-	rowPtr := cs.Items.Peek()[0]
+	rowPtr := items[0]
 
 	// ApprovalRequired flushes immediately without waiting for coalesce interval.
 	apItem := timeline.Item{
@@ -643,8 +698,22 @@ func TestChatStateReloadNoDoubleResetAndClearsStaleBufferedState(t *testing.T) {
 	}
 }
 
-func TestChatStateEnqueueInitialSnapshotPreservesConflict(t *testing.T) {
+func TestChatStateCommitSessionPreservesPostSubscribeConflict(t *testing.T) {
 	fr := newFakeChatRunner()
+	subEntered := make(chan struct{})
+	subRelease := make(chan struct{})
+	fr.subscribeSnapshotFn = func(sid string, fn func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
+		unsub := fr.Subscribe(sid, fn)
+		close(subEntered)
+		<-subRelease
+		return &runner.SessionSnapshot{
+			SessionID: sid,
+			Title:     "Opened",
+			Seq:       1,
+			Status:    runner.SessionStatus{SessionID: sid, State: runner.StateIdle},
+		}, unsub, nil
+	}
+
 	cs := NewChatState(fr, ChatStateOptions{CoalesceInterval: 20 * time.Millisecond})
 	tt := ui.NewTester(func() {
 		cs.Bind(ui.Current())
@@ -653,29 +722,304 @@ func TestChatStateEnqueueInitialSnapshotPreservesConflict(t *testing.T) {
 	}, 400, 200)
 	defer tt.Close()
 
-	cs.BindExisting(&runner.SessionSnapshot{
-		SessionID: "s1",
-		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
-	})
-
-	cs.bufMu.Lock()
-	gen := cs.sessionGen
-	cs.bufMu.Unlock()
-
+	cs.OpenAndBind("s1", runner.OpenOptions{})
+	<-subEntered
 	fr.emit("s1", runner.SessionEvent{
 		SessionID: "s1",
+		Seq:       2,
 		Kind:      runner.SessionEventConflict,
 		Message:   "post-subscribe conflict",
 	})
-	cs.enqueueInitialSnapshot(gen, &runner.SessionSnapshot{
-		SessionID: "s1",
-		Title:     "Opened",
-		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+	close(subRelease)
+
+	waitFor(t, tt, time.Second, func() bool {
+		return cs.ConflictMsg.Peek() == "post-subscribe conflict"
+	}, "post-subscribe conflict preserved after commit")
+}
+
+func TestChatStateOpenAndBindFailurePreservesActiveSessionAndReloadIsolation(t *testing.T) {
+	fr := newFakeChatRunner()
+	bOpenEntered := make(chan struct{})
+	bOpenRelease := make(chan struct{})
+	reloadAEntered := make(chan struct{})
+	reloadARelease := make(chan struct{})
+
+	fr.openFn = func(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
+		switch sid {
+		case "missing":
+			return nil, &session.MissingCwdError{SessionID: sid, OriginalCwd: "/gone"}
+		case "err":
+			return nil, errors.New("disk error")
+		case "sB":
+			close(bOpenEntered)
+			<-bOpenRelease
+			return &runner.SessionSnapshot{
+				SessionID: "sB",
+				Title:     "Session B",
+				Status:    runner.SessionStatus{SessionID: "sB", State: runner.StateIdle},
+			}, nil
+		}
+		return nil, errors.New("unexpected")
+	}
+	fr.reloadFn = func(_ context.Context, sid string) (*runner.SessionSnapshot, error) {
+		if sid == "sA" {
+			close(reloadAEntered)
+			<-reloadARelease
+			return &runner.SessionSnapshot{
+				SessionID: "sA",
+				Title:     "Stale Reload A",
+				Status:    runner.SessionStatus{SessionID: "sA", State: runner.StateIdle},
+			}, nil
+		}
+		return nil, errors.New("unexpected reload")
+	}
+
+	var missingSeen string
+	cs := NewChatState(fr, ChatStateOptions{
+		CoalesceInterval: 5 * time.Millisecond,
+		OnMissingCwd:     func(sid string, _ *session.MissingCwdError) { missingSeen = sid },
 	})
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ui.Text(cs.Title)
+	}, 400, 200)
+	defer tt.Close()
+
+	cs.BindExisting(&runner.SessionSnapshot{
+		SessionID: "sA",
+		Title:     "Session A",
+		Status:    runner.SessionStatus{SessionID: "sA", State: runner.StateAwaitingApproval},
+		Timeline: timeline.Snapshot{
+			Items: []timeline.Item{
+				{
+					ID:        "a1",
+					Kind:      timeline.ItemAssistant,
+					Assistant: &timeline.AssistantItem{Text: "part1", Streaming: true},
+				},
+				{
+					ID:       "approval:ap1",
+					Kind:     timeline.ItemApproval,
+					Approval: &timeline.ApprovalItem{ApprovalID: "ap1", ToolName: "bash", Status: timeline.ApprovalPending},
+				},
+			},
+		},
+	})
+
+	// Failing OpenAndBind(missing) and OpenAndBind(err) must keep sA subscribed and live.
+	cs.OpenAndBind("missing", runner.OpenOptions{})
+	waitFor(t, tt, time.Second, func() bool { return missingSeen == "missing" }, "missing cwd callback")
+	cs.OpenAndBind("err", runner.OpenOptions{})
+	time.Sleep(20 * time.Millisecond)
 	tt.Frame()
 
-	if got := cs.ConflictMsg.Peek(); got != "post-subscribe conflict" {
-		t.Fatalf("expected post-subscribe conflict preserved, got %q", got)
+	if cs.SessionID.Peek() != "sA" || fr.activeSubs.Load() != 1 {
+		t.Fatalf("expected sA active with 1 sub, got sid=%q subs=%d", cs.SessionID.Peek(), fr.activeSubs.Load())
+	}
+
+	// Emit delta + approval resolution for sA and verify both arrive.
+	apResolved := timeline.Item{
+		ID:       "approval:ap1",
+		Kind:     timeline.ItemApproval,
+		Approval: &timeline.ApprovalItem{ApprovalID: "ap1", ToolName: "bash", Status: timeline.ApprovalAllowed, Scope: agent.ApprovalScopeOnce},
+	}
+	fr.emit("sA", runner.SessionEvent{SessionID: "sA", Kind: runner.SessionEventPatch, Patch: &timeline.Patch{Op: timeline.OpUpdate, Item: &apResolved}})
+	waitFor(t, tt, time.Second, func() bool {
+		return cs.Items.Peek()[1].Approval.Peek().Status == timeline.ApprovalAllowed
+	}, "sA approval resolution still delivered after failed switch")
+
+	// Start OpenAndBind(sB) and concurrently trigger ReloadCurrent() for sA.
+	cs.OpenAndBind("sB", runner.OpenOptions{})
+	<-bOpenEntered
+	cs.ReloadCurrent()
+	<-reloadAEntered
+
+	// Let sB finish and commit first, then release stale reload of sA.
+	close(bOpenRelease)
+	waitFor(t, tt, time.Second, func() bool { return cs.SessionID.Peek() == "sB" && cs.Title.Peek() == "Session B" }, "sB committed")
+	close(reloadARelease)
+	time.Sleep(30 * time.Millisecond)
+	tt.Frame()
+
+	if cs.SessionID.Peek() != "sB" || cs.Title.Peek() != "Session B" {
+		t.Fatalf("stale sA reload corrupted sB: sid=%q title=%q", cs.SessionID.Peek(), cs.Title.Peek())
+	}
+}
+
+func TestChatStateSubscribeSnapshotBoundary(t *testing.T) {
+	t.Run("events emitted during SubscribeSnapshot replay on top of baseline", func(t *testing.T) {
+		fr := newFakeChatRunner()
+		subEntered := make(chan struct{})
+		subRelease := make(chan struct{})
+		fr.subscribeSnapshotFn = func(sid string, fn func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
+			unsub := fr.Subscribe(sid, fn)
+			if sid != "sB" {
+				return &runner.SessionSnapshot{
+					SessionID: sid,
+					Title:     "Session A",
+					Status:    runner.SessionStatus{SessionID: sid, State: runner.StateIdle},
+				}, unsub, nil
+			}
+			staleSnap := &runner.SessionSnapshot{
+				SessionID: sid,
+				Title:     "Session B",
+				Seq:       1,
+				Status:    runner.SessionStatus{SessionID: sid, State: runner.StateRunning},
+				Timeline: timeline.Snapshot{
+					Items: []timeline.Item{
+						{ID: "a1", Kind: timeline.ItemAssistant, Assistant: &timeline.AssistantItem{Text: "old", Streaming: true}},
+					},
+				},
+			}
+			close(subEntered)
+			<-subRelease
+			return staleSnap, unsub, nil
+		}
+
+		cs := NewChatState(fr, ChatStateOptions{CoalesceInterval: 5 * time.Millisecond})
+		tt := ui.NewTester(func() {
+			cs.Bind(ui.Current())
+			ui.OnCleanup(cs.Dispose)
+			ui.Text(cs.Title)
+		}, 400, 200)
+		defer tt.Close()
+
+		cs.BindExisting(&runner.SessionSnapshot{
+			SessionID: "sA",
+			Title:     "Session A",
+			Status:    runner.SessionStatus{SessionID: "sA", State: runner.StateIdle},
+		})
+
+		cs.OpenAndBind("sB", runner.OpenOptions{})
+		<-subEntered
+
+		finalItem := timeline.Item{ID: "a1", Kind: timeline.ItemAssistant, Assistant: &timeline.AssistantItem{Text: "final", Streaming: false}}
+		apItem := timeline.Item{ID: "approval:ap1", Kind: timeline.ItemApproval, Approval: &timeline.ApprovalItem{ApprovalID: "ap1", ToolName: "bash", Status: timeline.ApprovalPending}}
+		idle := runner.SessionStatus{SessionID: "sB", State: runner.StateIdle}
+		fr.emit("sB", runner.SessionEvent{SessionID: "sB", Seq: 2, Kind: runner.SessionEventPatch, Patch: &timeline.Patch{Op: timeline.OpUpdate, Item: &finalItem}})
+		fr.emit("sB", runner.SessionEvent{SessionID: "sB", Seq: 3, Kind: runner.SessionEventPatch, Patch: &timeline.Patch{Op: timeline.OpAppend, Item: &apItem}})
+		fr.emit("sB", runner.SessionEvent{SessionID: "sB", Seq: 4, Kind: runner.SessionEventStatus, Status: &idle})
+
+		// Before commit, sA UI must not be polluted by sB's buffered events.
+		tt.Frame()
+		if cs.SessionID.Peek() != "sA" || len(cs.Items.Peek()) != 0 {
+			t.Fatalf("pre-commit sB events leaked into sA: sid=%q items=%d", cs.SessionID.Peek(), len(cs.Items.Peek()))
+		}
+
+		close(subRelease)
+		waitFor(t, tt, time.Second, func() bool {
+			items := cs.Items.Peek()
+			return cs.SessionID.Peek() == "sB" && len(items) == 2 && items[0].Text.Peek() == "final" && cs.Status.Peek().State == runner.StateIdle
+		}, "sB committed with replayed post-snapshot events")
+	})
+
+	t.Run("stale pre-snapshot Seq events are dropped", func(t *testing.T) {
+		fr := newFakeChatRunner()
+		cs := NewChatState(fr, ChatStateOptions{CoalesceInterval: 5 * time.Millisecond})
+		tt := ui.NewTester(func() {
+			cs.Bind(ui.Current())
+			ui.OnCleanup(cs.Dispose)
+			ui.Text(cs.Title)
+		}, 400, 200)
+		defer tt.Close()
+
+		cs.BindExisting(&runner.SessionSnapshot{
+			SessionID: "s1",
+			Seq:       5,
+			Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+			Timeline: timeline.Snapshot{
+				Items: []timeline.Item{
+					{ID: "a1", Kind: timeline.ItemAssistant, Assistant: &timeline.AssistantItem{Text: "final text", Streaming: false}},
+				},
+			},
+		})
+
+		oldItem := timeline.Item{ID: "a1", Kind: timeline.ItemAssistant, Assistant: &timeline.AssistantItem{Text: "old text", Streaming: true}}
+		fr.emit("s1", runner.SessionEvent{SessionID: "s1", Seq: 3, Kind: runner.SessionEventPatch, Patch: &timeline.Patch{Op: timeline.OpUpdate, Item: &oldItem}})
+		time.Sleep(15 * time.Millisecond)
+		tt.Frame()
+
+		if got := cs.Items.Peek()[0].Text.Peek(); got != "final text" {
+			t.Fatalf("stale Seq=3 event regressed snapshot Seq=5: got %q", got)
+		}
+	})
+
+	t.Run("SessionEventDeleted during commit is not swallowed", func(t *testing.T) {
+		fr := newFakeChatRunner()
+		subEntered := make(chan struct{})
+		subRelease := make(chan struct{})
+		fr.subscribeSnapshotFn = func(sid string, fn func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
+			unsub := fr.Subscribe(sid, fn)
+			close(subEntered)
+			<-subRelease
+			return &runner.SessionSnapshot{SessionID: sid, Title: "ToDelete", Seq: 1, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, unsub, nil
+		}
+
+		cs := NewChatState(fr, ChatStateOptions{CoalesceInterval: 5 * time.Millisecond})
+		tt := ui.NewTester(func() {
+			cs.Bind(ui.Current())
+			ui.OnCleanup(cs.Dispose)
+			ui.Text(cs.Title)
+		}, 400, 200)
+		defer tt.Close()
+
+		cs.OpenAndBind("sDel", runner.OpenOptions{})
+		<-subEntered
+		fr.emit("sDel", runner.SessionEvent{SessionID: "sDel", Kind: runner.SessionEventDeleted})
+		close(subRelease)
+		waitFor(t, tt, time.Second, func() bool {
+			return cs.SessionID.Peek() == "" && len(cs.Items.Peek()) == 0
+		}, "deleted event honored after commit")
+	})
+}
+
+func TestChatStatePinSerializationAndDisposeRelease(t *testing.T) {
+	fr := newFakeChatRunner()
+	openAEntered := make(chan struct{})
+	openARelease := make(chan struct{})
+	fr.openFn = func(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
+		if sid == "sA" {
+			close(openAEntered)
+			<-openARelease
+		}
+		return &runner.SessionSnapshot{SessionID: sid, Title: sid, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, nil
+	}
+
+	cs := NewChatState(fr, ChatStateOptions{})
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.Text(cs.Title)
+	}, 400, 200)
+	defer tt.Close()
+
+	cs.OpenAndBind("sA", runner.OpenOptions{})
+	<-openAEntered
+
+	cs.OpenAndBind("sB", runner.OpenOptions{})
+	waitFor(t, tt, time.Second, func() bool {
+		fr.mu.Lock()
+		p := fr.pinnedID
+		fr.mu.Unlock()
+		return cs.SessionID.Peek() == "sB" && p == "sB"
+	}, "sB pinned")
+
+	close(openARelease)
+	time.Sleep(30 * time.Millisecond)
+	tt.Frame()
+
+	fr.mu.Lock()
+	pinned := fr.pinnedID
+	fr.mu.Unlock()
+	if pinned != "sB" {
+		t.Fatalf("stale OpenAndBind(sA) overwrote pin: got %q, want sB", pinned)
+	}
+
+	cs.Dispose()
+	fr.mu.Lock()
+	pinnedAfterDispose := fr.pinnedID
+	fr.mu.Unlock()
+	if pinnedAfterDispose != "" {
+		t.Fatalf("expected Dispose to clear pin, got %q", pinnedAfterDispose)
 	}
 }
 

@@ -105,6 +105,16 @@ func (f *fakeRunner) Subscribe(sid string, fn func(runner.SessionEvent)) func() 
 	}
 }
 
+func (f *fakeRunner) SubscribeSnapshot(sid string, fn func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
+	unsub := f.Subscribe(sid, fn)
+	snap, err := f.Snapshot(sid)
+	if err != nil {
+		unsub()
+		return nil, nil, err
+	}
+	return snap, unsub, nil
+}
+
 func (f *fakeRunner) SetPinnedSession(string) {}
 
 func (f *fakeRunner) emit(sid string, ev runner.SessionEvent) {
