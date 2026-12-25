@@ -1,0 +1,53 @@
+package runner
+
+import "time"
+
+func (m *SessionManager) reaperLoop() {
+	defer m.reaperWG.Done()
+	ticker := time.NewTicker(m.reapInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-ticker.C:
+			m.reapOnce()
+		}
+	}
+}
+
+// reapOnce evicts idle, unpinned sessions whose inactivity has reached IdleTTL.
+// Subscribers registered via Subscribe are preserved so re-opening restores UI updates.
+func (m *SessionManager) reapOnce() int {
+	if m.idleTTL <= 0 {
+		return 0
+	}
+	now := m.clock()
+
+	var toClose []*managedSession
+	m.mu.Lock()
+	for id, ms := range m.sessions {
+		if id == m.pinnedSessionID {
+			continue
+		}
+		ms.mu.Lock()
+		eligible := !ms.closed &&
+			ms.state == StateIdle &&
+			!ms.runInFlight &&
+			!ms.opInFlight &&
+			ms.broker.PendingCount() == 0 &&
+			now.Sub(ms.lastActiveAt) >= m.idleTTL
+		if eligible {
+			ms.closed = true
+			delete(m.sessions, id)
+			toClose = append(toClose, ms)
+		}
+		ms.mu.Unlock()
+	}
+	m.mu.Unlock()
+
+	for _, ms := range toClose {
+		ms.closeHandle()
+	}
+	return len(toClose)
+}
