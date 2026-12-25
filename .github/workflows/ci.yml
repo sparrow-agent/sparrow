@@ -6,6 +6,10 @@ on:
       - main
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -13,8 +17,8 @@ env:
   GOWORK: "off"
 
 jobs:
-  macos-check:
-    runs-on: macos-latest
+  core-check:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -32,6 +36,23 @@ jobs:
 
       - name: Architecture layer check (core must not import mygo)
         run: make check-arch
+
+      - name: Vet core packages
+        run: go vet ./core/...
+
+      - name: Test core packages with race detector
+        run: go test -race ./core/...
+
+  macos-check:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
 
       - name: Vet
         run: go vet ./...
