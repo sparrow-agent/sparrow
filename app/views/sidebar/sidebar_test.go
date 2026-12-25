@@ -132,7 +132,9 @@ func TestSidebarSearchEmptyProjectCollapseAndTheme(t *testing.T) {
 	}
 
 	sb := state.NewSidebarState(fr, fp, state.SidebarOptions{
-		ResolveNewSessionDefaults: func() (string, string, bool) { return "claude-sonnet-4", "medium", true },
+		ResolveNewSessionDefaults: func() (state.ModelSelection, bool) {
+			return state.ModelSelection{ID: "claude-sonnet-4", Provider: "anthropic", ThinkingLevel: "medium"}, true
+		},
 	})
 	var pickedTheme theme.Mode
 	tt := ui.NewTester(func() {

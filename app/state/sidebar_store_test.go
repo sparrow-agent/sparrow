@@ -248,11 +248,11 @@ func TestSidebarStateNewSessionMissingModelAndActions(t *testing.T) {
 		openedOpts runner.OpenOptions
 	)
 	sb := NewSidebarState(fr, fp, SidebarOptions{
-		ResolveNewSessionDefaults: func() (string, string, bool) {
+		ResolveNewSessionDefaults: func() (ModelSelection, bool) {
 			if !hasModel {
-				return "", "", false
+				return ModelSelection{}, false
 			}
-			return "claude-sonnet-4", "medium", true
+			return ModelSelection{ID: "claude-sonnet-4", Provider: "gateway-b", ThinkingLevel: "medium"}, true
 		},
 		OnSessionCreated: func(snap *runner.SessionSnapshot) {
 			createdID = snap.SessionID
@@ -287,6 +287,9 @@ func TestSidebarStateNewSessionMissingModelAndActions(t *testing.T) {
 	}, "session created")
 	if len(fp.registered) != 1 || fp.registered[0] != "/work/alpha" {
 		t.Fatalf("expected /work/alpha registered, got %v", fp.registered)
+	}
+	if len(fr.createCalls) != 1 || fr.createCalls[0].Provider != "gateway-b" {
+		t.Fatalf("expected Provider=gateway-b forwarded to CreateSession, got %+v", fr.createCalls)
 	}
 
 	// Missing Cwd Continue flow.
@@ -362,4 +365,76 @@ func TestSidebarStateDisposeSafetyUnderRace(t *testing.T) {
 	time.Sleep(15 * time.Millisecond)
 	close(stop)
 	wg.Wait()
+}
+
+func TestSidebarStateLateCreateAndForkDoNotOverrideNewerNavigation(t *testing.T) {
+	fr := newFakeSidebarRunner()
+	fp := &fakeSidebarProjects{}
+
+	createBlock := make(chan struct{})
+	createStarted := make(chan struct{}, 1)
+	fr.createFn = func(_ context.Context, opts runner.CreateOptions) (*runner.SessionSnapshot, error) {
+		createStarted <- struct{}{}
+		<-createBlock
+		return &runner.SessionSnapshot{SessionID: "late-create", Cwd: opts.Cwd}, nil
+	}
+
+	forkBlock := make(chan struct{})
+	forkStarted := make(chan struct{}, 1)
+	fp.forkFn = func(_, targetCwd, _ string) (*session.Summary, error) {
+		forkStarted <- struct{}{}
+		<-forkBlock
+		return &session.Summary{ID: "late-fork", Cwd: targetCwd}, nil
+	}
+
+	var events []string
+	sb := NewSidebarState(fr, fp, SidebarOptions{
+		ResolveNewSessionDefaults: func() (ModelSelection, bool) {
+			return ModelSelection{ID: "m1", Provider: "p1"}, true
+		},
+		OnSessionCreated: func(snap *runner.SessionSnapshot) {
+			events = append(events, "create:"+snap.SessionID)
+		},
+		OnOpenSession: func(id string, _ runner.OpenOptions) {
+			events = append(events, "open:"+id)
+		},
+	})
+
+	tt := ui.NewTester(func() {
+		sb.Bind(ui.Current())
+		ui.OnCleanup(sb.Dispose)
+	}, 400, 600)
+	defer tt.Close()
+
+	// Start Create(A), then user opens B before Create completes.
+	sb.NewSessionInCwd("/work/a")
+	<-createStarted
+	sb.OpenSession("session-b")
+	close(createBlock)
+
+	waitFor(t, tt, time.Second, func() bool {
+		return fp.listCalls.Load() >= 2
+	}, "list refreshed after late create")
+	tt.Frame()
+	if sb.ActiveSessionID.Peek() == "late-create" {
+		t.Fatal("late CreateSession must not overwrite ActiveSessionID directly")
+	}
+	if slices.Contains(events, "create:late-create") {
+		t.Fatalf("late CreateSession should not fire OnSessionCreated, events=%v", events)
+	}
+
+	// Start Fork(F), then user opens C before Fork completes.
+	sb.ShowMissingCwd("old-s", &session.MissingCwdError{SessionID: "old-s", OriginalCwd: "/gone"})
+	sb.ForkMissingCwd("/work/fork-dir")
+	<-forkStarted
+	sb.OpenSession("session-c")
+	close(forkBlock)
+
+	waitFor(t, tt, time.Second, func() bool {
+		return fp.listCalls.Load() >= 3
+	}, "list refreshed after late fork")
+	tt.Frame()
+	if slices.Contains(events, "open:late-fork") {
+		t.Fatalf("late Fork should not fire OnOpenSession, events=%v", events)
+	}
 }

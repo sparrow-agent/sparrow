@@ -44,9 +44,11 @@ type MissingCwdPrompt struct {
 
 // SidebarOptions configures SidebarState callbacks.
 type SidebarOptions struct {
+	OnNavigationStart         func()
 	OnOpenSession             func(id string, opts runner.OpenOptions)
 	OnSessionCreated          func(snap *runner.SessionSnapshot)
-	ResolveNewSessionDefaults func() (model, thinking string, ok bool)
+	OnSessionDeleted          func(sessionID string)
+	ResolveNewSessionDefaults func() (ModelSelection, bool)
 }
 
 // SidebarState manages project-grouped session listing, search filtering,
@@ -76,6 +78,7 @@ type SidebarState struct {
 	globalUnsub    func()
 	refreshRunning bool
 	refreshDirty   bool
+	navGen         uint64
 }
 
 // NewSidebarState creates a SidebarState bound to r and proj.
@@ -254,8 +257,24 @@ func (s *SidebarState) finishRefresh() {
 	s.mu.Unlock()
 }
 
+func (s *SidebarState) nextNavGen() uint64 {
+	s.mu.Lock()
+	s.navGen++
+	gen := s.navGen
+	s.mu.Unlock()
+	return gen
+}
+
+func (s *SidebarState) isLatestNav(gen uint64) bool {
+	s.mu.Lock()
+	ok := s.navGen == gen
+	s.mu.Unlock()
+	return ok
+}
+
 // NewSessionInCwd registers cwd (if needed), creates a new session with the
-// default model/thinking selection, refreshes the list, and activates it.
+// default model/provider/thinking selection, refreshes the list, and activates
+// it if no newer navigation intent superseded it.
 func (s *SidebarState) NewSessionInCwd(cwd string) {
 	if s.disposed.Load() || s.runner == nil {
 		return
@@ -264,12 +283,12 @@ func (s *SidebarState) NewSessionInCwd(cwd string) {
 	if trimmed == "" {
 		return
 	}
-	var model, thinking string
+	var sel ModelSelection
 	ok := false
 	if s.opts.ResolveNewSessionDefaults != nil {
-		model, thinking, ok = s.opts.ResolveNewSessionDefaults()
+		sel, ok = s.opts.ResolveNewSessionDefaults()
 	}
-	if !ok || strings.TrimSpace(model) == "" {
+	if !ok || strings.TrimSpace(sel.ID) == "" {
 		msg := "请先配置默认模型后再新建会话"
 		s.ErrorMsg.Set(msg)
 		if c := s.uiContext(); c != nil {
@@ -278,6 +297,10 @@ func (s *SidebarState) NewSessionInCwd(cwd string) {
 		return
 	}
 	s.ErrorMsg.Set("")
+	myGen := s.nextNavGen()
+	if s.opts.OnNavigationStart != nil {
+		s.opts.OnNavigationStart()
+	}
 
 	go func() {
 		if s.projects != nil {
@@ -294,8 +317,9 @@ func (s *SidebarState) NewSessionInCwd(cwd string) {
 		}
 		snap, err := s.runner.CreateSession(s.baseCtx, runner.CreateOptions{
 			Cwd:           trimmed,
-			Model:         model,
-			ThinkingLevel: thinking,
+			Model:         sel.ID,
+			Provider:      sel.Provider,
+			ThinkingLevel: sel.ThinkingLevel,
 		})
 		if err != nil {
 			errMsg := err.Error()
@@ -309,8 +333,12 @@ func (s *SidebarState) NewSessionInCwd(cwd string) {
 		}
 		s.Refresh()
 		s.postUI(func() {
-			s.ActiveSessionID.Set(snap.SessionID)
-			s.ErrorMsg.Set("")
+			if !s.isLatestNav(myGen) {
+				return
+			}
+			if strings.HasPrefix(s.ErrorMsg.Peek(), "新建会话失败：") {
+				s.ErrorMsg.Set("")
+			}
 			if s.opts.OnSessionCreated != nil {
 				s.opts.OnSessionCreated(snap)
 			}
@@ -323,6 +351,7 @@ func (s *SidebarState) OpenSession(id string) {
 	if s.disposed.Load() || strings.TrimSpace(id) == "" {
 		return
 	}
+	s.nextNavGen()
 	if s.opts.OnOpenSession != nil {
 		s.opts.OnOpenSession(id, runner.OpenOptions{})
 	}
@@ -349,6 +378,7 @@ func (s *SidebarState) ContinueMissingCwd() {
 		return
 	}
 	s.MissingCwdModal.Set(nil)
+	s.nextNavGen()
 	fallback, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(fallback) == "" {
 		fallback = "."
@@ -362,7 +392,8 @@ func (s *SidebarState) ContinueMissingCwd() {
 }
 
 // ForkMissingCwd forks the missing-cwd session into newCwd on a background
-// goroutine, refreshes the list, and opens the newly forked session.
+// goroutine, refreshes the list, and opens the newly forked session if no
+// newer navigation intent superseded it.
 func (s *SidebarState) ForkMissingCwd(newCwd string) {
 	prompt := s.MissingCwdModal.Peek()
 	trimmed := strings.TrimSpace(newCwd)
@@ -370,6 +401,10 @@ func (s *SidebarState) ForkMissingCwd(newCwd string) {
 		return
 	}
 	s.MissingCwdModal.Set(nil)
+	myGen := s.nextNavGen()
+	if s.opts.OnNavigationStart != nil {
+		s.opts.OnNavigationStart()
+	}
 
 	go func() {
 		summary, err := s.projects.ForkToNewCwd(prompt.SessionID, trimmed, "")
@@ -386,7 +421,12 @@ func (s *SidebarState) ForkMissingCwd(newCwd string) {
 		s.Refresh()
 		if summary != nil {
 			s.postUI(func() {
-				s.ErrorMsg.Set("")
+				if !s.isLatestNav(myGen) {
+					return
+				}
+				if strings.HasPrefix(s.ErrorMsg.Peek(), "Fork 会话失败：") {
+					s.ErrorMsg.Set("")
+				}
 				if s.opts.OnOpenSession != nil {
 					s.opts.OnOpenSession(summary.ID, runner.OpenOptions{})
 				}
@@ -446,7 +486,12 @@ func (s *SidebarState) ConfirmDelete(summary *session.Summary) {
 		}
 		s.Refresh()
 		s.postUI(func() {
-			s.ErrorMsg.Set("")
+			if strings.HasPrefix(s.ErrorMsg.Peek(), "删除会话失败：") {
+				s.ErrorMsg.Set("")
+			}
+			if s.opts.OnSessionDeleted != nil {
+				s.opts.OnSessionDeleted(sid)
+			}
 		})
 	}()
 }

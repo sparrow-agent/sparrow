@@ -308,6 +308,18 @@ func (s *ChatState) Dispose() {
 	s.pinMu.Unlock()
 }
 
+// CancelPendingOpen invalidates any in-flight OpenAndBind call so a newer
+// Create/Fork navigation intent cannot be overwritten by a late open completion
+// or missing-cwd prompt.
+func (s *ChatState) CancelPendingOpen() {
+	if s == nil || s.disposed.Load() {
+		return
+	}
+	s.bufMu.Lock()
+	s.openGen++
+	s.bufMu.Unlock()
+}
+
 // OpenAndBind switches to sessionID asynchronously. The currently active
 // session remains subscribed and intact until sessionID opens successfully and
 // atomically commits its SubscribeSnapshot baseline.

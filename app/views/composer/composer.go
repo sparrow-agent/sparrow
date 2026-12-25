@@ -32,13 +32,13 @@ func View(composer *state.ComposerState, chat *state.ChatState) {
 	})
 
 	controlsDisabled := func() bool {
-		return chat.SessionID.Get() == "" || chat.Status.Get().State != runner.StateIdle
+		return chat.SessionID.Get() == "" || chat.Status.Get().State != runner.StateIdle || composer.ConfigPending.Get() || composer.Submitting.Get()
 	}
 	payloadEmpty := func() bool {
 		return strings.TrimSpace(composer.Draft.Get()) == "" && len(composer.Attachments.Get()) == 0
 	}
 	sendDisabled := func() bool {
-		return chat.SessionID.Get() == "" || composer.Submitting.Get() || payloadEmpty()
+		return chat.SessionID.Get() == "" || composer.Submitting.Get() || composer.ConfigPending.Get() || payloadEmpty()
 	}
 
 	ui.Column().
@@ -103,6 +103,9 @@ func View(composer *state.ComposerState, chat *state.ChatState) {
 						if area != nil && area.Composing() {
 							return false
 						}
+						if composer.ConfigPending.Peek() {
+							return true
+						}
 						st := chat.Status.Peek().State
 						isRunning := st == runner.StateRunning || st == runner.StateAwaitingApproval
 						switch k.Mods {
@@ -155,10 +158,10 @@ func View(composer *state.ComposerState, chat *state.ChatState) {
 								})
 							})
 							ui.Button("插队引导").
-								Disabled(func() bool { return composer.Submitting.Get() || payloadEmpty() }).
+								Disabled(func() bool { return composer.Submitting.Get() || composer.ConfigPending.Get() || payloadEmpty() }).
 								OnClick(composer.SubmitSteer)
 							ui.PrimaryButton("排队续发").
-								Disabled(func() bool { return composer.Submitting.Get() || payloadEmpty() }).
+								Disabled(func() bool { return composer.Submitting.Get() || composer.ConfigPending.Get() || payloadEmpty() }).
 								OnClick(composer.SubmitFollowUp)
 							ui.Button("中止").
 								Style(s.TextColor(s.Palette.Danger)).

@@ -427,3 +427,186 @@ func TestComposerStateModelThinkingRollbackAndCompactAndAbort(t *testing.T) {
 		return len(cr.aborts) == 1 && cr.aborts[0] == "s1"
 	}, "abort called while awaiting approval")
 }
+
+// Regression tests for PR #5 review findings.
+func TestComposerStateSendPreservesNewEditsAndAttachmentsInFlight(t *testing.T) {
+	fr := newFakeChatRunner()
+	cr := &fakeComposerRunner{}
+	blockCh := make(chan struct{})
+	startedCh := make(chan struct{}, 1)
+	cr.sendFn = func(_ context.Context, _ string, _ runner.SendRequest) error {
+		startedCh <- struct{}{}
+		<-blockCh
+		return nil
+	}
+
+	chat := NewChatState(fr, ChatStateOptions{})
+	cs := NewComposerState(cr, chat, config.NewCatalog(nil))
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		cs.Bind(ui.Current())
+		ui.OnCleanup(func() {
+			cs.Dispose()
+			chat.Dispose()
+		})
+	}, 600, 400)
+	defer tt.Close()
+
+	chat.ApplySnapshot(&runner.SessionSnapshot{
+		SessionID: "s1",
+		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+	})
+	cs.OnSessionSwitching("", "s1")
+	cs.Draft.Set("original text")
+	cs.AddImageBytes("old.png", "image/png", testPNGBytes(t))
+	waitFor(t, tt, time.Second, func() bool { return len(cs.Attachments.Peek()) == 1 }, "old attachment ready")
+
+	cs.SubmitSend()
+	<-startedCh
+
+	// User edits draft and attaches a new image while Send is still in flight.
+	cs.Draft.Set("new draft typed mid-send")
+	cs.AddImageBytes("new.png", "image/png", testPNGBytes(t))
+	waitFor(t, tt, time.Second, func() bool { return len(cs.Attachments.Peek()) == 2 }, "new attachment ready")
+
+	// Switch away to s2 before releasing s1's Send.
+	chat.ApplySnapshot(&runner.SessionSnapshot{
+		SessionID: "s2",
+		Status:    runner.SessionStatus{SessionID: "s2", State: runner.StateIdle},
+	})
+	cs.OnSessionSwitching("s1", "s2")
+
+	close(blockCh)
+	waitFor(t, tt, time.Second, func() bool {
+		return !cs.submittingBySession["s1"]
+	}, "s1 send completed")
+
+	// Switch back to s1 -> new draft and new attachment MUST survive; old attachment consumed.
+	cs.OnSessionSwitching("s2", "s1")
+	if cs.Draft.Peek() != "new draft typed mid-send" {
+		t.Fatalf("expected new draft preserved, got %q", cs.Draft.Peek())
+	}
+	atts := cs.Attachments.Peek()
+	if len(atts) != 1 || atts[0].Name != "new.png" {
+		t.Fatalf("expected only new.png preserved, got %+v", atts)
+	}
+}
+
+func TestComposerStateProviderSelectionAndConfigPendingBlocksSend(t *testing.T) {
+	fr := newFakeChatRunner()
+	cr := &fakeComposerRunner{}
+	blockModel := make(chan struct{})
+	startedModel := make(chan struct{}, 1)
+	cr.setModelFn = func(_ context.Context, _, _ string, _ ...agent.SetModelOption) error {
+		startedModel <- struct{}{}
+		<-blockModel
+		return nil
+	}
+
+	catalog := config.NewCatalog([]config.ModelEntry{
+		{ID: "gpt-4o", Label: "GPT-4o", Provider: "gw-a", ThinkingLevel: "low"},
+		{ID: "gpt-4o", Label: "GPT-4o", Provider: "gw-b", ThinkingLevel: "high"},
+	})
+	chat := NewChatState(fr, ChatStateOptions{})
+	cs := NewComposerState(cr, chat, catalog)
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		cs.Bind(ui.Current())
+		ui.OnCleanup(func() {
+			cs.Dispose()
+			chat.Dispose()
+		})
+	}, 600, 400)
+	defer tt.Close()
+
+	// Selecting gw-b preserves provider in DefaultNewSessionSelection.
+	cs.SelectedModel.Set("GPT-4o (gw-b)")
+	sel, ok := cs.DefaultNewSessionSelection()
+	if !ok || sel.ID != "gpt-4o" || sel.Provider != "gw-b" {
+		t.Fatalf("unexpected DefaultNewSessionSelection: %+v ok=%v", sel, ok)
+	}
+
+	chat.ApplySnapshot(&runner.SessionSnapshot{
+		SessionID: "s1",
+		Model:     "gpt-4o",
+		Provider:  "gw-a",
+		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+	})
+	cs.OnSessionSwitching("", "s1")
+	cs.Draft.Set("must wait for switch")
+	cs.SelectedModel.Set("GPT-4o (gw-b)")
+	cs.ApplySelectedModel()
+	<-startedModel
+
+	if !cs.ConfigPending.Peek() {
+		t.Fatal("expected ConfigPending=true while SetModel is in flight")
+	}
+	cs.SubmitSend()
+	cs.TriggerCompact()
+	time.Sleep(15 * time.Millisecond)
+	cr.mu.Lock()
+	sendsWhilePending := len(cr.sends)
+	compactsWhilePending := len(cr.compacts)
+	cr.mu.Unlock()
+	if sendsWhilePending != 0 || compactsWhilePending != 0 {
+		t.Fatalf("Send/Compact must be blocked during SetModel, sends=%d compacts=%d", sendsWhilePending, compactsWhilePending)
+	}
+
+	close(blockModel)
+	waitFor(t, tt, time.Second, func() bool {
+		return !cs.ConfigPending.Peek() && chat.Provider.Peek() == "gw-b"
+	}, "SetModel completed and provider synced")
+
+	cs.SubmitSend()
+	waitFor(t, tt, time.Second, func() bool {
+		cr.mu.Lock()
+		defer cr.mu.Unlock()
+		return len(cr.sends) == 1
+	}, "Send allowed after SetModel completed")
+}
+
+func TestComposerStateHugeImageDimensionRejectedAndSlotReservation(t *testing.T) {
+	fr := newFakeChatRunner()
+	cr := &fakeComposerRunner{}
+	chat := NewChatState(fr, ChatStateOptions{})
+	cs := NewComposerState(cr, chat, nil)
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		cs.Bind(ui.Current())
+		ui.OnCleanup(func() {
+			cs.Dispose()
+			chat.Dispose()
+		})
+	}, 600, 400)
+	defer tt.Close()
+
+	// Create a highly compressed PNG exceeding MaxImageDimension (8192).
+	huge := image.NewPaletted(image.Rect(0, 0, MaxImageDimension+100, 1), color.Palette{color.Black})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, huge); err != nil {
+		t.Fatal(err)
+	}
+	cs.AddImageBytes("bomb.png", "image/png", buf.Bytes())
+	waitFor(t, tt, time.Second, func() bool {
+		return cs.ErrorMsg.Peek() != "" && cs.reservedSlotsBySession[""] == 0
+	}, "huge dimension PNG rejected and slot released")
+	if len(cs.Attachments.Peek()) != 0 {
+		t.Fatal("huge dimension PNG must not be attached")
+	}
+
+	// Slot reservation blocks burst exceeding MaxImageAttachments before decode finishes.
+	cs.ErrorMsg.Set("")
+	pngBytes := testPNGBytes(t)
+	for range MaxImageAttachments + 3 {
+		cs.AddImageBytes("burst.png", "image/png", pngBytes)
+	}
+	if cs.ErrorMsg.Peek() == "" {
+		t.Fatal("expected burst overflow rejected immediately via slot reservation")
+	}
+	waitFor(t, tt, 2*time.Second, func() bool {
+		return cs.reservedSlotsBySession[""] == 0
+	}, "all reserved slots released")
+	if got := len(cs.Attachments.Peek()); got != MaxImageAttachments {
+		t.Fatalf("expected exactly %d attachments, got %d", MaxImageAttachments, got)
+	}
+}

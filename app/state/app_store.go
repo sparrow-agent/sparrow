@@ -37,6 +37,16 @@ func NewAppStore(r AppRunner, proj SidebarProjects, catalog *config.Catalog) *Ap
 		Catalog:  catalog,
 	}
 
+	onSessionDeleted := func(sessionID string) {
+		if app.prevSessionID == sessionID {
+			app.prevSessionID = ""
+		}
+		if app.Sidebar.ActiveSessionID.Peek() == sessionID {
+			app.Sidebar.ActiveSessionID.Set("")
+		}
+		app.Composer.OnSessionDeleted(sessionID)
+	}
+
 	app.Chat = NewChatState(r, ChatStateOptions{
 		OnMissingCwd: func(sessionID string, err *session.MissingCwdError) {
 			app.Sidebar.ShowMissingCwd(sessionID, err)
@@ -53,20 +63,15 @@ func NewAppStore(r AppRunner, proj SidebarProjects, catalog *config.Catalog) *Ap
 			}
 			app.Composer.SyncSessionModel(snap.Model, snap.Provider, snap.ThinkingLevel)
 		},
-		OnSessionDeleted: func(sessionID string) {
-			if app.prevSessionID == sessionID {
-				app.prevSessionID = ""
-			}
-			if app.Sidebar.ActiveSessionID.Peek() == sessionID {
-				app.Sidebar.ActiveSessionID.Set("")
-			}
-			app.Composer.OnSessionDeleted(sessionID)
-		},
+		OnSessionDeleted: onSessionDeleted,
 	})
 
 	app.Composer = NewComposerState(r, app.Chat, catalog)
 
 	app.Sidebar = NewSidebarState(r, proj, SidebarOptions{
+		OnNavigationStart: func() {
+			app.Chat.CancelPendingOpen()
+		},
 		OnOpenSession: func(id string, opts runner.OpenOptions) {
 			app.Chat.OpenAndBind(id, opts)
 		},
@@ -74,7 +79,8 @@ func NewAppStore(r AppRunner, proj SidebarProjects, catalog *config.Catalog) *Ap
 			app.Chat.BindExisting(snap)
 			app.Composer.FocusInput()
 		},
-		ResolveNewSessionDefaults: func() (string, string, bool) {
+		OnSessionDeleted: onSessionDeleted,
+		ResolveNewSessionDefaults: func() (ModelSelection, bool) {
 			return app.Composer.DefaultNewSessionSelection()
 		},
 	})

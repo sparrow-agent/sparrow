@@ -1604,3 +1604,55 @@ func TestStaleHandleEpochDroppedAfterReload(t *testing.T) {
 		t.Fatalf("expected stale epoch events dropped, got conflicts=%d statuses=%d", len(conflicts), len(statuses))
 	}
 }
+
+func TestCreateSessionPreservesProvider(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "key-a")
+	t.Setenv("OPENROUTER_API_KEY", "key-b")
+
+	store := session.NewMemoryStore()
+	trustMgr := trust.NewMemoryManager()
+	models := []config.ModelEntry{
+		{
+			ID:       "gpt-4o",
+			Label:    "GPT-4o (OpenAI)",
+			Provider: "openai",
+		},
+		{
+			ID:       "gpt-4o",
+			Label:    "GPT-4o (OpenRouter)",
+			Provider: "openrouter",
+		},
+	}
+	cfgStore := config.NewMemoryStore(config.Config{Models: models})
+	catalog := config.NewCatalog(models)
+
+	m, err := NewManager(Options{
+		SessionStore: store,
+		ConfigStore:  cfgStore,
+		Catalog:      catalog,
+		TrustManager: trustMgr,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := m.Close(ctx); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+
+	projDir := t.TempDir()
+	snap, err := m.CreateSession(context.Background(), CreateOptions{
+		Cwd:      projDir,
+		Model:    "gpt-4o",
+		Provider: "openrouter",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if snap.Provider != "openrouter" {
+		t.Fatalf("expected provider=openrouter model=%q, got provider=%q", snap.Model, snap.Provider)
+	}
+}

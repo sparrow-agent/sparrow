@@ -75,6 +75,7 @@ type SendRequest struct {
 type CreateOptions struct {
 	Cwd           string
 	Model         string
+	Provider      string
 	ThinkingLevel string
 	Title         string
 }

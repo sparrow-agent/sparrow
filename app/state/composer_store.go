@@ -1,9 +1,14 @@
 package state
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"os"
 	"path/filepath"
@@ -21,8 +26,17 @@ import (
 const (
 	// MaxImageAttachments caps the number of pending image attachments per draft.
 	MaxImageAttachments = 8
-	// MaxImageBytes caps each image attachment size at 20 MiB.
+	// MaxImageBytes caps each compressed image attachment size at 20 MiB.
 	MaxImageBytes = 20 << 20
+	// MaxImageDimension caps either image side before full raster decoding.
+	MaxImageDimension = 8192
+	// MaxImagePixels caps total raster pixel count (16 Mi pixels ~= 64 MiB RGBA)
+	// before decoding to defend against compressed image bombs.
+	MaxImagePixels = 4096 * 4096
+	// ThumbnailMaxSide bounds the decoded UI preview bitmap side length (2x for 56 DIP).
+	ThumbnailMaxSide = 112
+
+	maxConcurrentDecodes = 2
 )
 
 // ThinkingLevels lists the supported reasoning effort levels in selector order.
@@ -34,6 +48,19 @@ var supportedImageExts = map[string]string{
 	".jpeg": "image/jpeg",
 	".webp": "image/webp",
 	".gif":  "image/gif",
+}
+
+var decodedFormatMIME = map[string]string{
+	"png":  "image/png",
+	"jpeg": "image/jpeg",
+	"gif":  "image/gif",
+}
+
+// ModelSelection carries the full provider-qualified model identity selected by the user.
+type ModelSelection struct {
+	ID            string
+	Provider      string
+	ThinkingLevel string
 }
 
 // ComposerRunner is the minimal runner interface consumed by ComposerState.
@@ -49,7 +76,7 @@ type ComposerRunner interface {
 
 var _ ComposerRunner = (*runner.SessionManager)(nil)
 
-// ImageAttachment holds raw bytes and decoded preview metadata for a draft attachment.
+// ImageAttachment holds raw bytes and bounded thumbnail preview metadata for a draft attachment.
 type ImageAttachment struct {
 	ID        string
 	Name      string
@@ -60,7 +87,7 @@ type ImageAttachment struct {
 }
 
 // ComposerState manages draft text, image attachments, per-session draft
-// persistence, model/thinking hot-switching, compact, abort, and send actions.
+// persistence, serialized model/thinking hot-switching, compact, abort, and send actions.
 type ComposerState struct {
 	Draft             *ui.Signal[string]
 	Attachments       *ui.Signal[[]*ImageAttachment]
@@ -69,6 +96,7 @@ type ComposerState struct {
 	SelectedModel     *ui.Signal[string]
 	SelectedThinking  *ui.Signal[string]
 	Submitting        *ui.Signal[bool]
+	ConfigPending     *ui.Signal[bool]
 	ErrorMsg          *ui.Signal[string]
 
 	runner  ComposerRunner
@@ -79,6 +107,7 @@ type ComposerState struct {
 	baseCancel context.CancelFunc
 	disposed   atomic.Bool
 	nextAttID  atomic.Uint64
+	decodeSem  chan struct{}
 
 	mu       sync.Mutex
 	ctx      *ui.Context
@@ -86,11 +115,14 @@ type ComposerState struct {
 	labelMap map[string]config.ModelEntry
 
 	// UI-thread only state.
-	currentSessionID     string
-	draftsBySession      map[string]string
-	attachmentsBySession map[string][]*ImageAttachment
-	submittingBySession  map[string]bool
-	deletedSessions      map[string]bool
+	currentSessionID       string
+	draftsBySession        map[string]string
+	attachmentsBySession   map[string][]*ImageAttachment
+	submittingBySession    map[string]bool
+	configPendingBySession map[string]bool
+	configGenBySession     map[string]uint64
+	reservedSlotsBySession map[string]int
+	deletedSessions        map[string]bool
 }
 
 // NewComposerState creates a ComposerState bound to r, chat, and catalog.
@@ -127,24 +159,29 @@ func NewComposerState(r ComposerRunner, chat *ChatState, catalog *config.Catalog
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &ComposerState{
-		Draft:                ui.NewSignal(""),
-		Attachments:          ui.NewSignalFunc([]*ImageAttachment(nil), nil),
-		AvailableModels:      avail,
-		ModelOptionLabels:    modelOptionLabels,
-		SelectedModel:        selectedModel,
-		SelectedThinking:     selectedThinking,
-		Submitting:           ui.NewSignal(false),
-		ErrorMsg:             ui.NewSignal(""),
-		runner:               r,
-		chat:                 chat,
-		catalog:              catalog,
-		baseCtx:              baseCtx,
-		baseCancel:           baseCancel,
-		labelMap:             labelMap,
-		draftsBySession:      make(map[string]string),
-		attachmentsBySession: make(map[string][]*ImageAttachment),
-		submittingBySession:  make(map[string]bool),
-		deletedSessions:      make(map[string]bool),
+		Draft:                  ui.NewSignal(""),
+		Attachments:            ui.NewSignalFunc([]*ImageAttachment(nil), nil),
+		AvailableModels:        avail,
+		ModelOptionLabels:      modelOptionLabels,
+		SelectedModel:          selectedModel,
+		SelectedThinking:       selectedThinking,
+		Submitting:             ui.NewSignal(false),
+		ConfigPending:          ui.NewSignal(false),
+		ErrorMsg:               ui.NewSignal(""),
+		runner:                 r,
+		chat:                   chat,
+		catalog:                catalog,
+		baseCtx:                baseCtx,
+		baseCancel:             baseCancel,
+		decodeSem:              make(chan struct{}, maxConcurrentDecodes),
+		labelMap:               labelMap,
+		draftsBySession:        make(map[string]string),
+		attachmentsBySession:   make(map[string][]*ImageAttachment),
+		submittingBySession:    make(map[string]bool),
+		configPendingBySession: make(map[string]bool),
+		configGenBySession:     make(map[string]uint64),
+		reservedSlotsBySession: make(map[string]int),
+		deletedSessions:        make(map[string]bool),
 	}
 }
 
@@ -229,9 +266,9 @@ func (s *ComposerState) FocusInput() {
 	}
 }
 
-// DefaultNewSessionSelection returns the preferred model ID and thinking level
-// for newly created sessions.
-func (s *ComposerState) DefaultNewSessionSelection() (modelID, thinking string, ok bool) {
+// DefaultNewSessionSelection returns the preferred provider-qualified model
+// selection and thinking level for newly created sessions.
+func (s *ComposerState) DefaultNewSessionSelection() (ModelSelection, bool) {
 	sel := strings.TrimSpace(s.SelectedModel.Peek())
 	var entry config.ModelEntry
 	found := false
@@ -244,15 +281,19 @@ func (s *ComposerState) DefaultNewSessionSelection() (modelID, thinking string, 
 		entry, found = s.catalog.Default()
 	}
 	if !found || strings.TrimSpace(entry.ID) == "" {
-		return "", "", false
+		return ModelSelection{}, false
 	}
-	thinking = strings.TrimSpace(s.SelectedThinking.Peek())
+	thinking := strings.TrimSpace(s.SelectedThinking.Peek())
 	if thinking == "" || thinking == "off" {
 		if entry.ThinkingLevel != "" {
 			thinking = entry.ThinkingLevel
 		}
 	}
-	return entry.ID, thinking, true
+	return ModelSelection{
+		ID:            entry.ID,
+		Provider:      entry.Provider,
+		ThinkingLevel: thinking,
+	}, true
 }
 
 // OnSessionSwitching preserves prevID's draft and attachments and restores
@@ -269,14 +310,19 @@ func (s *ComposerState) OnSessionSwitching(prevID, nextID string) {
 	s.Draft.Set(s.draftsBySession[nextID])
 	s.Attachments.Set(slices.Clone(s.attachmentsBySession[nextID]))
 	s.Submitting.Set(s.submittingBySession[nextID])
+	s.ConfigPending.Set(s.configPendingBySession[nextID])
 	s.ErrorMsg.Set("")
 }
 
-// OnSessionDeleted clears persisted draft/attachment state for sessionID.
+// OnSessionDeleted clears persisted draft/attachment/config state for sessionID.
+// Safe to call idempotently for active or inactive sessions.
 func (s *ComposerState) OnSessionDeleted(sessionID string) {
 	delete(s.draftsBySession, sessionID)
 	delete(s.attachmentsBySession, sessionID)
 	delete(s.submittingBySession, sessionID)
+	delete(s.configPendingBySession, sessionID)
+	delete(s.configGenBySession, sessionID)
+	delete(s.reservedSlotsBySession, sessionID)
 	if sessionID != "" {
 		s.deletedSessions[sessionID] = true
 	}
@@ -285,6 +331,7 @@ func (s *ComposerState) OnSessionDeleted(sessionID string) {
 		s.Draft.Set("")
 		s.Attachments.Set(nil)
 		s.Submitting.Set(false)
+		s.ConfigPending.Set(false)
 		s.ErrorMsg.Set("")
 	}
 }
@@ -335,7 +382,7 @@ func (s *ComposerState) submit(kind submitKind) {
 	if !ok {
 		return
 	}
-	if s.submittingBySession[sid] || s.Submitting.Peek() {
+	if s.submittingBySession[sid] || s.Submitting.Peek() || s.configPendingBySession[sid] {
 		return
 	}
 	st := s.chat.Status.Peek().State
@@ -356,8 +403,10 @@ func (s *ComposerState) submit(kind submitKind) {
 		return
 	}
 
+	submittedAttIDs := make(map[string]bool, len(atts))
 	imgs := make([]runner.ImageInput, len(atts))
 	for i, a := range atts {
+		submittedAttIDs[a.ID] = true
 		imgs[i] = runner.ImageInput{
 			Data:     slices.Clone(a.Bytes),
 			MIMEType: a.MIMEType,
@@ -397,19 +446,54 @@ func (s *ComposerState) submit(kind submitKind) {
 				}
 				return
 			}
-			// Clear only the originating session's draft and attachments.
+			// Consume ONLY the exact draft text and attachment IDs that were submitted;
+			// preserve any new edits or attachments added while the request was in flight.
 			if s.currentSessionID == sid {
-				s.Draft.Set("")
-				s.Attachments.Set(nil)
-				s.ErrorMsg.Set("")
+				if s.Draft.Peek() == text {
+					s.Draft.Set("")
+				}
+				curAtts := s.Attachments.Peek()
+				if len(curAtts) > 0 && len(submittedAttIDs) > 0 {
+					kept := make([]*ImageAttachment, 0, len(curAtts))
+					for _, a := range curAtts {
+						if !submittedAttIDs[a.ID] {
+							kept = append(kept, a)
+						}
+					}
+					if len(kept) != len(curAtts) {
+						s.Attachments.Set(kept)
+					}
+				}
+				if strings.HasPrefix(s.ErrorMsg.Peek(), "发送失败：") || strings.HasPrefix(s.ErrorMsg.Peek(), "会话在外部被修改") {
+					s.ErrorMsg.Set("")
+				}
+				return
 			}
-			delete(s.draftsBySession, sid)
-			delete(s.attachmentsBySession, sid)
+			if s.deletedSessions[sid] {
+				return
+			}
+			if s.draftsBySession[sid] == text {
+				delete(s.draftsBySession, sid)
+			}
+			if saved := s.attachmentsBySession[sid]; len(saved) > 0 && len(submittedAttIDs) > 0 {
+				kept := make([]*ImageAttachment, 0, len(saved))
+				for _, a := range saved {
+					if !submittedAttIDs[a.ID] {
+						kept = append(kept, a)
+					}
+				}
+				if len(kept) == 0 {
+					delete(s.attachmentsBySession, sid)
+				} else {
+					s.attachmentsBySession[sid] = kept
+				}
+			}
 		})
 	}()
 }
 
-// AddImageBytes validates, decodes, and appends raw image bytes to the draft.
+// AddImageBytes validates, reserves an attachment slot, decodes a bounded
+// thumbnail off the UI thread, and appends the attachment.
 func (s *ComposerState) AddImageBytes(name, mimeType string, raw []byte) {
 	if s.disposed.Load() {
 		return
@@ -423,33 +507,38 @@ func (s *ComposerState) AddImageBytes(name, mimeType string, raw []byte) {
 		return
 	}
 	targetSID := s.currentSessionID
-	if len(s.Attachments.Peek()) >= MaxImageAttachments {
+	if len(s.Attachments.Peek())+s.reservedSlotsBySession[targetSID] >= MaxImageAttachments {
 		s.ErrorMsg.Set(fmt.Sprintf("最多支持 %d 张图片附件", MaxImageAttachments))
 		return
 	}
+	s.reservedSlotsBySession[targetSID]++
 	data := slices.Clone(raw)
-	go s.decodeAndAppend(targetSID, name, mimeType, data)
+	go func() {
+		defer s.releaseSlot(targetSID)
+		s.decodeAndAppend(targetSID, name, mimeType, data)
+	}()
 }
 
-// AddFiles validates dropped file paths, reads image bytes off the UI thread,
-// decodes thumbnails, and appends valid attachments.
+// AddFiles validates dropped file paths, reserves slots synchronously on the UI
+// thread, reads image bytes off the UI thread, checks dimensions/pixels, and
+// decodes bounded thumbnails.
 func (s *ComposerState) AddFiles(paths []string) {
 	if s.disposed.Load() || len(paths) == 0 {
 		return
 	}
 	targetSID := s.currentSessionID
-	existingCount := len(s.Attachments.Peek())
-	remaining := MaxImageAttachments - existingCount
+	remaining := MaxImageAttachments - len(s.Attachments.Peek()) - s.reservedSlotsBySession[targetSID]
 	if remaining <= 0 {
 		s.ErrorMsg.Set(fmt.Sprintf("最多支持 %d 张图片附件", MaxImageAttachments))
 		return
 	}
 
-	var validPaths []struct {
+	type pendingFile struct {
 		path string
 		mime string
 		name string
 	}
+	var validPaths []pendingFile
 	var rejected []string
 	for _, p := range paths {
 		ext := strings.ToLower(filepath.Ext(p))
@@ -462,11 +551,7 @@ func (s *ComposerState) AddFiles(paths []string) {
 			s.ErrorMsg.Set(fmt.Sprintf("最多支持 %d 张图片附件，多余文件已忽略", MaxImageAttachments))
 			break
 		}
-		validPaths = append(validPaths, struct {
-			path string
-			mime string
-			name string
-		}{path: p, mime: mime, name: filepath.Base(p)})
+		validPaths = append(validPaths, pendingFile{path: p, mime: mime, name: filepath.Base(p)})
 	}
 
 	if len(rejected) > 0 {
@@ -476,88 +561,119 @@ func (s *ComposerState) AddFiles(paths []string) {
 		return
 	}
 
+	s.reservedSlotsBySession[targetSID] += len(validPaths)
 	go func() {
 		for _, item := range validPaths {
 			if s.disposed.Load() {
-				return
-			}
-			info, err := os.Stat(item.path)
-			if err != nil {
-				msg := fmt.Sprintf("读取图片 %s 失败：%v", item.name, err)
-				s.postUI(func() {
-					if s.currentSessionID == targetSID {
-						s.ErrorMsg.Set(msg)
-					}
-				})
+				s.releaseSlot(targetSID)
 				continue
 			}
-			if info.Size() > MaxImageBytes {
-				msg := fmt.Sprintf("图片 %s 超过大小上限（20 MB）", item.name)
-				s.postUI(func() {
-					if s.currentSessionID == targetSID {
-						s.ErrorMsg.Set(msg)
-					}
-				})
-				continue
-			}
-			f, err := os.Open(item.path)
-			if err != nil {
-				msg := fmt.Sprintf("打开图片 %s 失败：%v", item.name, err)
-				s.postUI(func() {
-					if s.currentSessionID == targetSID {
-						s.ErrorMsg.Set(msg)
-					}
-				})
-				continue
-			}
-			raw, readErr := io.ReadAll(io.LimitReader(f, MaxImageBytes+1))
-			_ = f.Close()
-			if readErr != nil {
-				msg := fmt.Sprintf("读取图片 %s 失败：%v", item.name, readErr)
-				s.postUI(func() {
-					if s.currentSessionID == targetSID {
-						s.ErrorMsg.Set(msg)
-					}
-				})
-				continue
-			}
-			if len(raw) > MaxImageBytes {
-				msg := fmt.Sprintf("图片 %s 超过大小上限（20 MB）", item.name)
-				s.postUI(func() {
-					if s.currentSessionID == targetSID {
-						s.ErrorMsg.Set(msg)
-					}
-				})
-				continue
-			}
-			s.decodeAndAppend(targetSID, item.name, item.mime, raw)
+			s.processFileAndRelease(targetSID, item.path, item.name, item.mime)
 		}
 	}()
 }
 
-func (s *ComposerState) decodeAndAppend(targetSID, name, mimeType string, raw []byte) {
+func (s *ComposerState) processFileAndRelease(targetSID, path, name, fallbackMIME string) {
+	defer s.releaseSlot(targetSID)
+
+	info, err := os.Stat(path)
+	if err != nil {
+		s.setTargetError(targetSID, fmt.Sprintf("读取图片 %s 失败：%v", name, err))
+		return
+	}
+	if info.Size() > MaxImageBytes {
+		s.setTargetError(targetSID, fmt.Sprintf("图片 %s 超过大小上限（20 MB）", name))
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		s.setTargetError(targetSID, fmt.Sprintf("打开图片 %s 失败：%v", name, err))
+		return
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, MaxImageBytes+1))
+	_ = f.Close()
+	if readErr != nil {
+		s.setTargetError(targetSID, fmt.Sprintf("读取图片 %s 失败：%v", name, readErr))
+		return
+	}
+	if len(raw) > MaxImageBytes {
+		s.setTargetError(targetSID, fmt.Sprintf("图片 %s 超过大小上限（20 MB）", name))
+		return
+	}
+	s.decodeAndAppend(targetSID, name, fallbackMIME, raw)
+}
+
+func (s *ComposerState) releaseSlot(targetSID string) {
+	s.postUI(func() {
+		if s.deletedSessions[targetSID] {
+			delete(s.reservedSlotsBySession, targetSID)
+			return
+		}
+		if n := s.reservedSlotsBySession[targetSID]; n <= 1 {
+			delete(s.reservedSlotsBySession, targetSID)
+		} else {
+			s.reservedSlotsBySession[targetSID] = n - 1
+		}
+	})
+}
+
+func (s *ComposerState) setTargetError(targetSID, msg string) {
+	s.postUI(func() {
+		if s.currentSessionID == targetSID {
+			s.ErrorMsg.Set(msg)
+		}
+	})
+}
+
+func (s *ComposerState) decodeAndAppend(targetSID, name, _ string, raw []byte) {
 	if s.disposed.Load() {
 		return
 	}
-	preview, err := ui.DecodeImage(raw)
+
+	// Validate format, dimensions, and total pixel budget BEFORE full raster decoding.
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		s.setTargetError(targetSID, fmt.Sprintf("图片 %s 格式无效或暂不支持预览", name))
+		return
+	}
+	realMIME, ok := decodedFormatMIME[format]
+	if !ok {
+		s.setTargetError(targetSID, fmt.Sprintf("不支持的图片格式：%s（%s）", format, name))
+		return
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > MaxImageDimension || cfg.Height > MaxImageDimension || int64(cfg.Width)*int64(cfg.Height) > MaxImagePixels {
+		s.setTargetError(targetSID, fmt.Sprintf("图片 %s 分辨率超过安全上限（%dx%d）", name, cfg.Width, cfg.Height))
+		return
+	}
+
+	// Bound concurrent raster decodes to prevent memory spikes during rapid drops.
+	select {
+	case s.decodeSem <- struct{}{}:
+		defer func() { <-s.decodeSem }()
+	case <-s.baseCtx.Done():
+		return
+	}
+	if s.disposed.Load() {
+		return
+	}
+
+	preview, err := ui.DecodeBitmapScaled(raw, ThumbnailMaxSide)
 	if err != nil || preview == nil {
-		msg := fmt.Sprintf("图片 %s 解码失败", name)
-		s.postUI(func() {
-			if s.currentSessionID == targetSID {
-				s.ErrorMsg.Set(msg)
-			}
-		})
+		s.setTargetError(targetSID, fmt.Sprintf("图片 %s 解码失败", name))
 		return
 	}
 	att := &ImageAttachment{
 		ID:        fmt.Sprintf("att-%d", s.nextAttID.Add(1)),
 		Name:      name,
-		MIMEType:  mimeType,
+		MIMEType:  realMIME,
 		Bytes:     raw,
 		SizeBytes: len(raw),
 		Preview:   preview,
 	}
 	s.postUI(func() {
+		if targetSID != "" && s.deletedSessions[targetSID] {
+			return
+		}
 		if s.currentSessionID == targetSID {
 			cur := s.Attachments.Peek()
 			if len(cur) >= MaxImageAttachments {
@@ -570,9 +686,6 @@ func (s *ComposerState) decodeAndAppend(targetSID, name, mimeType string, raw []
 			if strings.HasPrefix(s.ErrorMsg.Peek(), "最多支持") {
 				s.ErrorMsg.Set("")
 			}
-			return
-		}
-		if targetSID != "" && s.deletedSessions[targetSID] {
 			return
 		}
 		saved := slices.Clone(s.attachmentsBySession[targetSID])
@@ -597,7 +710,8 @@ func (s *ComposerState) RemoveAttachment(id string) {
 	s.Attachments.Set(next)
 }
 
-// ApplySelectedModel sends SetModel for the user's selected catalog entry.
+// ApplySelectedModel sends SetModel for the user's selected catalog entry,
+// blocking sends and subsequent config edits until the switch settles.
 func (s *ComposerState) ApplySelectedModel() {
 	if s.disposed.Load() || s.runner == nil || s.chat == nil {
 		return
@@ -606,7 +720,7 @@ func (s *ComposerState) ApplySelectedModel() {
 	if !ok {
 		return
 	}
-	if s.chat.Status.Peek().State != runner.StateIdle {
+	if s.chat.Status.Peek().State != runner.StateIdle || s.configPendingBySession[sid] || s.submittingBySession[sid] {
 		s.revertModelIfDisplayed(sid)
 		return
 	}
@@ -628,9 +742,11 @@ func (s *ComposerState) ApplySelectedModel() {
 		}
 	}
 
+	myGen := s.beginConfigUpdate(sid)
 	go func() {
 		err := s.runner.SetModel(s.baseCtx, sid, modelID, opts...)
 		s.postUI(func() {
+			s.endConfigUpdate(sid, myGen)
 			if err != nil {
 				s.revertModelIfDisplayed(sid)
 				msg := "切换模型失败：" + err.Error()
@@ -647,13 +763,17 @@ func (s *ComposerState) ApplySelectedModel() {
 				if provider != "" {
 					s.chat.Provider.Set(provider)
 				}
+				entries := s.AvailableModels.Peek()
+				_, labels := buildModelLabelIndex(entries)
+				s.SelectedModel.Set(findLabelForEntry(entries, labels, provider, modelID))
 				s.ErrorMsg.Set("")
 			}
 		})
 	}()
 }
 
-// ApplySelectedThinking sends SetThinkingLevel for the user's selection.
+// ApplySelectedThinking sends SetThinkingLevel for the user's selection,
+// blocking sends and subsequent config edits until the switch settles.
 func (s *ComposerState) ApplySelectedThinking() {
 	if s.disposed.Load() || s.runner == nil || s.chat == nil {
 		return
@@ -662,7 +782,7 @@ func (s *ComposerState) ApplySelectedThinking() {
 	if !ok {
 		return
 	}
-	if s.chat.Status.Peek().State != runner.StateIdle {
+	if s.chat.Status.Peek().State != runner.StateIdle || s.configPendingBySession[sid] || s.submittingBySession[sid] {
 		s.revertThinkingIfDisplayed(sid)
 		return
 	}
@@ -671,9 +791,11 @@ func (s *ComposerState) ApplySelectedThinking() {
 		return
 	}
 
+	myGen := s.beginConfigUpdate(sid)
 	go func() {
 		err := s.runner.SetThinkingLevel(s.baseCtx, sid, level)
 		s.postUI(func() {
+			s.endConfigUpdate(sid, myGen)
 			if err != nil {
 				s.revertThinkingIfDisplayed(sid)
 				msg := "切换思考等级失败：" + err.Error()
@@ -687,10 +809,31 @@ func (s *ComposerState) ApplySelectedThinking() {
 			}
 			if cur, ok := s.chat.DisplayedSessionID(); ok && cur == sid {
 				s.chat.Thinking.Set(level)
+				s.SelectedThinking.Set(level)
 				s.ErrorMsg.Set("")
 			}
 		})
 	}()
+}
+
+func (s *ComposerState) beginConfigUpdate(sid string) uint64 {
+	s.configGenBySession[sid]++
+	gen := s.configGenBySession[sid]
+	s.configPendingBySession[sid] = true
+	if s.currentSessionID == sid {
+		s.ConfigPending.Set(true)
+	}
+	return gen
+}
+
+func (s *ComposerState) endConfigUpdate(sid string, gen uint64) {
+	if s.deletedSessions[sid] || s.configGenBySession[sid] != gen {
+		return
+	}
+	delete(s.configPendingBySession, sid)
+	if s.currentSessionID == sid {
+		s.ConfigPending.Set(false)
+	}
 }
 
 // TriggerCompact manually compacts context for the active idle session.
@@ -699,7 +842,7 @@ func (s *ComposerState) TriggerCompact() {
 		return
 	}
 	sid, ok := s.chat.DisplayedSessionID()
-	if !ok || s.chat.Status.Peek().State != runner.StateIdle {
+	if !ok || s.chat.Status.Peek().State != runner.StateIdle || s.configPendingBySession[sid] || s.submittingBySession[sid] {
 		return
 	}
 
