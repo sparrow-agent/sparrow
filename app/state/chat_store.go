@@ -729,10 +729,25 @@ func (s *ChatState) isOpenStale(openGen uint64) bool {
 // mergeEventLocked folds ev into the pending buffer while s.bufMu is held.
 // It returns true if the event requires an immediate UI flush.
 func (s *ChatState) mergeEventLocked(ev runner.SessionEvent) bool {
-	switch ev.Kind {
-	case runner.SessionEventDeleted:
+	if ev.Kind == runner.SessionEventDeleted {
 		s.pendingDeleted = true
+		s.pendingReset = nil
+		s.pendingResetPatch = nil
+		s.pendingOrder = nil
+		clear(s.pendingItems)
+		s.hasUsage = false
+		s.hasQueue = false
+		s.hasStatus = false
+		s.hasConflict = false
+		s.latestConflict = ""
 		return true
+	}
+	// Ignore any late events once deletion is queued for this binding.
+	if s.pendingDeleted {
+		return false
+	}
+
+	switch ev.Kind {
 	case runner.SessionEventReloaded:
 		if ev.Snapshot == nil {
 			return false
@@ -920,16 +935,23 @@ func (s *ChatState) flush(gen uint64) {
 	s.hasStatus = false
 	s.hasConflict = false
 	s.latestConflict = ""
+	var deletedUnsub func()
 	if batch.deleted {
+		s.sessionGen++
 		s.activeSessionID = ""
 		s.displayedSessionID = ""
-		s.displayedGen = gen
+		s.displayedGen = s.sessionGen
 		s.baselineEpoch = 0
 		s.baselineSeq = 0
+		deletedUnsub = s.unsub
+		s.unsub = nil
 	}
 	s.bufMu.Unlock()
 
 	if batch.deleted {
+		if deletedUnsub != nil {
+			deletedUnsub()
+		}
 		s.clearSessionUI()
 		s.clearPinnedIfMatches(batch.deletedSID)
 		return

@@ -1239,6 +1239,58 @@ func TestChatStateStaleEpochEventsDroppedAfterReload(t *testing.T) {
 	}
 }
 
+func TestChatStateDeletedInvalidatesGenAndUnsubscribes(t *testing.T) {
+	fr := newFakeChatRunner()
+	cs := NewChatState(fr, ChatStateOptions{CoalesceInterval: 5 * time.Millisecond})
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ui.Text(cs.ConflictMsg)
+	}, 400, 200)
+	defer tt.Close()
+
+	bindFake(cs, fr, &runner.SessionSnapshot{
+		SessionID: "s1",
+		Title:     "Alive",
+		Epoch:     1,
+		Seq:       2,
+		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+	})
+
+	// Capture the registered subscriber callback as emitSession would before DeleteSession completes.
+	fr.mu.Lock()
+	var captured func(runner.SessionEvent)
+	for _, fn := range fr.subs["s1"] {
+		if fn != nil {
+			captured = fn
+		}
+	}
+	fr.mu.Unlock()
+	if captured == nil {
+		t.Fatal("expected active subscriber callback")
+	}
+
+	// Process Deleted and flush UI.
+	captured(runner.SessionEvent{SessionID: "s1", Epoch: 1, Kind: runner.SessionEventDeleted})
+	waitFor(t, tt, time.Second, func() bool {
+		return cs.SessionID.Peek() == "" && fr.activeSubs.Load() == 0
+	}, "deleted cleared UI and unsubscribed")
+
+	// Now replay the late in-flight callbacks (Epoch=1, Seq > old baseline).
+	captured(runner.SessionEvent{SessionID: "s1", Epoch: 1, Seq: 5, Kind: runner.SessionEventConflict, Message: "ghost conflict"})
+	ghostItem := timeline.Item{ID: "a-ghost", Kind: timeline.ItemAssistant, Assistant: &timeline.AssistantItem{Text: "ghost"}}
+	captured(runner.SessionEvent{SessionID: "s1", Epoch: 1, Seq: 6, Kind: runner.SessionEventPatch, Patch: &timeline.Patch{Op: timeline.OpAppend, Item: &ghostItem}})
+	ghostStatus := runner.SessionStatus{SessionID: "s1", State: runner.StateRunning, HasConflict: true}
+	captured(runner.SessionEvent{SessionID: "s1", Epoch: 1, Seq: 7, Kind: runner.SessionEventStatus, Status: &ghostStatus})
+	time.Sleep(15 * time.Millisecond)
+	tt.Frame()
+
+	if cs.SessionID.Peek() != "" || len(cs.Items.Peek()) != 0 || cs.ConflictMsg.Peek() != "" || cs.Status.Peek().State != runner.StateIdle {
+		t.Fatalf("late callbacks revived deleted UI: sid=%q items=%d conflict=%q status=%v",
+			cs.SessionID.Peek(), len(cs.Items.Peek()), cs.ConflictMsg.Peek(), cs.Status.Peek().State)
+	}
+}
+
 func TestChatStateOpenAndBindDoesNotPinOnError(t *testing.T) {
 	fr := newFakeChatRunner()
 	fr.openFn = func(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
