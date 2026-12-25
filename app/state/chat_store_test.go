@@ -36,6 +36,7 @@ type fakeChatRunner struct {
 	resolveFn           func(sessionID, approvalID string, dec agent.ApprovalDecision) error
 	pinFn               func(sessionID string)
 	pinnedID            string
+	snaps               map[string]*runner.SessionSnapshot
 	subs                map[string][]func(runner.SessionEvent)
 	unsubCount          atomic.Int64
 	activeSubs          atomic.Int64
@@ -51,13 +52,27 @@ type resolveCall struct {
 
 func newFakeChatRunner() *fakeChatRunner {
 	return &fakeChatRunner{
-		subs: make(map[string][]func(runner.SessionEvent)),
+		snaps: make(map[string]*runner.SessionSnapshot),
+		subs:  make(map[string][]func(runner.SessionEvent)),
 	}
+}
+
+func bindFake(cs *ChatState, fr *fakeChatRunner, snap *runner.SessionSnapshot) {
+	fr.mu.Lock()
+	fr.snaps[snap.SessionID] = snap
+	fr.mu.Unlock()
+	cs.BindExisting(snap)
 }
 
 func (f *fakeChatRunner) OpenSession(ctx context.Context, sessionID string, opts runner.OpenOptions) (*runner.SessionSnapshot, error) {
 	if f.openFn != nil {
-		return f.openFn(ctx, sessionID, opts)
+		snap, err := f.openFn(ctx, sessionID, opts)
+		if err == nil && snap != nil {
+			f.mu.Lock()
+			f.snaps[sessionID] = snap
+			f.mu.Unlock()
+		}
+		return snap, err
 	}
 	return &runner.SessionSnapshot{
 		SessionID: sessionID,
@@ -122,12 +137,25 @@ func (f *fakeChatRunner) SubscribeSnapshot(sessionID string, fn func(runner.Sess
 		return f.subscribeSnapshotFn(sessionID, fn)
 	}
 	unsub := f.Subscribe(sessionID, fn)
-	snap, err := f.Snapshot(sessionID)
-	if err != nil {
-		unsub()
-		return nil, nil, err
+	if f.snapshotFn != nil {
+		snap, err := f.snapshotFn(sessionID)
+		if err != nil {
+			unsub()
+			return nil, nil, err
+		}
+		return snap, unsub, nil
 	}
-	return snap, unsub, nil
+	f.mu.Lock()
+	snap := f.snaps[sessionID]
+	f.mu.Unlock()
+	if snap != nil {
+		return snap, unsub, nil
+	}
+	return &runner.SessionSnapshot{
+		SessionID: sessionID,
+		Title:     "Title-" + sessionID,
+		Status:    runner.SessionStatus{SessionID: sessionID, State: runner.StateIdle},
+	}, unsub, nil
 }
 
 func (f *fakeChatRunner) SetPinnedSession(sessionID string) {
@@ -324,7 +352,7 @@ func TestChatStateCoalescingAndImmediateEvents(t *testing.T) {
 	}, 400, 200)
 	defer tt.Close()
 
-	cs.BindExisting(&runner.SessionSnapshot{
+	bindFake(cs, fr, &runner.SessionSnapshot{
 		SessionID: "s1",
 		Title:     "Coalesce",
 		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
@@ -521,7 +549,7 @@ func TestChatStateAsyncImageDecodeAndFailure(t *testing.T) {
 	defer tt.Close()
 
 	validPNG := makeTinyPNGBase64(t)
-	cs.BindExisting(&runner.SessionSnapshot{
+	bindFake(cs, fr, &runner.SessionSnapshot{
 		SessionID: "img-sess",
 		Title:     "Images",
 		Status:    runner.SessionStatus{SessionID: "img-sess", State: runner.StateIdle},
@@ -570,7 +598,7 @@ func TestChatStateResolveApprovalResetsOnError(t *testing.T) {
 	}, 400, 200)
 	defer tt.Close()
 
-	cs.BindExisting(&runner.SessionSnapshot{
+	bindFake(cs, fr, &runner.SessionSnapshot{
 		SessionID: "ap-sess",
 		Status:    runner.SessionStatus{SessionID: "ap-sess", State: runner.StateAwaitingApproval},
 		Timeline: timeline.Snapshot{
@@ -615,7 +643,7 @@ func TestChatStateReloadNoDoubleResetAndClearsStaleBufferedState(t *testing.T) {
 	}, 400, 200)
 	defer tt.Close()
 
-	cs.BindExisting(&runner.SessionSnapshot{
+	bindFake(cs, fr, &runner.SessionSnapshot{
 		SessionID: "s1",
 		Title:     "Initial",
 		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
@@ -786,7 +814,7 @@ func TestChatStateOpenAndBindFailurePreservesActiveSessionAndReloadIsolation(t *
 	}, 400, 200)
 	defer tt.Close()
 
-	cs.BindExisting(&runner.SessionSnapshot{
+	bindFake(cs, fr, &runner.SessionSnapshot{
 		SessionID: "sA",
 		Title:     "Session A",
 		Status:    runner.SessionStatus{SessionID: "sA", State: runner.StateAwaitingApproval},
@@ -884,7 +912,7 @@ func TestChatStateSubscribeSnapshotBoundary(t *testing.T) {
 		}, 400, 200)
 		defer tt.Close()
 
-		cs.BindExisting(&runner.SessionSnapshot{
+		bindFake(cs, fr, &runner.SessionSnapshot{
 			SessionID: "sA",
 			Title:     "Session A",
 			Status:    runner.SessionStatus{SessionID: "sA", State: runner.StateIdle},
@@ -923,7 +951,7 @@ func TestChatStateSubscribeSnapshotBoundary(t *testing.T) {
 		}, 400, 200)
 		defer tt.Close()
 
-		cs.BindExisting(&runner.SessionSnapshot{
+		bindFake(cs, fr, &runner.SessionSnapshot{
 			SessionID: "s1",
 			Seq:       5,
 			Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
@@ -1020,6 +1048,194 @@ func TestChatStatePinSerializationAndDisposeRelease(t *testing.T) {
 	fr.mu.Unlock()
 	if pinnedAfterDispose != "" {
 		t.Fatalf("expected Dispose to clear pin, got %q", pinnedAfterDispose)
+	}
+}
+
+func TestChatStateActionRoutingBlockedWhileBackgroundCommitPending(t *testing.T) {
+	fr := newFakeChatRunner()
+	pinBEntered := make(chan struct{})
+	pinBRelease := make(chan struct{})
+	fr.pinFn = func(sid string) {
+		if sid == "sB" {
+			close(pinBEntered)
+			<-pinBRelease
+		}
+	}
+	fr.openFn = func(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
+		return &runner.SessionSnapshot{
+			SessionID: sid,
+			Title:     "Title-" + sid,
+			Status:    runner.SessionStatus{SessionID: sid, State: runner.StateIdle},
+		}, nil
+	}
+
+	cs := NewChatState(fr, ChatStateOptions{})
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ui.Text(cs.Title)
+	}, 400, 200)
+	defer tt.Close()
+
+	bindFake(cs, fr, &runner.SessionSnapshot{
+		SessionID: "sA",
+		Title:     "Session A",
+		Status:    runner.SessionStatus{SessionID: "sA", State: runner.StateAwaitingApproval},
+		Timeline: timeline.Snapshot{
+			Items: []timeline.Item{
+				{
+					ID:       "approval:apA",
+					Kind:     timeline.ItemApproval,
+					Approval: &timeline.ApprovalItem{ApprovalID: "apA", ToolName: "bash", Status: timeline.ApprovalPending},
+				},
+			},
+		},
+	})
+
+	// Start switching to sB; block inside syncPinned after commitSession updated activeSessionID=sB
+	// but before flush(genB) ran on the UI thread (so sA is still visible!).
+	cs.OpenAndBind("sB", runner.OpenOptions{})
+	<-pinBEntered
+
+	// Clicking approve/reload on the still-visible sA must NOT route to sB.
+	cs.ResolveApproval("apA", agent.ApprovalDecision{Allow: true, Scope: agent.ApprovalScopeOnce})
+	cs.ReloadCurrent()
+	time.Sleep(20 * time.Millisecond)
+
+	fr.mu.Lock()
+	resCalls := len(fr.resolveCalls)
+	fr.mu.Unlock()
+	if resCalls != 0 {
+		t.Fatalf("expected 0 ResolveApproval calls while commit pending, got %d", resCalls)
+	}
+	if got := fr.reloadCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 ReloadSession calls while commit pending, got %d", got)
+	}
+
+	close(pinBRelease)
+	waitFor(t, tt, time.Second, func() bool {
+		return cs.SessionID.Peek() == "sB"
+	}, "sB flushed to UI")
+}
+
+func TestChatStateSubscribeSnapshotErrorDoesNotFallbackOrPin(t *testing.T) {
+	fr := newFakeChatRunner()
+	fr.openFn = func(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
+		return &runner.SessionSnapshot{
+			SessionID: sid,
+			Title:     "StaleOpen-" + sid,
+			Status:    runner.SessionStatus{SessionID: sid, State: runner.StateIdle},
+		}, nil
+	}
+	fr.subscribeSnapshotFn = func(sid string, _ func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
+		if sid == "gone" {
+			return nil, nil, runner.ErrSessionNotOpen
+		}
+		if sid == "closed" {
+			return nil, nil, agent.ErrSessionClosed
+		}
+		unsub := fr.Subscribe(sid, func(runner.SessionEvent) {})
+		return &runner.SessionSnapshot{
+			SessionID: sid,
+			Title:     "Alive-" + sid,
+			Status:    runner.SessionStatus{SessionID: sid, State: runner.StateIdle},
+		}, unsub, nil
+	}
+
+	cs := NewChatState(fr, ChatStateOptions{})
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ui.Text(cs.Title)
+	}, 400, 200)
+	defer tt.Close()
+
+	bindFake(cs, fr, &runner.SessionSnapshot{
+		SessionID: "sA",
+		Title:     "Session A",
+		Status:    runner.SessionStatus{SessionID: "sA", State: runner.StateIdle},
+	})
+
+	// OpenAndBind where SubscribeSnapshot returns ErrSessionNotOpen must NOT publish or pin "gone".
+	cs.OpenAndBind("gone", runner.OpenOptions{})
+	time.Sleep(25 * time.Millisecond)
+	tt.Frame()
+	if cs.SessionID.Peek() != "sA" {
+		t.Fatalf("expected sA kept when SubscribeSnapshot failed, got %q", cs.SessionID.Peek())
+	}
+	fr.mu.Lock()
+	pinned := fr.pinnedID
+	fr.mu.Unlock()
+	if pinned == "gone" {
+		t.Fatal("must not pin session whose SubscribeSnapshot failed")
+	}
+
+	// BindExisting where SubscribeSnapshot returns ErrSessionClosed must NOT overwrite sA.
+	bindFake(cs, fr, &runner.SessionSnapshot{
+		SessionID: "closed",
+		Title:     "Closed",
+		Status:    runner.SessionStatus{SessionID: "closed", State: runner.StateIdle},
+	})
+	if cs.SessionID.Peek() != "sA" {
+		t.Fatalf("expected sA kept when BindExisting SubscribeSnapshot failed, got %q", cs.SessionID.Peek())
+	}
+}
+
+func TestChatStateStaleEpochEventsDroppedAfterReload(t *testing.T) {
+	fr := newFakeChatRunner()
+	cs := NewChatState(fr, ChatStateOptions{CoalesceInterval: 5 * time.Millisecond})
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ui.Text(cs.ConflictMsg)
+	}, 400, 200)
+	defer tt.Close()
+
+	bindFake(cs, fr, &runner.SessionSnapshot{
+		SessionID: "s1",
+		Title:     "v1",
+		Epoch:     1,
+		Seq:       10,
+		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+	})
+
+	// Reload advances handle epoch to 2 and resets Seq to 1.
+	reloaded := &runner.SessionSnapshot{
+		SessionID: "s1",
+		Title:     "v2",
+		Epoch:     2,
+		Seq:       1,
+		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+	}
+	fr.emit("s1", runner.SessionEvent{SessionID: "s1", Epoch: 2, Seq: 1, Kind: runner.SessionEventReloaded, Snapshot: reloaded})
+	waitFor(t, tt, time.Second, func() bool { return cs.Title.Peek() == "v2" }, "reloaded epoch 2")
+
+	// Late event from epoch 1 with much higher Seq=999 must be dropped.
+	fr.emit("s1", runner.SessionEvent{SessionID: "s1", Epoch: 1, Seq: 999, Kind: runner.SessionEventConflict, Message: "old epoch conflict"})
+	time.Sleep(15 * time.Millisecond)
+	tt.Frame()
+	if got := cs.ConflictMsg.Peek(); got != "" {
+		t.Fatalf("expected old epoch conflict dropped, got %q", got)
+	}
+
+	// Same-epoch Reloaded with Seq <= baselineSeq must also be dropped.
+	fr.emit("s1", runner.SessionEvent{
+		SessionID: "s1",
+		Epoch:     2,
+		Seq:       1,
+		Kind:      runner.SessionEventReloaded,
+		Snapshot: &runner.SessionSnapshot{
+			SessionID: "s1",
+			Title:     "stale same-epoch reload",
+			Epoch:     2,
+			Seq:       1,
+			Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+		},
+	})
+	time.Sleep(15 * time.Millisecond)
+	tt.Frame()
+	if got := cs.Title.Peek(); got != "v2" {
+		t.Fatalf("expected stale same-epoch reload dropped, got %q", got)
 	}
 }
 

@@ -193,30 +193,33 @@ type ChatState struct {
 	pinMu           sync.Mutex
 	pinnedSessionID string
 
-	bufMu             sync.Mutex
-	ctx               *ui.Context
-	openGen           uint64
-	sessionGen        uint64
-	activeSessionID   string
-	baselineSeq       uint64
-	reloadedCount     uint64
-	unsub             func()
-	coalesceInterval  time.Duration
-	flushScheduled    bool
-	flushTimer        flushTimer
-	pendingReset      *runner.SessionSnapshot
-	pendingResetPatch *timeline.Patch
-	pendingOrder      []string
-	pendingItems      map[string]pendingItemOp
-	hasUsage          bool
-	latestUsage       timeline.UsageSnapshot
-	hasQueue          bool
-	latestQueue       timeline.QueueState
-	hasStatus         bool
-	latestStatus      runner.SessionStatus
-	hasConflict       bool
-	latestConflict    string
-	pendingDeleted    bool
+	bufMu              sync.Mutex
+	ctx                *ui.Context
+	openGen            uint64
+	sessionGen         uint64
+	activeSessionID    string
+	displayedSessionID string
+	displayedGen       uint64
+	baselineEpoch      uint64
+	baselineSeq        uint64
+	reloadedCount      uint64
+	unsub              func()
+	coalesceInterval   time.Duration
+	flushScheduled     bool
+	flushTimer         flushTimer
+	pendingReset       *runner.SessionSnapshot
+	pendingResetPatch  *timeline.Patch
+	pendingOrder       []string
+	pendingItems       map[string]pendingItemOp
+	hasUsage           bool
+	latestUsage        timeline.UsageSnapshot
+	hasQueue           bool
+	latestQueue        timeline.QueueState
+	hasStatus          bool
+	latestStatus       runner.SessionStatus
+	hasConflict        bool
+	latestConflict     string
+	pendingDeleted     bool
 }
 
 // NewChatState creates a ChatState bound to r. Call Bind(ui.Current()) when
@@ -282,6 +285,10 @@ func (s *ChatState) Dispose() {
 	s.openGen++
 	s.sessionGen++
 	s.activeSessionID = ""
+	s.displayedSessionID = ""
+	s.displayedGen = s.sessionGen
+	s.baselineEpoch = 0
+	s.baselineSeq = 0
 	unsub := s.unsub
 	s.unsub = nil
 	s.stopTimerLocked()
@@ -314,7 +321,7 @@ func (s *ChatState) OpenAndBind(sessionID string, opts runner.OpenOptions) {
 	s.bufMu.Unlock()
 
 	go func() {
-		openSnap, err := s.runner.OpenSession(s.baseCtx, sessionID, opts)
+		_, err := s.runner.OpenSession(s.baseCtx, sessionID, opts)
 		if err != nil {
 			if s.isOpenStale(myOpenGen) {
 				return
@@ -343,12 +350,8 @@ func (s *ChatState) OpenAndBind(sessionID string, opts runner.OpenOptions) {
 
 		g := &gatedSub{target: s}
 		snap, unsub, subErr := s.runner.SubscribeSnapshot(sessionID, g.handle)
-		if errors.Is(subErr, runner.ErrSessionNotOpen) && openSnap != nil {
-			unsub = s.runner.Subscribe(sessionID, g.handle)
-			snap = openSnap
-			subErr = nil
-		}
 		if subErr != nil {
+			g.cancel()
 			errText := subErr.Error()
 			s.postOpenUI(myOpenGen, func() {
 				if c := s.uiContext(); c != nil {
@@ -358,7 +361,16 @@ func (s *ChatState) OpenAndBind(sessionID string, opts runner.OpenOptions) {
 			return
 		}
 		if snap == nil {
-			snap = openSnap
+			g.cancel()
+			if unsub != nil {
+				unsub()
+			}
+			s.postOpenUI(myOpenGen, func() {
+				if c := s.uiContext(); c != nil {
+					c.Toast("打开会话失败：空会话快照")
+				}
+			})
+			return
 		}
 		s.commitSession(myOpenGen, sessionID, snap, unsub, g, false)
 	}()
@@ -380,8 +392,18 @@ func (s *ChatState) BindExisting(snap *runner.SessionSnapshot) {
 		g := &gatedSub{target: s}
 		liveSnap, unsub, err := s.runner.SubscribeSnapshot(snap.SessionID, g.handle)
 		if err != nil || liveSnap == nil {
-			unsub = s.runner.Subscribe(snap.SessionID, g.handle)
-			liveSnap = snap
+			g.cancel()
+			if unsub != nil {
+				unsub()
+			}
+			if c := s.uiContext(); c != nil {
+				if err != nil {
+					c.Toast("订阅会话失败：" + err.Error())
+				} else {
+					c.Toast("订阅会话失败：空会话快照")
+				}
+			}
+			return
 		}
 		s.commitSession(myOpenGen, liveSnap.SessionID, liveSnap, unsub, g, true)
 		return
@@ -418,6 +440,7 @@ func (s *ChatState) commitSession(expectedOpenGen uint64, sessionID string, snap
 	s.sessionGen++
 	gen := s.sessionGen
 	s.activeSessionID = sessionID
+	s.baselineEpoch = snap.Epoch
 	s.baselineSeq = snap.Seq
 	s.stopTimerLocked()
 	s.clearPendingLocked()
@@ -464,6 +487,9 @@ func (s *ChatState) ApplySnapshot(snap *runner.SessionSnapshot) {
 	}
 	s.bufMu.Lock()
 	s.activeSessionID = snap.SessionID
+	s.displayedSessionID = snap.SessionID
+	s.displayedGen = s.sessionGen
+	s.baselineEpoch = snap.Epoch
 	s.baselineSeq = snap.Seq
 	gen := s.sessionGen
 	s.bufMu.Unlock()
@@ -476,13 +502,14 @@ func (s *ChatState) ReloadCurrent() {
 		return
 	}
 	s.bufMu.Lock()
-	sid := s.activeSessionID
-	gen := s.sessionGen
+	if s.sessionGen != s.displayedGen || s.activeSessionID != s.displayedSessionID {
+		s.bufMu.Unlock()
+		return
+	}
+	sid := s.displayedSessionID
+	gen := s.displayedGen
 	beforeReload := s.reloadedCount
 	s.bufMu.Unlock()
-	if sid == "" {
-		sid = s.SessionID.Peek()
-	}
 	if sid == "" {
 		return
 	}
@@ -522,6 +549,18 @@ func (s *ChatState) ResolveApproval(approvalID string, dec agent.ApprovalDecisio
 	if s.disposed.Load() || approvalID == "" {
 		return
 	}
+	s.bufMu.Lock()
+	if s.runner != nil && (s.sessionGen != s.displayedGen || s.activeSessionID != s.displayedSessionID) {
+		s.bufMu.Unlock()
+		return
+	}
+	sid := s.displayedSessionID
+	gen := s.displayedGen
+	s.bufMu.Unlock()
+	if sid == "" || s.runner == nil {
+		return
+	}
+
 	row := s.findApprovalRow(approvalID)
 	if row != nil {
 		ap := row.Approval.Peek()
@@ -530,22 +569,6 @@ func (s *ChatState) ResolveApproval(approvalID string, dec agent.ApprovalDecisio
 		}
 		ap.Submitting = true
 		row.Approval.Set(ap)
-	}
-
-	s.bufMu.Lock()
-	sid := s.activeSessionID
-	gen := s.sessionGen
-	s.bufMu.Unlock()
-	if sid == "" {
-		sid = s.SessionID.Peek()
-	}
-	if sid == "" || s.runner == nil {
-		if row != nil {
-			ap := row.Approval.Peek()
-			ap.Submitting = false
-			row.Approval.Set(ap)
-		}
-		return
 	}
 
 	go func() {
@@ -714,7 +737,27 @@ func (s *ChatState) mergeEventLocked(ev runner.SessionEvent) bool {
 		if ev.Snapshot == nil {
 			return false
 		}
+		evEpoch := ev.Epoch
+		if evEpoch == 0 {
+			evEpoch = ev.Snapshot.Epoch
+		}
+		if evEpoch != 0 {
+			if evEpoch < s.baselineEpoch {
+				return false
+			}
+			if evEpoch == s.baselineEpoch {
+				if ev.Seq != 0 && ev.Seq <= s.baselineSeq {
+					return false
+				}
+				if ev.Seq == 0 && ev.Snapshot.Seq <= s.baselineSeq {
+					return false
+				}
+			}
+		}
 		s.reloadedCount++
+		if evEpoch != 0 {
+			s.baselineEpoch = evEpoch
+		}
 		s.baselineSeq = ev.Snapshot.Seq
 		s.pendingReset = ev.Snapshot
 		s.pendingResetPatch = nil
@@ -729,8 +772,11 @@ func (s *ChatState) mergeEventLocked(ev runner.SessionEvent) bool {
 		return true
 	}
 
-	// Ignore stale events already covered by the current baseline snapshot.
-	if ev.Seq != 0 && ev.Seq <= s.baselineSeq {
+	// Ignore stale events from superseded handle epochs or already covered by baseline.
+	if ev.Epoch != 0 && ev.Epoch < s.baselineEpoch {
+		return false
+	}
+	if ev.Seq != 0 && ev.Seq <= s.baselineSeq && (ev.Epoch == 0 || ev.Epoch == s.baselineEpoch) {
 		return false
 	}
 
@@ -876,6 +922,9 @@ func (s *ChatState) flush(gen uint64) {
 	s.latestConflict = ""
 	if batch.deleted {
 		s.activeSessionID = ""
+		s.displayedSessionID = ""
+		s.displayedGen = gen
+		s.baselineEpoch = 0
 		s.baselineSeq = 0
 	}
 	s.bufMu.Unlock()
@@ -961,6 +1010,13 @@ func (s *ChatState) clearSessionUI() {
 }
 
 func (s *ChatState) applySnapshotUI(gen uint64, snap *runner.SessionSnapshot) {
+	s.bufMu.Lock()
+	if s.sessionGen == gen {
+		s.displayedSessionID = snap.SessionID
+		s.displayedGen = gen
+	}
+	s.bufMu.Unlock()
+
 	s.SessionID.Set(snap.SessionID)
 	s.Title.Set(snap.Title)
 	s.Cwd.Set(snap.Cwd)

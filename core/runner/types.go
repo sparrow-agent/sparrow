@@ -94,7 +94,10 @@ type SessionSnapshot struct {
 	Model         string
 	Provider      string
 	ThinkingLevel string
-	// Seq is the monotonic per-session event sequence included in this snapshot.
+	// Epoch is the monotonic handle epoch assigned when this session handle is
+	// published; it advances across ReloadSession and reaper re-opens.
+	Epoch uint64
+	// Seq is the monotonic per-handle event sequence included in this snapshot.
 	Seq      uint64
 	Status   SessionStatus
 	Timeline timeline.Snapshot
@@ -119,7 +122,9 @@ const (
 // SessionEvent is delivered to subscribers registered via Subscribe.
 type SessionEvent struct {
 	SessionID string
-	// Seq is the monotonic per-session sequence number assigned when enqueued
+	// Epoch identifies the managed session handle that produced this event.
+	Epoch uint64
+	// Seq is the monotonic per-handle sequence number assigned when enqueued
 	// (0 for unsequenced events such as SessionEventDeleted).
 	Seq      uint64
 	Kind     SessionEventKind

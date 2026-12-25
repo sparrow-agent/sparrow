@@ -25,6 +25,7 @@ import (
 
 type fakeRunner struct {
 	mu           sync.Mutex
+	snaps        map[string]*runner.SessionSnapshot
 	subs         map[string][]func(runner.SessionEvent)
 	resolveFn    func(sessionID, approvalID string, dec agent.ApprovalDecision) error
 	reloadFn     func(ctx context.Context, sessionID string) (*runner.SessionSnapshot, error)
@@ -36,7 +37,17 @@ type fakeRunner struct {
 }
 
 func newFakeRunner() *fakeRunner {
-	return &fakeRunner{subs: make(map[string][]func(runner.SessionEvent))}
+	return &fakeRunner{
+		snaps: make(map[string]*runner.SessionSnapshot),
+		subs:  make(map[string][]func(runner.SessionEvent)),
+	}
+}
+
+func bindFake(cs *state.ChatState, fr *fakeRunner, snap *runner.SessionSnapshot) {
+	fr.mu.Lock()
+	fr.snaps[snap.SessionID] = snap
+	fr.mu.Unlock()
+	cs.BindExisting(snap)
 }
 
 func (f *fakeRunner) OpenSession(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
@@ -107,10 +118,12 @@ func (f *fakeRunner) Subscribe(sid string, fn func(runner.SessionEvent)) func() 
 
 func (f *fakeRunner) SubscribeSnapshot(sid string, fn func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
 	unsub := f.Subscribe(sid, fn)
-	snap, err := f.Snapshot(sid)
-	if err != nil {
+	f.mu.Lock()
+	snap := f.snaps[sid]
+	f.mu.Unlock()
+	if snap == nil {
 		unsub()
-		return nil, nil, err
+		return nil, nil, runner.ErrSessionNotOpen
 	}
 	return snap, unsub, nil
 }
@@ -180,7 +193,7 @@ func TestChatViewStreamingDoesNotRebuildRow(t *testing.T) {
 	}, 960, 640)
 	defer tt.Close()
 
-	cs.BindExisting(&runner.SessionSnapshot{
+	bindFake(cs, fr, &runner.SessionSnapshot{
 		SessionID: "s1",
 		Title:     "Stream Test",
 		Model:     "claude-opus-4",
@@ -265,7 +278,7 @@ func TestChatViewThinkingPreservesExpandedState(t *testing.T) {
 	defer tt.Close()
 
 	start := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
-	cs.BindExisting(&runner.SessionSnapshot{
+	bindFake(cs, fr, &runner.SessionSnapshot{
 		SessionID: "s1",
 		Title:     "Thinking",
 		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateRunning},
@@ -351,7 +364,7 @@ func TestChatViewToolCallSubagentAndTruncation(t *testing.T) {
 	}, 960, 640)
 	defer tt.Close()
 
-	cs.BindExisting(&runner.SessionSnapshot{
+	bindFake(cs, fr, &runner.SessionSnapshot{
 		SessionID: "s1",
 		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateRunning},
 	})
@@ -469,7 +482,7 @@ func TestChatViewApprovalCardDoubleClickAndTerminalStates(t *testing.T) {
 	}, 960, 640)
 	defer tt.Close()
 
-	cs.BindExisting(&runner.SessionSnapshot{
+	bindFake(cs, fr, &runner.SessionSnapshot{
 		SessionID: "s1",
 		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateAwaitingApproval},
 	})
@@ -580,7 +593,7 @@ func TestChatViewConflictBannerAndReload(t *testing.T) {
 	}, 960, 640)
 	defer tt.Close()
 
-	cs.BindExisting(&runner.SessionSnapshot{
+	bindFake(cs, fr, &runner.SessionSnapshot{
 		SessionID: "s1",
 		Title:     "Before Reload",
 		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
@@ -617,7 +630,7 @@ func TestChatViewOnCleanupSafetyUnderRace(t *testing.T) {
 	}, 960, 640)
 
 	validPNG := makePNGBase64(t)
-	cs.BindExisting(&runner.SessionSnapshot{
+	bindFake(cs, fr, &runner.SessionSnapshot{
 		SessionID: "s1",
 		Title:     "Race",
 		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateRunning},
@@ -702,7 +715,7 @@ func TestMarkdownOnLinkAndImagePreviewAndThemeSwitch(t *testing.T) {
 	}, 960, 640)
 	defer tt.Close()
 
-	cs.BindExisting(&runner.SessionSnapshot{
+	bindFake(cs, fr, &runner.SessionSnapshot{
 		SessionID: "s1",
 		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
 		Timeline: timeline.Snapshot{
@@ -760,7 +773,7 @@ func TestChatViewNoticeBannerVariantsNoUntrackedReads(t *testing.T) {
 	}, 960, 640)
 	defer tt.Close()
 
-	cs.BindExisting(&runner.SessionSnapshot{
+	bindFake(cs, fr, &runner.SessionSnapshot{
 		SessionID: "s1",
 		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
 		Timeline: timeline.Snapshot{

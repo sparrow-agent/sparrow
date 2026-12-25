@@ -1549,3 +1549,58 @@ func TestSubscribeSnapshotAtomicSeqAndErrors(t *testing.T) {
 		t.Fatalf("expected ErrSessionClosed after Close, got %v", err)
 	}
 }
+
+func TestStaleHandleEpochDroppedAfterReload(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
+
+	snap, err := m.CreateSession(context.Background(), CreateOptions{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := snap.SessionID
+	oldMS := m.getSession(sid)
+	oldEpoch := snap.Epoch
+	if oldEpoch == 0 {
+		t.Fatal("expected non-zero initial handle epoch")
+	}
+
+	// Simulate an old handle dispatcher emitting a stale Conflict after reload.
+	reloaded, err := m.ReloadSession(context.Background(), sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Epoch <= oldEpoch {
+		t.Fatalf("expected reloaded epoch > %d, got %d", oldEpoch, reloaded.Epoch)
+	}
+
+	var mu sync.Mutex
+	var conflicts []SessionEvent
+	var statuses []SessionEvent
+	_, unsub, err := m.SubscribeSnapshot(sid, func(ev SessionEvent) {
+		mu.Lock()
+		switch ev.Kind {
+		case SessionEventConflict:
+			conflicts = append(conflicts, ev)
+		case SessionEventStatus:
+			statuses = append(statuses, ev)
+		}
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsub()
+
+	// Even with a higher Seq than the reloaded handle's Seq, old Epoch must be dropped.
+	m.emitSession(SessionEvent{SessionID: sid, Epoch: oldEpoch, Seq: 999, Kind: SessionEventConflict, Message: "stale conflict"})
+	staleStatus := SessionStatus{SessionID: sid, State: StateRunning, HasConflict: true}
+	m.emitSession(SessionEvent{SessionID: sid, Epoch: oldEpoch, Seq: 1000, Kind: SessionEventStatus, Status: &staleStatus})
+	_ = oldMS
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(conflicts) != 0 || len(statuses) != 0 {
+		t.Fatalf("expected stale epoch events dropped, got conflicts=%d statuses=%d", len(conflicts), len(statuses))
+	}
+}
