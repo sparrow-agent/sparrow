@@ -1,0 +1,12 @@
+{
+  "name": "Sparrow",
+  "slug": "sparrow",
+  "identifier": "dev.sparrow-agent.sparrow",
+  "version": "0.0.1-stage0",
+  "main": "./cmd/sparrow-desktop",
+  "out": "dist",
+  "macos": {
+    "minimumSystemVersion": "13.0",
+    "formats": ["dmg"]
+  }
+}
