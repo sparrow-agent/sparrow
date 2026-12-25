@@ -26,6 +26,16 @@ profile.cov
 go.work
 go.work.sum
 
+# Build and packaging outputs
+bin/
+dist/
+build/
+*.app/
+*.dmg
+
+# macOS metadata
+.DS_Store
+
 # env file
 .env
 
