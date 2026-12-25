@@ -1223,3 +1223,146 @@ func TestOrderedEventDeliveryUnderConcurrentEmit(t *testing.T) {
 		t.Fatalf("expected strictly ordered [a ab ab], got %v", texts)
 	}
 }
+
+func TestReentrantCloseInRunningCallbackDoesNotDeadlock(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, func(fs *fakeSession) {
+		fs.streamHook = func(ctx context.Context, _ *fakeSession, _ []agent.ContentPart) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+	})
+
+	snap, err := m.CreateSession(context.Background(), CreateOptions{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := snap.SessionID
+
+	closeErrCh := make(chan error, 1)
+	closedOnce := atomic.Bool{}
+	m.Subscribe(sid, func(ev SessionEvent) {
+		if ev.Kind == SessionEventStatus && ev.Status != nil && ev.Status.State == StateRunning && closedOnce.CompareAndSwap(false, true) {
+			closeErrCh <- m.Close(context.Background())
+		}
+	})
+
+	sendErrCh := make(chan error, 1)
+	go func() {
+		sendErrCh <- m.Send(context.Background(), sid, SendRequest{Text: "reentrant close"})
+	}()
+
+	select {
+	case err := <-closeErrCh:
+		if err != nil {
+			t.Fatalf("reentrant Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlock: reentrant Close inside StateRunning callback did not return")
+	}
+	select {
+	case err := <-sendErrCh:
+		if err != nil {
+			t.Fatalf("Send returned unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Send did not return after reentrant Close")
+	}
+}
+
+func TestPanickingSubscriberIsolatedAndDispatcherRecovers(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
+
+	snap, err := m.CreateSession(context.Background(), CreateOptions{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := snap.SessionID
+	ms := m.getSession(sid)
+
+	m.Subscribe(sid, func(ev SessionEvent) {
+		if ev.Kind == SessionEventPatch {
+			panic("boom subscriber")
+		}
+	})
+
+	var mu sync.Mutex
+	var got []string
+	m.Subscribe(sid, func(ev SessionEvent) {
+		if ev.Kind == SessionEventPatch && ev.Patch != nil && ev.Patch.Item != nil && ev.Patch.Item.Assistant != nil {
+			mu.Lock()
+			got = append(got, ev.Patch.Item.Assistant.Text)
+			mu.Unlock()
+		}
+	})
+
+	ms.handleAgentEvent(agent.MessageDeltaEvent{TurnID: "t1", MessageID: "m1", Text: "one"})
+	ms.handleAgentEvent(agent.MessageDeltaEvent{TurnID: "t1", MessageID: "m1", Text: "two"})
+	ms.handleAgentEvent(agent.MessageEndEvent{TurnID: "t1", MessageID: "m1", Text: "onetwo"})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 3 || got[0] != "one" || got[1] != "onetwo" || got[2] != "onetwo" {
+		t.Fatalf("expected healthy subscriber to receive all 3 events despite panic, got %v", got)
+	}
+}
+
+func TestAtomicApplyToEnqueueOrder(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
+
+	snap, err := m.CreateSession(context.Background(), CreateOptions{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := snap.SessionID
+	ms := m.getSession(sid)
+
+	var mu sync.Mutex
+	var ops []timeline.PatchOp
+	var texts []string
+	m.Subscribe(sid, func(ev SessionEvent) {
+		if ev.Kind == SessionEventPatch && ev.Patch != nil && ev.Patch.Item != nil && ev.Patch.Item.Assistant != nil {
+			mu.Lock()
+			ops = append(ops, ev.Patch.Op)
+			texts = append(texts, ev.Patch.Item.Assistant.Text)
+			mu.Unlock()
+		}
+	})
+
+	// Simulate an active dispatcher so concurrent handleAgentEvent calls must
+	// enqueue strictly inside ms.mu right alongside reducer.Apply.
+	ms.mu.Lock()
+	ms.dispatching = true
+	ms.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			ms.handleAgentEvent(agent.MessageDeltaEvent{TurnID: "t1", MessageID: "m1", Text: fmt.Sprintf("%d-", n)})
+		}(i)
+	}
+	wg.Wait()
+
+	ms.flushEvents()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ops) != 20 {
+		t.Fatalf("expected 20 patches, got %d", len(ops))
+	}
+	if ops[0] != timeline.OpAppend {
+		t.Fatalf("expected first delivered patch to be OpAppend, got %v", ops)
+	}
+	for i := 1; i < len(ops); i++ {
+		if ops[i] != timeline.OpUpdate {
+			t.Fatalf("patch[%d]: expected OpUpdate, got %v", i, ops[i])
+		}
+		if len(texts[i]) <= len(texts[i-1]) {
+			t.Fatalf("patch[%d] regressed: %q after %q", i, texts[i], texts[i-1])
+		}
+	}
+}

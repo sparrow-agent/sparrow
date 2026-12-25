@@ -259,7 +259,12 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 
 	snap := ms.snapshot()
 	st := snap.Status
-	ms.enqueueAndFlush(nil, []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: true}})
+	ms.mu.Lock()
+	shouldDispatch := ms.enqueueLocked(nil, []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: true}})
+	ms.mu.Unlock()
+	if shouldDispatch {
+		ms.flushEvents()
+	}
 	return snap, nil
 }
 
@@ -317,7 +322,12 @@ func (m *SessionManager) OpenSession(ctx context.Context, sessionID string, opts
 	m.mu.Unlock()
 
 	st := snap.Status
-	ms.enqueueAndFlush(nil, []GlobalEvent{{SessionID: sessionID, Status: &st}})
+	ms.mu.Lock()
+	shouldDispatch := ms.enqueueLocked(nil, []GlobalEvent{{SessionID: sessionID, Status: &st}})
+	ms.mu.Unlock()
+	if shouldDispatch {
+		ms.flushEvents()
+	}
 	return snap, nil
 }
 
@@ -515,6 +525,13 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	}
 	ms.hasSentMsg = true
 	st := ms.statusLocked()
+	shouldDispatch := ms.enqueueLocked(
+		[]SessionEvent{
+			{SessionID: sessionID, Kind: SessionEventPatch, Patch: &userPatch},
+			{SessionID: sessionID, Kind: SessionEventStatus, Status: &st},
+		},
+		[]GlobalEvent{{SessionID: sessionID, Status: &st}},
+	)
 
 	m.bgWG.Add(1)
 	if autoTitle != "" {
@@ -523,19 +540,19 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	ms.mu.Unlock()
 	m.mu.Unlock()
 
-	ms.enqueueAndFlush(
-		[]SessionEvent{
-			{SessionID: sessionID, Kind: SessionEventPatch, Patch: &userPatch},
-			{SessionID: sessionID, Kind: SessionEventStatus, Status: &st},
-		},
-		[]GlobalEvent{{SessionID: sessionID, Status: &st}},
-	)
-
+	// Start registered background goroutines BEFORE flushing callbacks so a
+	// subscriber calling Close() synchronously inside StateRunning cannot
+	// deadlock waiting on unstarted bgWG work.
 	if autoTitle != "" {
 		go func(id, title string) {
 			defer m.bgWG.Done()
 			if err := session.UpdateTitle(m.store, id, title); err == nil {
-				ms.enqueueAndFlush(nil, []GlobalEvent{{SessionID: id, ListDirty: true}})
+				ms.mu.Lock()
+				sd := ms.enqueueLocked(nil, []GlobalEvent{{SessionID: id, ListDirty: true}})
+				ms.mu.Unlock()
+				if sd {
+					ms.flushEvents()
+				}
 			}
 		}(sessionID, autoTitle)
 	}
@@ -553,12 +570,16 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 		ms.finishRun(runErr)
 	}()
 
+	if shouldDispatch {
+		ms.flushEvents()
+	}
+
 	return nil
 }
 
 func (ms *managedSession) finishRun(runErr error) {
 	ms.mu.Lock()
-	var fallbackPatches []timeline.Patch
+	var fallbackDispatch bool
 	if !ms.settledSeen {
 		reason := "completed"
 		errMsg := ""
@@ -571,23 +592,31 @@ func (ms *managedSession) finishRun(runErr error) {
 				ms.lastError = errMsg
 			}
 		}
-		fallbackPatches = ms.reducer.Apply(agent.AgentSettledEvent{
+		fallbackPatches := ms.reducer.Apply(agent.AgentSettledEvent{
 			Reason: reason,
 			Error:  errMsg,
 		})
+		if len(fallbackPatches) > 0 {
+			fbEvents := make([]SessionEvent, len(fallbackPatches))
+			for i := range fallbackPatches {
+				p := fallbackPatches[i]
+				fbEvents[i] = SessionEvent{SessionID: ms.id, Kind: SessionEventPatch, Patch: &p}
+			}
+			fallbackDispatch = ms.enqueueLocked(fbEvents, nil)
+		}
 	}
 	preRun := ms.preRunStamp
 	ms.mu.Unlock()
+
+	if fallbackDispatch {
+		ms.flushEvents()
+	}
 
 	sessLeaf := ms.sess.LeafID()
 
 	// Post-run optimistic conflict check.
 	postStamp, stampErr := readStoreStamp(ms.mgr.store, ms.id, sessLeaf)
 	var sessEvents []SessionEvent
-	for i := range fallbackPatches {
-		p := fallbackPatches[i]
-		sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventPatch, Patch: &p})
-	}
 	detectedConflict := false
 
 	ms.mu.Lock()
@@ -606,8 +635,6 @@ func (ms *managedSession) finishRun(runErr error) {
 	ms.runDone = nil
 	ms.lastActiveAt = ms.mgr.clock()
 	st := ms.statusLocked()
-	ms.mu.Unlock()
-
 	if detectedConflict {
 		sessEvents = append(sessEvents, SessionEvent{
 			SessionID: ms.id,
@@ -616,7 +643,12 @@ func (ms *managedSession) finishRun(runErr error) {
 		})
 	}
 	sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventStatus, Status: &st})
-	ms.enqueueAndFlush(sessEvents, []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: detectedConflict}})
+	shouldDispatch := ms.enqueueLocked(sessEvents, []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: detectedConflict}})
+	ms.mu.Unlock()
+
+	if shouldDispatch {
+		ms.flushEvents()
+	}
 }
 
 // Steer enqueues a steering message into an active run.
@@ -683,9 +715,12 @@ func (m *SessionManager) enqueue(ctx context.Context, sessionID string, req Send
 	ms.mu.Lock()
 	ms.lastActiveAt = m.clock()
 	patch := ms.reducer.AppendUserMessage(req.Text, imgRefs, kind)
+	shouldDispatch := ms.enqueueLocked([]SessionEvent{{SessionID: sessionID, Kind: SessionEventPatch, Patch: &patch}}, nil)
 	ms.mu.Unlock()
 
-	ms.enqueueAndFlush([]SessionEvent{{SessionID: sessionID, Kind: SessionEventPatch, Patch: &patch}}, nil)
+	if shouldDispatch {
+		ms.flushEvents()
+	}
 	return nil
 }
 
@@ -795,11 +830,14 @@ func (m *SessionManager) Compact(ctx context.Context, sessionID, instructions st
 
 	ms.mu.Lock()
 	startSt := ms.statusLocked()
-	ms.mu.Unlock()
-	ms.enqueueAndFlush(
+	shouldDispatch := ms.enqueueLocked(
 		[]SessionEvent{{SessionID: sessionID, Kind: SessionEventStatus, Status: &startSt}},
 		[]GlobalEvent{{SessionID: sessionID, Status: &startSt}},
 	)
+	ms.mu.Unlock()
+	if shouldDispatch {
+		ms.flushEvents()
+	}
 
 	var cOpts []agent.CompactOption
 	if strings.TrimSpace(instructions) != "" {
@@ -877,13 +915,18 @@ func (m *SessionManager) ReloadSession(ctx context.Context, sessionID string) (*
 	m.mu.Unlock()
 
 	st := snap.Status
-	ms.enqueueAndFlush(
+	ms.mu.Lock()
+	shouldDispatch := ms.enqueueLocked(
 		[]SessionEvent{
 			{SessionID: sessionID, Kind: SessionEventReloaded, Snapshot: snap},
 			{SessionID: sessionID, Kind: SessionEventStatus, Status: &st},
 		},
 		[]GlobalEvent{{SessionID: sessionID, Status: &st, ListDirty: true}},
 	)
+	ms.mu.Unlock()
+	if shouldDispatch {
+		ms.flushEvents()
+	}
 	return snap, nil
 }
 
@@ -1117,9 +1160,12 @@ func (ms *managedSession) handleAgentEvent(ev agent.Event) {
 		sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventStatus, Status: &st})
 		globalEvents = []GlobalEvent{{SessionID: ms.id, Status: &st}}
 	}
+	shouldDispatch := ms.enqueueLocked(sessEvents, globalEvents)
 	ms.mu.Unlock()
 
-	ms.enqueueAndFlush(sessEvents, globalEvents)
+	if shouldDispatch {
+		ms.flushEvents()
+	}
 }
 
 func (ms *managedSession) onPendingApprovalChange(pendingCount int) {
@@ -1134,12 +1180,15 @@ func (ms *managedSession) onPendingApprovalChange(pendingCount int) {
 		ms.state = StateRunning
 	}
 	st := ms.statusLocked()
-	ms.mu.Unlock()
-
-	ms.enqueueAndFlush(
+	shouldDispatch := ms.enqueueLocked(
 		[]SessionEvent{{SessionID: ms.id, Kind: SessionEventStatus, Status: &st}},
 		[]GlobalEvent{{SessionID: ms.id, Status: &st}},
 	)
+	ms.mu.Unlock()
+
+	if shouldDispatch {
+		ms.flushEvents()
+	}
 }
 
 func (ms *managedSession) beginIdleWriteOp(compacting bool) (storeStamp, error) {
@@ -1212,8 +1261,6 @@ func (ms *managedSession) finishIdleWriteOp(
 		ms.lastActiveAt = ms.mgr.clock()
 	}
 	st := ms.statusLocked()
-	ms.mu.Unlock()
-
 	if detectedConflict {
 		sessEvents = append(sessEvents, SessionEvent{
 			SessionID: ms.id,
@@ -1226,8 +1273,11 @@ func (ms *managedSession) finishIdleWriteOp(
 		sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventStatus, Status: &st})
 		globalEvents = []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: detectedConflict}}
 	}
-	if len(sessEvents) > 0 || len(globalEvents) > 0 {
-		ms.enqueueAndFlush(sessEvents, globalEvents)
+	shouldDispatch := ms.enqueueLocked(sessEvents, globalEvents)
+	ms.mu.Unlock()
+
+	if shouldDispatch {
+		ms.flushEvents()
 	}
 }
 
@@ -1243,22 +1293,27 @@ func (ms *managedSession) markConflictAndClear(isIdleOp, compacting bool) {
 		ms.runInFlight = false
 	}
 	st := ms.statusLocked()
-	ms.mu.Unlock()
-
-	ms.enqueueAndFlush(
+	shouldDispatch := ms.enqueueLocked(
 		[]SessionEvent{
 			{SessionID: ms.id, Kind: SessionEventConflict, Message: externalConflictMessage},
 			{SessionID: ms.id, Kind: SessionEventStatus, Status: &st},
 		},
 		[]GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: true}},
 	)
+	ms.mu.Unlock()
+
+	if shouldDispatch {
+		ms.flushEvents()
+	}
 }
 
-func (ms *managedSession) enqueueAndFlush(sessEvents []SessionEvent, globalEvents []GlobalEvent) {
+// enqueueLocked appends events to eventQ while ms.mu is held so enqueue order
+// matches reducer/state mutation order atomically. It returns true when the
+// caller owns flushing the queue.
+func (ms *managedSession) enqueueLocked(sessEvents []SessionEvent, globalEvents []GlobalEvent) bool {
 	if len(sessEvents) == 0 && len(globalEvents) == 0 {
-		return
+		return false
 	}
-	ms.mu.Lock()
 	for i := range sessEvents {
 		ev := sessEvents[i]
 		ms.eventQ = append(ms.eventQ, queuedEvent{session: &ev})
@@ -1268,16 +1323,26 @@ func (ms *managedSession) enqueueAndFlush(sessEvents []SessionEvent, globalEvent
 		ms.eventQ = append(ms.eventQ, queuedEvent{global: &ev})
 	}
 	if ms.dispatching {
-		ms.mu.Unlock()
-		return
+		return false
 	}
 	ms.dispatching = true
-	ms.mu.Unlock()
+	return true
+}
 
+func (ms *managedSession) flushEvents() {
+	done := false
+	defer func() {
+		if !done {
+			ms.mu.Lock()
+			ms.dispatching = false
+			ms.mu.Unlock()
+		}
+	}()
 	for {
 		ms.mu.Lock()
 		if len(ms.eventQ) == 0 {
 			ms.dispatching = false
+			done = true
 			ms.mu.Unlock()
 			return
 		}
@@ -1435,7 +1500,7 @@ func (m *SessionManager) emitSession(ev SessionEvent) {
 	m.mu.RUnlock()
 
 	for _, fn := range fns {
-		fn(ev)
+		safeInvokeSession(fn, ev)
 	}
 }
 
@@ -1451,8 +1516,22 @@ func (m *SessionManager) emitGlobal(ev GlobalEvent) {
 	m.mu.RUnlock()
 
 	for _, fn := range fns {
-		fn(ev)
+		safeInvokeGlobal(fn, ev)
 	}
+}
+
+func safeInvokeSession(fn func(SessionEvent), ev SessionEvent) {
+	defer func() {
+		_ = recover()
+	}()
+	fn(ev)
+}
+
+func safeInvokeGlobal(fn func(GlobalEvent), ev GlobalEvent) {
+	defer func() {
+		_ = recover()
+	}()
+	fn(ev)
 }
 
 func truncateTitle(s string, maxRunes int) string {
