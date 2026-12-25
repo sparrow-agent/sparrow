@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -36,29 +35,46 @@ func p1StreamView(c *ui.Context, metrics *metricsCollector) {
 	composer := ui.NewSignal("")
 
 	var (
-		mdOpts markdown.Options
-		list   *ui.ListElement[*pocMessage, int]
-		stopMu sync.Mutex
-		stopCh chan struct{}
-		nextID = len(initial) + 1
+		mdOpts       markdown.Options
+		list         *ui.ListElement[*pocMessage, int]
+		disposed     bool
+		finishStatus string
+		stopCh       chan struct{}
+		nextID       = len(initial)
 	)
 
+	// Only the UI thread owns stopCh. Workers receive a per-run copy.
 	stopStream := func() {
-		stopMu.Lock()
-		ch := stopCh
-		stopCh = nil
-		stopMu.Unlock()
-		if ch != nil {
-			close(ch)
+		if stopCh != nil {
+			close(stopCh)
+			stopCh = nil
 		}
 	}
-	ui.OnCleanup(stopStream)
+	ui.OnCleanup(func() {
+		disposed = true
+		stopStream()
+		metrics.endMeasurement()
+	})
+	// The window's AfterFrame sampler runs first, including the last layout.
+	ui.AfterFrame(func() {
+		if finishStatus == "" {
+			return
+		}
+		metrics.endMeasurement()
+		_, pk := metrics.currentRSSAndPeak()
+		peakRSS.Set(pk)
+		st := metrics.stats()
+		status.Set(fmt.Sprintf("%s p95/p99/max %.1f/%.1f/%.1f ms, %d stalls ≥250ms.",
+			finishStatus, st.p95MS, st.p99MS, st.maxMS, st.jankFrames))
+		finishStatus = ""
+		streaming.Set(false)
+	})
 
 	startStream := func(tokPerSec int) {
 		if streaming.Peek() {
 			return
 		}
-		metrics.resetFrames()
+		metrics.beginMeasurement()
 		base, peak := metrics.currentRSSAndPeak()
 		baselineRSS.Set(base)
 		peakRSS.Set(peak)
@@ -82,9 +98,18 @@ func p1StreamView(c *ui.Context, metrics *metricsCollector) {
 		status.Set(fmt.Sprintf("Streaming %d tokens at %d tok/s (~%ds). Scroll list & type below!", len(tokens), tokPerSec, len(tokens)/tokPerSec))
 
 		ch := make(chan struct{})
-		stopMu.Lock()
 		stopCh = ch
-		stopMu.Unlock()
+		finish := func(message string) {
+			c.Post(func() {
+				if disposed {
+					return
+				}
+				stopCh = nil
+				reply.done.Set(true)
+				finishStatus = message
+				status.Set(message) // Request a final frame even if the reply is offscreen.
+			})
+		}
 
 		go func() {
 			var sb strings.Builder
@@ -93,19 +118,16 @@ func p1StreamView(c *ui.Context, metrics *metricsCollector) {
 			for i, tok := range tokens {
 				select {
 				case <-ch:
-					c.Post(func() {
-						reply.done.Set(true)
-						streaming.Set(false)
-						_, pk := metrics.currentRSSAndPeak()
-						peakRSS.Set(pk)
-						status.Set(fmt.Sprintf("Stopped at %d/%d tokens.", i, len(tokens)))
-					})
+					finish(fmt.Sprintf("Stopped at %d/%d tokens.", i, len(tokens)))
 					return
 				case <-ticker.C:
 					sb.WriteString(tok)
 					snapshot := sb.String()
 					count := i + 1
 					c.Post(func() {
+						if disposed {
+							return
+						}
 						reply.text.Set(snapshot)
 						sentTokens.Set(count)
 						if count%100 == 0 {
@@ -114,20 +136,14 @@ func p1StreamView(c *ui.Context, metrics *metricsCollector) {
 						}
 						if list != nil && list.Valid() {
 							n := len(messages.Peek())
-							if _, last := list.Visible(); last >= n-1 {
+							if _, last := list.Visible(); last >= n {
 								list.ScrollTo(n-1, s.End)
 							}
 						}
 					})
 				}
 			}
-			c.Post(func() {
-				reply.done.Set(true)
-				streaming.Set(false)
-				_, pk := metrics.currentRSSAndPeak()
-				peakRSS.Set(pk)
-				status.Set(fmt.Sprintf("Completed %d tokens. Wait 30s and check RSS stability in bottom bar.", len(tokens)))
-			})
+			finish(fmt.Sprintf("Completed %d tokens.", len(tokens)))
 		}()
 	}
 
@@ -145,8 +161,8 @@ func p1StreamView(c *ui.Context, metrics *metricsCollector) {
 		})
 
 		ui.Text(func() string {
-			return fmt.Sprintf("Tokens: %d / %d  |  RSS baseline: %.1f MB  |  RSS peak: %.1f MB",
-				sentTokens.Get(), p1TargetTokens, baselineRSS.Get(), peakRSS.Get())
+			return fmt.Sprintf("Tokens: %d / %d  |  RSS baseline: %s  |  RSS peak: %s",
+				sentTokens.Get(), p1TargetTokens, formatRSS(baselineRSS.Get()), formatRSS(peakRSS.Get()))
 		}).Style(theme.Mono)
 
 		list = ui.List(messages, func(m *pocMessage) int { return m.id }, func(m *pocMessage, _ ui.ListRow) {
