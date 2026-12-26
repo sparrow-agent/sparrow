@@ -1224,3 +1224,129 @@ credential = "key_anthropic"
 		}
 	}
 }
+
+func TestCreateSessionDefaultDuplicateModelIDRespectsConfigProvider(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	type reqRecord struct {
+		tag string
+		key string
+	}
+	var (
+		mu   sync.Mutex
+		reqs []reqRecord
+	)
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs = append(reqs, reqRecord{tag: "A", key: r.Header.Get("Authorization")})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"shared-m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"shared-m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("X-Api-Key")
+		if key == "" {
+			key = r.Header.Get("Authorization")
+		}
+		mu.Lock()
+		reqs = append(reqs, reqRecord{tag: "B", key: key})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"shared-m\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n")
+		_, _ = fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+		_, _ = fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n")
+		_, _ = fmt.Fprint(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+		_, _ = fmt.Fprint(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n")
+		_, _ = fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer srvB.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	// Entry B has much higher Rank (100 vs 1), but top-level provider="openai" selects Entry A.
+	cfgTOML := fmt.Sprintf(`
+provider = "openai"
+model = "shared-m"
+
+[[models]]
+id = "shared-m"
+provider = "openai"
+base_url = %q
+credential = "key_A"
+rank = 1
+
+[[models]]
+id = "shared-m"
+provider = "anthropic"
+base_url = %q
+credential = "key_B"
+rank = 100
+`, srvA.URL+"/v1", srvB.URL)
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := config.NewStore(cfgPath)
+	creds := config.NewMemoryCredentialManager()
+	if err := creds.Set("key_A", "sk-A-111"); err != nil {
+		t.Fatal(err)
+	}
+	if err := creds.Set("key_B", "sk-B-222"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := cfgStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(Options{
+		SessionStore: store,
+		ConfigStore:  cfgStore,
+		Catalog:      config.NewCatalog(loaded.Config.Models),
+		Credentials:  creds,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	ctx := context.Background()
+	snap, err := mgr.CreateSession(ctx, CreateOptions{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatalf("CreateSession default: %v", err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(reqs)
+		mu.Unlock()
+		s, err := mgr.Snapshot(snap.SessionID)
+		if err == nil && s.Status.State == StateIdle && n >= 1 {
+			if s.Status.LastError != "" {
+				t.Fatalf("unexpected run error: %s", s.Status.LastError)
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	mu.Lock()
+	got := append([]reqRecord(nil), reqs...)
+	mu.Unlock()
+	if len(got) != 1 || got[0].tag != "A" || got[0].key != "Bearer sk-A-111" {
+		t.Fatalf("expected [{A Bearer sk-A-111}], got %+v", got)
+	}
+}

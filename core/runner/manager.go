@@ -243,40 +243,51 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 	if lookupModel == "" {
 		lookupModel = strings.TrimSpace(appCfg.DefaultModelID())
 	}
+	lookupProv := provider
+	if lookupProv == "" {
+		lookupProv = strings.TrimSpace(appCfg.Provider)
+	}
 	var matchedEntry *config.ModelEntry
-	resolvedProvider := provider
-	if resolvedProvider != "" && cat != nil {
-		if entry, ok := cat.Lookup(resolvedProvider, lookupModel); ok {
-			cp := entry
-			matchedEntry = &cp
-		}
-	} else if lookupModel != "" {
-		if cat != nil {
-			if entry, ok := cat.Lookup("", lookupModel); ok {
+	// Match SDK applyConfigDefaults + lookupAppModelEntry precedence strictly:
+	// explicit (or top-level cfg.Provider) provider+ID beats rank-sorted catalog lookup.
+	if lookupModel != "" && lookupProv != "" {
+		for _, entry := range appCfg.Models {
+			if strings.TrimSpace(entry.ID) == lookupModel && strings.EqualFold(strings.TrimSpace(entry.Provider), lookupProv) {
 				cp := entry
 				matchedEntry = &cp
-				if strings.TrimSpace(entry.Provider) != "" {
-					resolvedProvider = strings.TrimSpace(entry.Provider)
-				}
+				break
 			}
 		}
-		if matchedEntry == nil {
-			for _, entry := range appCfg.Models {
-				if strings.TrimSpace(entry.ID) == lookupModel {
-					cp := entry
-					matchedEntry = &cp
-					if strings.TrimSpace(entry.Provider) != "" {
-						resolvedProvider = strings.TrimSpace(entry.Provider)
-					}
-					break
-				}
+		if matchedEntry == nil && cat != nil {
+			if entry, ok := cat.Lookup(lookupProv, lookupModel); ok {
+				cp := entry
+				matchedEntry = &cp
 			}
 		}
 	}
-	// Only fall back to top-level cfg.Provider when no explicit model override
-	// or matched entry determined a target provider.
-	credProvider := resolvedProvider
-	if credProvider == "" && model == "" && matchedEntry == nil {
+	if matchedEntry == nil && lookupModel != "" {
+		for _, entry := range appCfg.Models {
+			if strings.TrimSpace(entry.ID) == lookupModel {
+				cp := entry
+				matchedEntry = &cp
+				break
+			}
+		}
+		if matchedEntry == nil && cat != nil {
+			if entry, ok := cat.Lookup("", lookupModel); ok {
+				cp := entry
+				matchedEntry = &cp
+			}
+		}
+	}
+
+	credProvider := ""
+	switch {
+	case matchedEntry != nil && strings.TrimSpace(matchedEntry.Provider) != "":
+		credProvider = strings.TrimSpace(matchedEntry.Provider)
+	case provider != "":
+		credProvider = provider
+	case model == "" && matchedEntry == nil:
 		credProvider = strings.TrimSpace(appCfg.Provider)
 	}
 
