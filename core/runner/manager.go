@@ -198,6 +198,10 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 				aOpts = append(aOpts, agent.WithModelConfig(entry))
 			}
 		}
+	} else if model != "" && m.catalog != nil {
+		if entry, ok := m.catalog.Lookup("", model); ok {
+			aOpts = append(aOpts, agent.WithModelConfig(entry))
+		}
 	}
 	if thinking := strings.TrimSpace(opts.ThinkingLevel); thinking != "" {
 		aOpts = append(aOpts, agent.WithThinkingLevel(thinking))

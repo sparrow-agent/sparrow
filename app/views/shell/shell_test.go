@@ -81,7 +81,7 @@ func TestShellViewIntegrationDiagnosticsAndTheme(t *testing.T) {
 		{ID: "claude-sonnet-4", Label: "Sonnet 4", Provider: "anthropic"},
 	})
 
-	tt := ui.NewTester(viewWithOptions(nil, stubAppRunner{}, stubProjects{}, catalog, envRes, sidebar.Options{
+	tt := ui.NewTester(viewWithOptions(nil, stubAppRunner{}, stubProjects{}, config.Config{}, catalog, envRes, sidebar.Options{
 		ApplyTheme: func(_ theme.Mode, sig *ui.Signal[theme.Mode]) { sig.Set(theme.ModeDark) },
 	}), 1280, 800)
 	defer tt.Close()

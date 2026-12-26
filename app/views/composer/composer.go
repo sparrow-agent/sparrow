@@ -5,6 +5,7 @@ package composer
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
@@ -14,31 +15,82 @@ import (
 	"github.com/sparrow-agent/sparrow/core/runner"
 )
 
+// Options configures optional host integrations for the composer view.
+type Options struct {
+	// PickDirectory opens a native directory chooser off the UI thread and
+	// returns "" when canceled.
+	PickDirectory func(title string) (string, error)
+}
+
 // View renders the bottom composer card and live usage status bar.
 func View(composer *state.ComposerState, chat *state.ChatState) {
+	ViewWithOptions(composer, chat, Options{})
+}
+
+// ViewWithOptions renders the bottom composer card with optional draft-mode
+// directory picking support.
+func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts Options) {
 	c := ui.Current()
 	composer.Bind(c)
 
 	ui.Shortcut(ui.Cmd, ui.KeyPeriod, composer.AbortCurrent)
 
 	var area *ui.TextAreaElement
+	var unmounted atomic.Bool
+	var picking atomic.Bool
 	composer.RegisterFocus(func() {
 		if area != nil && area.Valid() {
 			area.Focus()
 		}
 	})
 	ui.OnCleanup(func() {
+		unmounted.Store(true)
 		composer.RegisterFocus(nil)
 	})
 
-	controlsDisabled := func() bool {
-		return chat.SessionID.Get() == "" || chat.Status.Get().State != runner.StateIdle || composer.ConfigPending.Get() || composer.Submitting.Get()
+	pickDraftDir := func() {
+		if opts.PickDirectory == nil || !picking.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			defer picking.Store(false)
+			dir, err := opts.PickDirectory("选择项目目录")
+			if unmounted.Load() {
+				return
+			}
+			c.Post(func() {
+				if unmounted.Load() {
+					return
+				}
+				if err != nil {
+					msg := "选择目录失败：" + err.Error()
+					composer.ErrorMsg.Set(msg)
+					c.Toast(msg)
+					return
+				}
+				if dir != "" {
+					composer.SetDraftCwd(dir)
+				}
+			})
+		}()
+	}
+
+	modelControlsDisabled := func() bool {
+		return (chat.SessionID.Get() != "" && chat.Status.Get().State != runner.StateIdle) ||
+			composer.ConfigPending.Get() ||
+			composer.Submitting.Get()
+	}
+	compactDisabled := func() bool {
+		return chat.SessionID.Get() == "" ||
+			chat.Status.Get().State != runner.StateIdle ||
+			composer.ConfigPending.Get() ||
+			composer.Submitting.Get()
 	}
 	payloadEmpty := func() bool {
 		return strings.TrimSpace(composer.Draft.Get()) == "" && len(composer.Attachments.Get()) == 0
 	}
 	sendDisabled := func() bool {
-		return chat.SessionID.Get() == "" || composer.Submitting.Get() || composer.ConfigPending.Get() || payloadEmpty()
+		return composer.Submitting.Get() || composer.ConfigPending.Get() || payloadEmpty()
 	}
 
 	ui.Column().
@@ -56,6 +108,24 @@ func View(composer *state.ComposerState, chat *state.ChatState) {
 			})
 
 			ui.Column().Style(theme.ComposerCard).Children(func() {
+				// Draft-mode target directory indicator (cold launch with no open session).
+				ui.Show(func() bool { return chat.SessionID.Get() == "" }, func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+						ui.Text(func() string {
+							if cwd := composer.DraftCwd.Get(); cwd != "" {
+								return "目标目录：" + state.ShortenPath(cwd)
+							}
+							return "目标目录：未选择"
+						}).Style(theme.Muted, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+						if opts.PickDirectory != nil {
+							ui.Button("切换目录…").
+								Style(s.NoShrink(true)).
+								Disabled(func() bool { return composer.Submitting.Get() }).
+								OnClick(pickDraftDir)
+						}
+					})
+				})
+
 				// Image attachment preview strip
 				ui.Show(func() bool { return len(composer.Attachments.Get()) > 0 }, func() {
 					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true)).Children(func() {
@@ -190,25 +260,25 @@ func View(composer *state.ComposerState, chat *state.ChatState) {
 							ui.Combobox(composer.SelectedModel, composer.ModelOptionLabels.Get).
 								Label("选择模型").
 								OnChange(composer.ApplySelectedModel).
-								Disabled(controlsDisabled).
+								Disabled(modelControlsDisabled).
 								Style(s.MinWidth(180), s.MaxWidth(280))
 							return
 						}
 						ui.Select(composer.SelectedModel, composer.ModelOptionLabels.Get).
 							Label("选择模型").
 							OnChange(composer.ApplySelectedModel).
-							Disabled(controlsDisabled).
+							Disabled(modelControlsDisabled).
 							Style(s.MinWidth(160), s.MaxWidth(260))
 					})
 
 					ui.Select(composer.SelectedThinking, state.ThinkingLevels).
 						Label("思考等级").
 						OnChange(composer.ApplySelectedThinking).
-						Disabled(controlsDisabled).
+						Disabled(modelControlsDisabled).
 						Style(s.MinWidth(96))
 
 					ui.Button("Compact").
-						Disabled(controlsDisabled).
+						Disabled(compactDisabled).
 						OnClick(composer.TriggerCompact)
 				})
 

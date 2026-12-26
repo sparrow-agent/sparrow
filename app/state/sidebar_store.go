@@ -48,6 +48,7 @@ type SidebarOptions struct {
 	OnOpenSession             func(id string, opts runner.OpenOptions)
 	OnSessionCreated          func(snap *runner.SessionSnapshot)
 	OnSessionDeleted          func(sessionID string)
+	OnGroupsLoaded            func(groups []projects.ProjectView)
 	ResolveNewSessionDefaults func() (ModelSelection, bool)
 }
 
@@ -233,6 +234,9 @@ func (s *SidebarState) Refresh() {
 					if strings.HasPrefix(s.ErrorMsg.Peek(), "加载项目列表失败：") {
 						s.ErrorMsg.Set("")
 					}
+					if s.opts.OnGroupsLoaded != nil {
+						s.opts.OnGroupsLoaded(groups)
+					}
 				})
 			}
 
@@ -255,6 +259,22 @@ func (s *SidebarState) finishRefresh() {
 	s.refreshRunning = false
 	s.refreshDirty = false
 	s.mu.Unlock()
+}
+
+// NextNavigation advances the navigation generation and cancels any in-flight
+// OpenAndBind call so concurrent draft-create/open/fork flows cannot clobber
+// a newer user intent.
+func (s *SidebarState) NextNavigation() uint64 {
+	gen := s.nextNavGen()
+	if s.opts.OnNavigationStart != nil {
+		s.opts.OnNavigationStart()
+	}
+	return gen
+}
+
+// IsLatestNavigation reports whether gen is still the latest navigation intent.
+func (s *SidebarState) IsLatestNavigation(gen uint64) bool {
+	return s.isLatestNav(gen)
 }
 
 func (s *SidebarState) nextNavGen() uint64 {
