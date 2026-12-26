@@ -629,4 +629,53 @@ func TestBindProviderCredential(t *testing.T) {
 	if otherSnap.Config.Provider != "anthropic" || otherSnap.Config.Credential != "anth_key" || otherSnap.Config.Models[0].Credential != "already_set" {
 		t.Fatalf("existing config was clobbered: %+v", otherSnap.Config)
 	}
+
+	// Must NOT overwrite implicit default model routing (e.g. model="claude-sonnet-4-6" with provider omitted).
+	implicitModelStore := config.NewMemoryStore(config.Config{
+		Model: "claude-sonnet-4-6",
+	})
+	implicitModelSvc, err := NewService(Options{ConfigStore: implicitModelStore, Credentials: creds})
+	if err != nil {
+		t.Fatalf("NewService implicitModel: %v", err)
+	}
+	impSnap, impBound, err := implicitModelSvc.BindProviderCredential("openai", "openai_key")
+	if err != nil {
+		t.Fatalf("BindProviderCredential implicitModel: %v", err)
+	}
+	if impBound || impSnap.Config.Provider != "" || impSnap.Config.Credential != "" || impSnap.Config.Model != "claude-sonnet-4-6" {
+		t.Fatalf("implicit model route was overwritten: bound=%v cfg=%+v", impBound, impSnap.Config)
+	}
+
+	// Must NOT overwrite custom top-level BaseURL/Protocol when provider is empty.
+	customEPStore := config.NewMemoryStore(config.Config{
+		BaseURL:  "https://custom.gw/v1",
+		Protocol: "openai",
+	})
+	customEPSvc, err := NewService(Options{ConfigStore: customEPStore, Credentials: creds})
+	if err != nil {
+		t.Fatalf("NewService customEP: %v", err)
+	}
+	epSnap, epBound, err := customEPSvc.BindProviderCredential("openai", "openai_key")
+	if err != nil {
+		t.Fatalf("BindProviderCredential customEP: %v", err)
+	}
+	if epBound || epSnap.Config.Provider != "" || epSnap.Config.Credential != "" {
+		t.Fatalf("custom endpoint route was overwritten: bound=%v cfg=%+v", epBound, epSnap.Config)
+	}
+
+	// When provider is omitted but default model unambiguously infers "openai", binding succeeds.
+	inferredStore := config.NewMemoryStore(config.Config{
+		Model: "gpt-6.3-astra",
+	})
+	inferredSvc, err := NewService(Options{ConfigStore: inferredStore, Credentials: creds})
+	if err != nil {
+		t.Fatalf("NewService inferred: %v", err)
+	}
+	infSnap, infBound, err := inferredSvc.BindProviderCredential("openai", "openai_key")
+	if err != nil {
+		t.Fatalf("BindProviderCredential inferred: %v", err)
+	}
+	if !infBound || infSnap.Config.Provider != "openai" || infSnap.Config.Credential != "openai_key" {
+		t.Fatalf("expected inferred openai model bound, got bound=%v cfg=%+v", infBound, infSnap.Config)
+	}
 }

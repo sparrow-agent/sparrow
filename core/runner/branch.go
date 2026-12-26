@@ -52,6 +52,11 @@ func (m *SessionManager) SwitchBranch(ctx context.Context, sessionID, targetLeaf
 		}
 	}
 
+	if refreshErr := ms.refreshHandleIfStale(ctx); refreshErr != nil {
+		ms.abortIdleWriteOp()
+		return nil, refreshErr
+	}
+
 	var opts []agent.SwitchLeafOption
 	if withSummary {
 		opts = append(opts, agent.WithBranchSummary())
@@ -74,12 +79,27 @@ func (m *SessionManager) SwitchBranch(ctx context.Context, sessionID, targetLeaf
 	newThinking := sess.ThinkingLevel()
 	detectedConflict := false
 
+	needCredRefresh := false
+	if m.creds != nil {
+		appCfg, _, cat := m.loadConfigAndCatalog()
+		newCredRef := m.lookupCredentialRef(appCfg, cat, newProvider, newModel)
+		ms.mu.Lock()
+		prevCredRef := ms.activeCredRef
+		ms.mu.Unlock()
+		if newCredRef != prevCredRef || newCredRef != "" {
+			needCredRefresh = true
+		}
+	}
+
 	ms.mu.Lock()
 	ms.opInFlight = false
 	ms.state = StateIdle
 	ms.model = newModel
 	ms.provider = newProvider
 	ms.thinkingLevel = newThinking
+	if needCredRefresh {
+		ms.forceRefresh = true
+	}
 	ms.leafID = sessLeaf
 	ms.explicitRoot = explicitRoot
 	ms.stamp = postStamp
@@ -185,6 +205,11 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 		return err
 	}
 
+	if refreshErr := ms.refreshHandleIfStale(ctx); refreshErr != nil {
+		ms.abortIdleWriteOp()
+		return refreshErr
+	}
+
 	var opts []agent.SwitchLeafOption
 	if withSummary {
 		opts = append(opts, agent.WithBranchSummary())
@@ -200,6 +225,27 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 	newModel := sess.Model()
 	newProvider := sess.Provider()
 	newThinking := sess.ThinkingLevel()
+
+	if m.creds != nil {
+		appCfg, _, cat := m.loadConfigAndCatalog()
+		newCredRef := m.lookupCredentialRef(appCfg, cat, newProvider, newModel)
+		ms.mu.Lock()
+		prevCredRef := ms.activeCredRef
+		ms.mu.Unlock()
+		if newCredRef != prevCredRef {
+			if rbErr := ms.rebuildHandle(ctx, m.currentConfigRev(), newProvider, newModel); rbErr != nil {
+				ms.mu.Lock()
+				ms.forceRefresh = true
+				ms.mu.Unlock()
+				ms.abortIdleWriteOp()
+				return rbErr
+			}
+			sess = ms.handle()
+			newModel = sess.Model()
+			newProvider = sess.Provider()
+			newThinking = sess.ThinkingLevel()
+		}
+	}
 
 	replayed, postStamp, err := m.replayAtLeaf(sessionID, sessLeaf, explicitRoot, newProvider, newModel)
 	if err != nil {

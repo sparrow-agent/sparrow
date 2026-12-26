@@ -39,6 +39,7 @@ type SessionManager struct {
 	store            session.Store
 	configStore      *config.Store
 	catalog          *config.Catalog
+	creds            *config.CredentialManager
 	trustMgr         *trust.Manager
 	idleTTL          time.Duration
 	reapInterval     time.Duration
@@ -88,6 +89,8 @@ type managedSession struct {
 	explicitRoot  bool
 	state         RunState
 	configRev     uint64
+	activeCredRef string
+	forceRefresh  bool
 	runInFlight   bool
 	opInFlight    bool
 	settledSeen   bool
@@ -145,6 +148,7 @@ func NewManager(opts Options) (*SessionManager, error) {
 		store:            opts.SessionStore,
 		configStore:      opts.ConfigStore,
 		catalog:          opts.Catalog,
+		creds:            opts.Credentials,
 		trustMgr:         opts.TrustManager,
 		idleTTL:          idleTTL,
 		reapInterval:     reapInterval,
@@ -229,11 +233,14 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 	}
 	cleanedCwd := filepath.Clean(strings.TrimSpace(opts.Cwd))
 
-	cfgRev := m.currentConfigRev()
-	aOpts := m.buildAgentOptions()
-	aOpts = append(aOpts, agent.WithWorkingDir(cleanedCwd))
 	model := strings.TrimSpace(opts.Model)
 	provider := strings.TrimSpace(opts.Provider)
+	cfgRev := m.currentConfigRev()
+	aOpts, credRef, err := m.buildAgentOptionsForTarget(ctx, provider, model)
+	if err != nil {
+		return nil, err
+	}
+	aOpts = append(aOpts, agent.WithWorkingDir(cleanedCwd))
 	if model != "" {
 		aOpts = append(aOpts, agent.WithModel(model))
 	}
@@ -302,6 +309,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 		leafID:        sess.LeafID(),
 		state:         StateIdle,
 		configRev:     cfgRev,
+		activeCredRef: credRef,
 		lastActiveAt:  now,
 		stamp:         stamp,
 		reducer:       reducer,
@@ -420,8 +428,19 @@ func (m *SessionManager) loadSession(ctx context.Context, sessionID string, opts
 		return nil, nil, err
 	}
 
+	targetProvider := res.ActiveProvider
+	if targetProvider == "" {
+		targetProvider = tr.Header.Provider
+	}
+	targetModel := res.ActiveModel
+	if targetModel == "" {
+		targetModel = tr.Header.Model
+	}
 	cfgRev := m.currentConfigRev()
-	aOpts := m.buildAgentOptions()
+	aOpts, credRef, err := m.buildAgentOptionsForTarget(ctx, targetProvider, targetModel)
+	if err != nil {
+		return nil, nil, err
+	}
 	aOpts = append(aOpts, agent.WithMissingCwdPolicy(opts.MissingCwdPolicy))
 	if fb := strings.TrimSpace(opts.FallbackCwd); fb != "" {
 		aOpts = append(aOpts, agent.WithWorkingDir(filepath.Clean(fb)))
@@ -475,6 +494,7 @@ func (m *SessionManager) loadSession(ctx context.Context, sessionID string, opts
 		leafID:        sess.LeafID(),
 		state:         StateIdle,
 		configRev:     cfgRev,
+		activeCredRef: credRef,
 		hasSentMsg:    hasUserMsg,
 		lastActiveAt:  m.clock(),
 		stamp:         stamp,
@@ -883,6 +903,29 @@ func (m *SessionManager) SetModel(ctx context.Context, sessionID, model string, 
 	}
 	sess := ms.handle()
 	opErr := sess.SetModel(model, opts...)
+	newModel := sess.Model()
+	newProvider := sess.Provider()
+	if opErr == nil && m.creds != nil {
+		appCfg, _, cat := m.loadConfigAndCatalog()
+		newCredRef := m.lookupCredentialRef(appCfg, cat, newProvider, newModel)
+		ms.mu.Lock()
+		prevCredRef := ms.activeCredRef
+		ms.mu.Unlock()
+		// Rebuild a clean SDK handle whenever a named credential is involved
+		// (A->B, A->none, none->B, or rotation) so overrides never leak across models.
+		if newCredRef != prevCredRef || newCredRef != "" {
+			if rbErr := ms.rebuildHandle(ctx, m.currentConfigRev(), newProvider, newModel); rbErr != nil {
+				ms.mu.Lock()
+				ms.forceRefresh = true
+				ms.mu.Unlock()
+				opErr = rbErr
+			} else {
+				sess = ms.handle()
+				newModel = sess.Model()
+				newProvider = sess.Provider()
+			}
+		}
+	}
 	sessLeaf := sess.LeafID()
 	ms.mu.Lock()
 	explicitRoot := ms.explicitRoot && sessLeaf == ""
@@ -890,8 +933,8 @@ func (m *SessionManager) SetModel(ctx context.Context, sessionID, model string, 
 	postStamp, stampErr, treeSync, replayed := ms.readTreeSync(sessLeaf, explicitRoot)
 
 	ms.finishIdleWriteOp(preStamp, sessLeaf, explicitRoot, postStamp, stampErr, opErr, treeSync, replayed, func() {
-		ms.model = sess.Model()
-		ms.provider = sess.Provider()
+		ms.model = newModel
+		ms.provider = newProvider
 		ms.thinkingLevel = sess.ThinkingLevel()
 	}, false)
 	return opErr
@@ -945,6 +988,10 @@ func (m *SessionManager) Compact(ctx context.Context, sessionID, instructions st
 	preStamp, err := ms.beginIdleWriteOp(true)
 	if err != nil {
 		return nil, err
+	}
+	if refreshErr := ms.refreshHandleIfStale(ctx); refreshErr != nil {
+		ms.abortIdleWriteOp()
+		return nil, refreshErr
 	}
 
 	ms.mu.Lock()
@@ -1626,24 +1673,36 @@ func (ms *managedSession) handle() sessionHandle {
 }
 
 // refreshHandleIfStale rebuilds the underlying SDK session handle at an idle
-// exclusive boundary whenever SessionManager's config/catalog revision has
-// advanced, ensuring subsequent SetModel/Send calls use the latest endpoints
-// and credentials. The caller must already own idle exclusivity (opInFlight
-// or pre-StateRunning runInFlight).
+// exclusive boundary whenever SessionManager's config/catalog/credential
+// revision has advanced or forceRefresh is set, ensuring subsequent model
+// requests use the latest endpoints and credentials. The caller must already
+// own idle exclusivity (opInFlight or pre-StateRunning runInFlight).
 func (ms *managedSession) refreshHandleIfStale(ctx context.Context) error {
 	targetRev := ms.mgr.currentConfigRev()
 	ms.mu.Lock()
 	curRev := ms.configRev
+	force := ms.forceRefresh
+	provider := ms.provider
+	model := ms.model
+	ms.mu.Unlock()
+	if curRev == targetRev && !force {
+		return nil
+	}
+	return ms.rebuildHandle(ctx, targetRev, provider, model)
+}
+
+func (ms *managedSession) rebuildHandle(ctx context.Context, targetRev uint64, targetProvider, targetModel string) error {
+	ms.mu.Lock()
 	cwd := ms.cwd
 	sess := ms.sess
 	explicitRoot := ms.explicitRoot
 	ms.mu.Unlock()
-	if curRev == targetRev {
-		return nil
-	}
 
 	sessLeaf := sess.LeafID()
-	aOpts := ms.mgr.buildAgentOptions()
+	aOpts, credRef, err := ms.mgr.buildAgentOptionsForTarget(ctx, targetProvider, targetModel)
+	if err != nil {
+		return err
+	}
 	if cwd != "" {
 		aOpts = append(aOpts, agent.WithWorkingDir(cwd))
 	}
@@ -1673,6 +1732,8 @@ func (ms *managedSession) refreshHandleIfStale(ctx context.Context) error {
 	ms.sess = newSess
 	ms.unsub = newUnsub
 	ms.configRev = targetRev
+	ms.activeCredRef = credRef
+	ms.forceRefresh = false
 	ms.mu.Unlock()
 
 	if oldUnsub != nil {
@@ -1708,10 +1769,7 @@ func (m *SessionManager) isClosed() bool {
 	return c
 }
 
-func (m *SessionManager) buildAgentOptions() []agent.Option {
-	var opts []agent.Option
-	opts = append(opts, agent.WithSessionStore(m.store), agent.WithSkills(), agent.WithMemory())
-
+func (m *SessionManager) loadConfigAndCatalog() (config.Config, bool, *config.Catalog) {
 	var appCfg config.Config
 	hasCfg := false
 	if m.configStore != nil {
@@ -1720,14 +1778,96 @@ func (m *SessionManager) buildAgentOptions() []agent.Option {
 			hasCfg = true
 		}
 	}
-	cat := m.currentCatalog()
+	return appCfg, hasCfg, m.currentCatalog()
+}
+
+func (m *SessionManager) lookupCredentialRef(appCfg config.Config, cat *config.Catalog, provider, model string) string {
+	prov := strings.TrimSpace(provider)
+	mod := strings.TrimSpace(model)
+	var matched config.ModelEntry
+	found := false
+
+	for _, entry := range appCfg.Models {
+		if strings.TrimSpace(entry.ID) == mod && (prov == "" || strings.EqualFold(strings.TrimSpace(entry.Provider), prov)) {
+			matched = entry
+			found = true
+			break
+		}
+	}
+	if !found && prov != "" {
+		for _, entry := range appCfg.Models {
+			if strings.TrimSpace(entry.ID) == mod && strings.TrimSpace(entry.Provider) == "" {
+				matched = entry
+				found = true
+				break
+			}
+		}
+	}
+	if !found && cat != nil && mod != "" {
+		if entry, ok := cat.Lookup(prov, mod); ok {
+			matched = entry
+			found = true
+		}
+	}
+	if found && strings.TrimSpace(matched.Credential) != "" {
+		return strings.TrimSpace(matched.Credential)
+	}
+	effProv := prov
+	if effProv == "" && found {
+		effProv = strings.TrimSpace(matched.Provider)
+	}
+	if topCred := strings.TrimSpace(appCfg.Credential); topCred != "" {
+		topProv := strings.TrimSpace(appCfg.Provider)
+		if topProv == "" || effProv == "" || strings.EqualFold(topProv, effProv) {
+			return topCred
+		}
+	}
+	return ""
+}
+
+func (m *SessionManager) resolveNamedCredential(ctx context.Context, appCfg config.Config, cat *config.Catalog, provider, model string) (string, string, error) {
+	if m.creds == nil {
+		return "", "", nil
+	}
+	credRef := m.lookupCredentialRef(appCfg, cat, provider, model)
+	if credRef == "" {
+		return "", "", nil
+	}
+	val, _, err := m.creds.Resolve(ctx, credRef)
+	if err != nil {
+		return credRef, "", fmt.Errorf("runner: resolve credential %q: %w", credRef, err)
+	}
+	return credRef, val, nil
+}
+
+func (m *SessionManager) buildAgentOptionsForTarget(ctx context.Context, targetProvider, targetModel string) ([]agent.Option, string, error) {
+	var opts []agent.Option
+	opts = append(opts, agent.WithSessionStore(m.store), agent.WithSkills(), agent.WithMemory())
+
+	appCfg, hasCfg, cat := m.loadConfigAndCatalog()
 	if hasCfg || cat != nil {
 		opts = append(opts, agent.WithConfig(appCfg, cat))
 	}
 	if m.trustMgr != nil {
 		opts = append(opts, agent.WithTrustManager(m.trustMgr))
 	}
-	return opts
+
+	effModel := strings.TrimSpace(targetModel)
+	if effModel == "" {
+		effModel = strings.TrimSpace(appCfg.DefaultModelID())
+	}
+	effProv := strings.TrimSpace(targetProvider)
+	if effProv == "" {
+		effProv = strings.TrimSpace(appCfg.Provider)
+	}
+	credRef, apiKey, err := m.resolveNamedCredential(ctx, appCfg, cat, effProv, effModel)
+	if err != nil {
+		return nil, credRef, err
+	}
+	if apiKey != "" {
+		opts = append(opts, agent.WithAPIKey(apiKey))
+	}
+	return opts, credRef, nil
 }
 
 func (m *SessionManager) lookupImageLimits(provider, model string) config.ImageInputLimits {

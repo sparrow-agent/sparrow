@@ -475,3 +475,111 @@ func TestSettingsStateBindProviderCredential(t *testing.T) {
 		t.Fatalf("Resolve bound credential failed: got=%q err=%v", got, err)
 	}
 }
+
+type saveHookSettingsService struct {
+	hookSettingsService
+	saveCfgFn func(cfg config.Config) (coresettings.ConfigSnapshot, error)
+}
+
+func (s *saveHookSettingsService) SaveConfig(cfg config.Config) (coresettings.ConfigSnapshot, error) {
+	if s.saveCfgFn != nil {
+		return s.saveCfgFn(cfg)
+	}
+	return s.SettingsService.SaveConfig(cfg)
+}
+
+func TestDirectSaveStaleRevisionDoesNotOverwriteNewerBroadcast(t *testing.T) {
+	svc, _, _, _ := newTestSettingsService(t, config.Config{Model: "init", Provider: "openai"}, "")
+	saveEntered := make(chan struct{})
+	releaseSave := make(chan struct{})
+
+	wrapped := &saveHookSettingsService{
+		hookSettingsService: hookSettingsService{SettingsService: svc},
+		saveCfgFn: func(cfg config.Config) (coresettings.ConfigSnapshot, error) {
+			close(saveEntered)
+			<-releaseSave
+			return coresettings.ConfigSnapshot{
+				Revision: 1,
+				Config:   config.Config{Model: "model-rev1", Provider: "openai"},
+			}, nil
+		},
+	}
+
+	st := NewSettingsState(wrapped)
+	tt := ui.NewTester(func() {
+		st.Bind(ui.Current())
+		ui.OnCleanup(st.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	st.DefaultModel.Set("model-rev1")
+	st.SaveDefaults()
+	<-saveEntered
+
+	// External broadcast with rev 2 arrives first.
+	st.ApplyExternalSnapshot(coresettings.ConfigSnapshot{
+		Revision: 2,
+		Config:   config.Config{Model: "model-rev2", Provider: "openai"},
+	})
+	if st.DefaultModel.Peek() != "model-rev2" {
+		t.Fatalf("expected DefaultModel=model-rev2, got %q", st.DefaultModel.Peek())
+	}
+
+	// Late direct save returning rev 1 must NOT overwrite rev 2.
+	close(releaseSave)
+	waitFor(t, tt, time.Second, func() bool {
+		return !st.Saving.Peek()
+	}, "stale save finished")
+	if got := st.DefaultModel.Peek(); got != "model-rev2" {
+		t.Fatalf("stale rev 1 direct save overwrote rev 2: got %q", got)
+	}
+}
+
+func TestRefreshAllCrossCwdStaleScanDoesNotOverwrite(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	svc, _, _, trustMgr := newTestSettingsService(t, config.Config{}, dirA)
+	if err := trustMgr.SetDecision(dirA, trust.Trusted); err != nil {
+		t.Fatal(err)
+	}
+
+	aEntered := make(chan struct{})
+	releaseA := make(chan struct{})
+	wrapped := &hookSettingsService{
+		SettingsService: svc,
+		listExtFn: func(cwd string) (coresettings.ExtensionsSnapshot, error) {
+			if cwd == dirA {
+				close(aEntered)
+				<-releaseA
+			}
+			return svc.ListExtensions(cwd)
+		},
+	}
+
+	st := NewSettingsState(wrapped)
+	tt := ui.NewTester(func() {
+		st.Bind(ui.Current())
+		ui.OnCleanup(st.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	st.RefreshAll(dirA)
+	<-aEntered
+
+	// Switch to untrusted dirB and let it finish first.
+	st.RefreshAll(dirB)
+	waitFor(t, tt, time.Second, func() bool {
+		return !st.Loading.Peek() && st.Extensions.Peek().ActiveCwd == dirB && st.Extensions.Peek().ProjectTrustSkipped
+	}, "dirB refresh finished")
+
+	// Release slow dirA scan; must be completely discarded.
+	close(releaseA)
+	time.Sleep(30 * time.Millisecond)
+	tt.Frame()
+	if st.ActiveCwd.Peek() != dirB {
+		t.Fatalf("expected ActiveCwd=%q, got %q", dirB, st.ActiveCwd.Peek())
+	}
+	if st.Extensions.Peek().ActiveCwd != dirB || !st.Extensions.Peek().ProjectTrustSkipped {
+		t.Fatalf("stale dirA extensions overwrote dirB: %+v", st.Extensions.Peek())
+	}
+}

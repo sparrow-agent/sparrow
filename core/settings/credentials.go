@@ -1,11 +1,14 @@
 package settings
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/config"
 )
+
+var errNoBindChange = errors.New("no credential binding change")
 
 // CredentialOverview returns redacted provider readiness and named credential
 // statuses. It is strictly read-only and NEVER invokes CredentialManager.Resolve
@@ -34,7 +37,8 @@ func (s *Service) CredentialOverview() (CredentialOverview, error) {
 }
 
 // SetCredential stores a literal secret, env:VAR reference, or !command
-// reference atomically in the credential manager (0o600 file permissions).
+// reference atomically in the credential manager (0o600 file permissions) and
+// broadcasts a new config revision so open runtime handles refresh on rotation.
 func (s *Service) SetCredential(name, value string) error {
 	if s.creds == nil {
 		return fmt.Errorf("settings: credential manager unavailable")
@@ -46,10 +50,15 @@ func (s *Service) SetCredential(name, value string) error {
 	if strings.TrimSpace(value) == "" {
 		return fmt.Errorf("settings: credential value must not be empty")
 	}
-	return s.creds.Set(name, value)
+	if err := s.creds.Set(name, value); err != nil {
+		return err
+	}
+	s.emitCredentialsChanged()
+	return nil
 }
 
-// DeleteCredential removes a named credential entry.
+// DeleteCredential removes a named credential entry and broadcasts a new
+// config revision so open runtime handles drop deleted credentials.
 func (s *Service) DeleteCredential(name string) error {
 	if s.creds == nil {
 		return fmt.Errorf("settings: credential manager unavailable")
@@ -58,7 +67,11 @@ func (s *Service) DeleteCredential(name string) error {
 	if name == "" {
 		return fmt.Errorf("settings: credential name must not be empty")
 	}
-	return s.creds.Delete(name)
+	if err := s.creds.Delete(name); err != nil {
+		return err
+	}
+	s.emitCredentialsChanged()
+	return nil
 }
 
 // ClearInlineAPIKey explicitly removes any legacy top-level api_key from
@@ -72,8 +85,9 @@ func (s *Service) ClearInlineAPIKey() (ConfigSnapshot, error) {
 
 // BindProviderCredential binds credName to unbound [[models]] entries for
 // provider and to top-level cfg.Credential when cfg.Provider matches provider
-// (or when cfg.Provider is empty and no models were bound). It never overwrites
-// a different active provider or models that already specify a credential ref.
+// (or when default routing is genuinely empty or resolves unambiguously to
+// provider). It never overwrites a different active provider, an implicit
+// model/custom-endpoint default route, or models with an existing credential.
 // It returns (snapshot, bound, error).
 func (s *Service) BindProviderCredential(provider, credName string) (ConfigSnapshot, bool, error) {
 	prov := strings.TrimSpace(provider)
@@ -95,15 +109,50 @@ func (s *Service) BindProviderCredential(provider, credName string) (ConfigSnaps
 			}
 		}
 		topProv := strings.TrimSpace(cur.Provider)
+		hasModel := strings.TrimSpace(cur.Model) != ""
+		hasCustomEndpoint := strings.TrimSpace(cur.BaseURL) != "" || strings.TrimSpace(cur.Protocol) != ""
 		if strings.EqualFold(topProv, prov) {
 			cur.Credential = cred
 			bound = true
 		} else if topProv == "" && !bound {
-			cur.Provider = prov
-			cur.Credential = cred
-			bound = true
+			switch {
+			case !hasModel && !hasCustomEndpoint:
+				cur.Provider = prov
+				cur.Credential = cred
+				bound = true
+			case hasModel && !hasCustomEndpoint:
+				if inferred := inferModelProvider(*cur, cur.Model); inferred != "" && strings.EqualFold(inferred, prov) {
+					cur.Provider = prov
+					cur.Credential = cred
+					bound = true
+				}
+			}
+		}
+		if !bound {
+			return errNoBindChange
 		}
 		return nil
 	})
+	if errors.Is(err, errNoBindChange) {
+		curSnap, loadErr := s.Load()
+		return curSnap, false, loadErr
+	}
 	return snap, bound, err
+}
+
+func inferModelProvider(cfg config.Config, modelID string) string {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return ""
+	}
+	for _, m := range cfg.Models {
+		if strings.TrimSpace(m.ID) == trimmed && strings.TrimSpace(m.Provider) != "" {
+			return strings.TrimSpace(m.Provider)
+		}
+	}
+	cat := config.NewCatalog(cfg.Models)
+	if entry, ok := cat.Lookup("", trimmed); ok {
+		return strings.TrimSpace(entry.Provider)
+	}
+	return ""
 }

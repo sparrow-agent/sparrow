@@ -328,15 +328,16 @@ func (s *SettingsState) RefreshAll(activeCwd string) {
 		extSnap, extErr := s.svc.ListExtensions(trimmedCwd)
 
 		s.postUI(func() {
-			if s.refreshGen.Load() == gen {
-				s.Loading.Set(false)
+			if s.refreshGen.Load() != gen {
+				return
 			}
+			s.Loading.Set(false)
 			var errs []string
 			if cfgErr != nil {
 				if s.configEpoch.Load() == startCfg {
 					errs = append(errs, "读取配置失败："+cfgErr.Error())
 				}
-			} else if s.configEpoch.Load() == startCfg && (cfgSnap.Revision == 0 || cfgSnap.Revision >= s.lastConfigRev) {
+			} else if s.configEpoch.Load() == startCfg {
 				s.applyConfigSnapshot(cfgSnap)
 			}
 			if credErr != nil {
@@ -353,10 +354,10 @@ func (s *SettingsState) RefreshAll(activeCwd string) {
 				if s.extEpoch.Load() == startExt {
 					errs = append(errs, "扫描扩展资源失败："+extErr.Error())
 				}
-			} else if s.extEpoch.Load() == startExt {
+			} else if s.extEpoch.Load() == startExt && extSnap.ActiveCwd == s.ActiveCwd.Peek() {
 				s.Extensions.Set(extSnap)
 			}
-			if len(errs) > 0 && s.refreshGen.Load() == gen {
+			if len(errs) > 0 {
 				s.ErrorMsg.Set(strings.Join(errs, "；"))
 			}
 		})
@@ -369,14 +370,15 @@ func (s *SettingsState) ApplyExternalSnapshot(snap settings.ConfigSnapshot) {
 	if s.disposed.Load() {
 		return
 	}
-	if snap.Revision > 0 && snap.Revision < s.lastConfigRev {
-		return
+	if s.applyConfigSnapshot(snap) {
+		s.configEpoch.Add(1)
 	}
-	s.configEpoch.Add(1)
-	s.applyConfigSnapshot(snap)
 }
 
-func (s *SettingsState) applyConfigSnapshot(snap settings.ConfigSnapshot) {
+func (s *SettingsState) applyConfigSnapshot(snap settings.ConfigSnapshot) bool {
+	if snap.Revision > 0 && snap.Revision < s.lastConfigRev {
+		return false
+	}
 	if snap.Revision > s.lastConfigRev {
 		s.lastConfigRev = snap.Revision
 	}
@@ -393,6 +395,7 @@ func (s *SettingsState) applyConfigSnapshot(snap settings.ConfigSnapshot) {
 	s.DefaultProtocol.Set(strings.TrimSpace(snap.Config.Protocol))
 	s.DefaultBaseURL.Set(strings.TrimSpace(snap.Config.BaseURL))
 	s.DefaultCredential.Set(strings.TrimSpace(snap.Config.Credential))
+	return true
 }
 
 // SaveDefaults validates and persists top-level default connection/model fields.
@@ -490,8 +493,9 @@ func (s *SettingsState) SaveModelDraft() {
 				s.ErrorMsg.Set(msg)
 				return
 			}
-			s.configEpoch.Add(1)
-			s.applyConfigSnapshot(snap)
+			if s.applyConfigSnapshot(snap) {
+				s.configEpoch.Add(1)
+			}
 			s.EditingModel.Set(nil)
 			s.setNotice("已保存模型：" + entry.ID)
 		})
@@ -641,8 +645,9 @@ func (s *SettingsState) ImportSelectedModels() {
 				s.DiscoverError.Set("导入失败：" + err.Error())
 				return
 			}
-			s.configEpoch.Add(1)
-			s.applyConfigSnapshot(snap)
+			if s.applyConfigSnapshot(snap) {
+				s.configEpoch.Add(1)
+			}
 			s.CloseDiscoverDialog()
 			s.setNotice(fmt.Sprintf("已导入 %d 个模型", len(chosen)))
 		})
@@ -764,8 +769,9 @@ func (s *SettingsState) SaveCredential() {
 			}
 			s.credEpoch.Add(1)
 			if bindProvider != "" && bindErr == nil {
-				s.configEpoch.Add(1)
-				s.applyConfigSnapshot(snap)
+				if s.applyConfigSnapshot(snap) {
+					s.configEpoch.Add(1)
+				}
 			}
 			s.CredModal.Set(nil)
 			if ovErr == nil {
@@ -834,9 +840,10 @@ func (s *SettingsState) ClearInlineAPIKey() {
 				s.ErrorMsg.Set("移除内联 api_key 失败：" + err.Error())
 				return
 			}
-			s.configEpoch.Add(1)
+			if s.applyConfigSnapshot(snap) {
+				s.configEpoch.Add(1)
+			}
 			s.credEpoch.Add(1)
-			s.applyConfigSnapshot(snap)
 			if ovErr == nil {
 				s.CredOverview.Set(ov)
 			}
@@ -944,7 +951,7 @@ func (s *SettingsState) drainTrustQueue() {
 					s.ErrorMsg.Set("更新目录信任失败：" + err.Error())
 				}
 			}
-			if extErr == nil && s.extEpoch.Load() == extEpoch {
+			if extErr == nil && s.extEpoch.Load() == extEpoch && extSnap.ActiveCwd == s.ActiveCwd.Peek() {
 				s.Extensions.Set(extSnap)
 			}
 		})
@@ -966,7 +973,12 @@ func (s *SettingsState) RefreshExtensions(activeCwd string) {
 				return
 			}
 			if err != nil {
-				s.ErrorMsg.Set("扫描扩展资源失败：" + err.Error())
+				if cwd == s.ActiveCwd.Peek() {
+					s.ErrorMsg.Set("扫描扩展资源失败：" + err.Error())
+				}
+				return
+			}
+			if extSnap.ActiveCwd != s.ActiveCwd.Peek() {
 				return
 			}
 			s.Extensions.Set(extSnap)
@@ -1046,9 +1058,10 @@ func (s *SettingsState) SetPluginEnabled(plugin config.PluginSummary, enabled bo
 				s.ErrorMsg.Set("更新插件状态失败：" + err.Error())
 				return
 			}
-			s.configEpoch.Add(1)
-			s.applyConfigSnapshot(snap)
-			if extErr == nil && s.extEpoch.Load() == extGen {
+			if s.applyConfigSnapshot(snap) {
+				s.configEpoch.Add(1)
+			}
+			if extErr == nil && s.extEpoch.Load() == extGen && extSnap.ActiveCwd == s.ActiveCwd.Peek() {
 				s.Extensions.Set(extSnap)
 			}
 		})
@@ -1112,8 +1125,9 @@ func (s *SettingsState) runConfigSave(okMsg string, fn func() (settings.ConfigSn
 				s.ErrorMsg.Set("保存失败：" + err.Error())
 				return
 			}
-			s.configEpoch.Add(1)
-			s.applyConfigSnapshot(snap)
+			if s.applyConfigSnapshot(snap) {
+				s.configEpoch.Add(1)
+			}
 			if okMsg != "" {
 				s.setNotice(okMsg)
 			}

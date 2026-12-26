@@ -201,6 +201,37 @@ func (s *Service) updateConfigWithExtraDiags(mut func(*config.Config) ([]config.
 	return snap, nil
 }
 
+// emitCredentialsChanged broadcasts a new revision snapshot after a named
+// credential mutation (rotate/delete) so runtime consumers refresh open idle
+// session handles and never keep stale credentials.
+func (s *Service) emitCredentialsChanged() {
+	s.writeMu.Lock()
+	res, err := s.configStore.Load()
+	if err != nil {
+		s.writeMu.Unlock()
+		return
+	}
+	cat := s.Catalog()
+	s.rev++
+	path := res.Path
+	if path == "" {
+		path = s.configStore.Path()
+	}
+	snap := buildSnapshot(s.rev, res.Config, res.Diagnostics, cat, path)
+	s.dispatchMu.Lock()
+	s.eventQ = append(s.eventQ, ChangeEvent{Snapshot: snap})
+	shouldDispatch := !s.dispatching
+	if shouldDispatch {
+		s.dispatching = true
+	}
+	s.dispatchMu.Unlock()
+	s.writeMu.Unlock()
+
+	if shouldDispatch {
+		s.flushEvents()
+	}
+}
+
 func (s *Service) flushEvents() {
 	done := false
 	defer func() {

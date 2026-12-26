@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -294,5 +295,328 @@ base_url = %q
 	mu.Unlock()
 	if len(got) != 2 || got[0] != "A" || got[1] != "B" {
 		t.Fatalf("expected requests routed [A B], got %v", got)
+	}
+}
+
+func TestSessionManagerHotConfigRefreshOnEditBranchSummaryAndCompact(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		hits []string
+	)
+	makeServer := func(tag, modelID string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits = append(hits, tag)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"reply from %s\"},\"finish_reason\":null}]}\n\n", modelID, tag)
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n", modelID)
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+	}
+	srvA := makeServer("A", "model-x")
+	defer srvA.Close()
+	srvB := makeServer("B", "model-x")
+	defer srvB.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	writeCfg := func(baseURL string) {
+		toml := fmt.Sprintf(`
+protocol = "openai"
+api_key = "test-key"
+model = "model-x"
+provider = "openai"
+
+[[models]]
+id = "model-x"
+provider = "openai"
+base_url = %q
+`, baseURL)
+		if err := os.WriteFile(cfgPath, []byte(toml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCfg(srvA.URL + "/v1")
+
+	store, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := config.NewStore(cfgPath)
+	loaded, err := cfgStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(Options{
+		SessionStore: store,
+		ConfigStore:  cfgStore,
+		Catalog:      config.NewCatalog(loaded.Config.Models),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	waitIdleHits := func(sid string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(hits)
+			mu.Unlock()
+			snap, err := mgr.Snapshot(sid)
+			if err == nil && snap.Status.State == StateIdle && n >= want {
+				if snap.Status.LastError != "" {
+					t.Fatalf("unexpected run error: %s", snap.Status.LastError)
+				}
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d hits; hits=%v", want, hits)
+	}
+
+	ctx := context.Background()
+	snap, err := mgr.CreateSession(ctx, CreateOptions{Cwd: t.TempDir(), Model: "model-x", Provider: "openai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "turn 1 on A"}); err != nil {
+		t.Fatal(err)
+	}
+	waitIdleHits(snap.SessionID, 1)
+
+	// Find first user entry ID and current leaf ID.
+	tr, err := store.Get(snap.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var firstUserID string
+	for _, e := range tr.Entries {
+		if e.Type == session.EntryTypeMessage && e.Message != nil && e.Message.Role == session.RoleUser {
+			firstUserID = e.ID
+			break
+		}
+	}
+	if firstUserID == "" {
+		t.Fatal("missing first user entry")
+	}
+	oldLeaf := tr.Entries[len(tr.Entries)-1].ID
+
+	// Hot-switch model-x endpoint from srvA to srvB WITHOUT ordinary Send.
+	writeCfg(srvB.URL + "/v1")
+	updated, err := cfgStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.UpdateCatalogAtRevision(config.NewCatalog(updated.Config.Models), 1)
+
+	// 1. Direct EditFromEntry must hit srvB.
+	if err := mgr.EditFromEntry(ctx, snap.SessionID, firstUserID, SendRequest{Text: "edited turn on B"}, false); err != nil {
+		t.Fatalf("EditFromEntry: %v", err)
+	}
+	waitIdleHits(snap.SessionID, 2)
+
+	mu.Lock()
+	if hits[1] != "B" {
+		mu.Unlock()
+		t.Fatalf("EditFromEntry routed to %q, want B (all=%v)", hits[1], hits)
+	}
+	mu.Unlock()
+
+	// 2. Direct SwitchBranch(withSummary=true) after bumping endpoint again must use refreshed handle.
+	hitsBeforeSwitch := len(hits)
+	if _, err := mgr.SwitchBranch(ctx, snap.SessionID, oldLeaf, true); err != nil {
+		t.Fatalf("SwitchBranch withSummary: %v", err)
+	}
+	mu.Lock()
+	switchHits := append([]string(nil), hits[hitsBeforeSwitch:]...)
+	mu.Unlock()
+	for _, h := range switchHits {
+		if h != "B" {
+			t.Fatalf("SwitchBranch summary routed to %q, want B (switchHits=%v)", h, switchHits)
+		}
+	}
+
+	// 3. Direct Compact must also hit srvB (never srvA).
+	hitsBeforeCompact := len(hits)
+	_, _ = mgr.Compact(ctx, snap.SessionID, "summarize")
+	mu.Lock()
+	compactHits := append([]string(nil), hits[hitsBeforeCompact:]...)
+	mu.Unlock()
+	for _, h := range compactHits {
+		if h != "B" {
+			t.Fatalf("Compact routed to %q, want B (compactHits=%v)", h, compactHits)
+		}
+	}
+}
+
+func TestSessionManagerNamedCredentialHTTPAuthAndRotation(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+
+	var (
+		mu      sync.Mutex
+		authLog []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		authLog = append(authLog, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfgTOML := fmt.Sprintf(`
+protocol = "openai"
+model = "model-a"
+provider = "openai"
+
+[[models]]
+id = "model-a"
+provider = "openai"
+base_url = %q
+credential = "cred_a"
+
+[[models]]
+id = "model-b"
+provider = "openai"
+base_url = %q
+credential = "cred_b"
+
+[[models]]
+id = "model-c"
+provider = "openai"
+base_url = %q
+`, srv.URL+"/v1", srv.URL+"/v1", srv.URL+"/v1")
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := config.NewStore(cfgPath)
+	creds := config.NewMemoryCredentialManager()
+	if err := creds.Set("cred_a", "sk-named-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := creds.Set("cred_b", "sk-named-B"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := cfgStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(Options{
+		SessionStore: store,
+		ConfigStore:  cfgStore,
+		Catalog:      config.NewCatalog(loaded.Config.Models),
+		Credentials:  creds,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	waitAuth := func(sid string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(authLog)
+			mu.Unlock()
+			snap, err := mgr.Snapshot(sid)
+			if err == nil && snap.Status.State == StateIdle && n >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d auth requests; authLog=%v", want, authLog)
+	}
+
+	ctx := context.Background()
+	snap, err := mgr.CreateSession(ctx, CreateOptions{Cwd: t.TempDir(), Model: "model-a", Provider: "openai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	waitAuth(snap.SessionID, 1)
+
+	// Switch to model-b (different named credential on same provider).
+	if err := mgr.SetModel(ctx, snap.SessionID, "model-b", agent.WithModelProvider("openai")); err != nil {
+		t.Fatalf("SetModel model-b: %v", err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "2"}); err != nil {
+		t.Fatal(err)
+	}
+	waitAuth(snap.SessionID, 2)
+
+	// Switch to model-c (same provider, NO named credential): must NOT leak cred_b or cred_a.
+	if err := mgr.SetModel(ctx, snap.SessionID, "model-c", agent.WithModelProvider("openai")); err != nil {
+		t.Fatalf("SetModel model-c: %v", err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "3"}); err != nil {
+		t.Fatal(err)
+	}
+	waitIdleC := time.Now().Add(5 * time.Second)
+	for time.Now().Before(waitIdleC) {
+		s, err := mgr.Snapshot(snap.SessionID)
+		if err == nil && s.Status.State == StateIdle && s.Status.LastError != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	afterC := append([]string(nil), authLog...)
+	mu.Unlock()
+	if len(afterC) != 2 {
+		t.Fatalf("expected model-c without credential to send no authenticated request (got authLog=%v)", afterC)
+	}
+
+	// Rotate cred_a and bump revision, then switch back to model-a -> uses rotated key.
+	if err := creds.Set("cred_a", "sk-named-A-v2"); err != nil {
+		t.Fatal(err)
+	}
+	mgr.UpdateCatalogAtRevision(config.NewCatalog(loaded.Config.Models), 1)
+	if err := mgr.SetModel(ctx, snap.SessionID, "model-a", agent.WithModelProvider("openai")); err != nil {
+		t.Fatalf("SetModel model-a: %v", err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "4"}); err != nil {
+		t.Fatal(err)
+	}
+	waitAuth(snap.SessionID, 3)
+
+	mu.Lock()
+	gotAuth := append([]string(nil), authLog...)
+	mu.Unlock()
+	if gotAuth[0] != "Bearer sk-named-A" {
+		t.Fatalf("turn 1 auth = %q, want Bearer sk-named-A", gotAuth[0])
+	}
+	if gotAuth[1] != "Bearer sk-named-B" {
+		t.Fatalf("turn 2 auth = %q, want Bearer sk-named-B", gotAuth[1])
+	}
+	if gotAuth[2] != "Bearer sk-named-A-v2" {
+		t.Fatalf("turn 4 auth = %q, want rotated Bearer sk-named-A-v2", gotAuth[2])
+	}
+
+	// Verify no plaintext secret leaked into SessionSnapshot.
+	finalSnap, err := mgr.Snapshot(snap.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSnap := fmt.Sprintf("%+v", finalSnap)
+	for _, secret := range []string{"sk-named-A", "sk-named-B", "sk-named-A-v2"} {
+		if strings.Contains(rawSnap, secret) {
+			t.Fatalf("plaintext secret %q leaked in SessionSnapshot", secret)
+		}
 	}
 }

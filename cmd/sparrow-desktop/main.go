@@ -57,6 +57,7 @@ func main() {
 		SessionStore: sessionStore,
 		ConfigStore:  cfgStore,
 		Catalog:      catalog,
+		Credentials:  credMgr,
 		TrustManager: trustMgr,
 	})
 	if err != nil {
