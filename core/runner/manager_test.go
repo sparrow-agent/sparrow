@@ -41,6 +41,7 @@ type fakeSession struct {
 
 	streamHook   func(ctx context.Context, fs *fakeSession, parts []agent.ContentPart) (string, error)
 	compactHook  func(ctx context.Context, fs *fakeSession) (*agent.CompactionResult, error)
+	switchHook   func(ctx context.Context, fs *fakeSession, entryID string, opts ...agent.SwitchLeafOption) error
 	lastAbortCtx context.CancelFunc
 }
 
@@ -79,6 +80,54 @@ func (f *fakeSession) LeafID() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.leafID
+}
+
+func (f *fakeSession) SwitchLeaf(ctx context.Context, entryID string, opts ...agent.SwitchLeafOption) error {
+	f.mu.Lock()
+	hook := f.switchHook
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, f, entryID, opts...)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if entryID != "" {
+		res, err := f.store.ResolveBranch(f.id, entryID)
+		if err != nil {
+			return err
+		}
+		f.mu.Lock()
+		f.leafID = entryID
+		if res.ActiveModel != "" {
+			f.model = res.ActiveModel
+		}
+		if res.ActiveProvider != "" {
+			f.provider = res.ActiveProvider
+		}
+		if res.ActiveThinkingLevel != "" {
+			f.thinking = res.ActiveThinkingLevel
+		}
+		f.mu.Unlock()
+		return nil
+	}
+	tr, err := f.store.Get(f.id)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.leafID = ""
+	if tr.Header.Model != "" {
+		f.model = tr.Header.Model
+	}
+	if tr.Header.Provider != "" {
+		f.provider = tr.Header.Provider
+	}
+	if tr.Header.ThinkingLevel != "" {
+		f.thinking = tr.Header.ThinkingLevel
+	}
+	f.mu.Unlock()
+	return nil
 }
 
 func (f *fakeSession) Subscribe(fn func(agent.Event)) func() {

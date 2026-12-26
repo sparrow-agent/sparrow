@@ -78,6 +78,22 @@ func NewAppStoreWithConfig(r AppRunner, proj SidebarProjects, appCfg config.Conf
 			app.Composer.SyncSessionModel(st.Model, st.Provider, st.ThinkingLevel)
 		},
 		OnSessionDeleted: onSessionDeleted,
+		OnSessionForked: func(summary *session.Summary) {
+			if summary == nil {
+				return
+			}
+			app.Sidebar.Refresh()
+			app.Chat.OpenAndBind(summary.ID, runner.OpenOptions{})
+		},
+		OnStartBranchEdit: func(target *BranchEditTarget) {
+			if target == nil {
+				return
+			}
+			app.Composer.EnterBranchEdit(target.OriginalText)
+		},
+		OnCancelBranchEdit: func(restoreDraft bool) {
+			app.Composer.ExitBranchEdit(restoreDraft)
+		},
 	})
 
 	app.Composer = NewComposerStateWithConfig(r, app.Chat, appCfg, catalog)

@@ -81,3 +81,18 @@ func conflictsAfterRun(preRun storeStamp, sessLeafID string, current storeStamp)
 	}
 	return false
 }
+
+// conflictsAfterSwitchBranch reports whether an external process mutated the
+// session while SwitchBranch was executing.
+func conflictsAfterSwitchBranch(preStamp storeStamp, sessLeafID string, withSummary bool, postStamp storeStamp) bool {
+	if withSummary {
+		if postStamp.EntryCount > preStamp.EntryCount && postStamp.LeafID != sessLeafID {
+			return true
+		}
+		if postStamp.EntryCount == preStamp.EntryCount && postStamp.LeafID != preStamp.LeafID {
+			return true
+		}
+		return false
+	}
+	return postStamp.LeafID != preStamp.LeafID || postStamp.EntryCount != preStamp.EntryCount
+}

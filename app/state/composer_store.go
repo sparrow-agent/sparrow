@@ -148,6 +148,10 @@ type ComposerState struct {
 	configGenBySession     map[string]uint64
 	reservedSlotsBySession map[string]int
 	deletedSessions        map[string]bool
+
+	hasBranchStash     bool
+	stashedDraft       string
+	stashedAttachments []*ImageAttachment
 }
 
 // ResolveConfiguredModels returns the curated model list matching CLI /model:
@@ -493,14 +497,54 @@ func (s *ComposerState) DefaultNewSessionSelection() (ModelSelection, bool) {
 	}, true
 }
 
+// EnterBranchEdit stashes the current draft/attachments and loads originalText
+// into the composer for editing a historical user message into a new branch.
+func (s *ComposerState) EnterBranchEdit(originalText string) {
+	if !s.hasBranchStash {
+		s.stashedDraft = s.Draft.Peek()
+		s.stashedAttachments = slices.Clone(s.Attachments.Peek())
+		s.hasBranchStash = true
+	}
+	s.Draft.Set(originalText)
+	s.Attachments.Set(nil)
+	s.ErrorMsg.Set("")
+	s.FocusInput()
+}
+
+// ExitBranchEdit clears the temporary branch-edit stash, optionally restoring
+// the stashed draft and attachments when the user cancels editing.
+func (s *ComposerState) ExitBranchEdit(restore bool) {
+	if !s.hasBranchStash {
+		return
+	}
+	draft := s.stashedDraft
+	atts := s.stashedAttachments
+	s.hasBranchStash = false
+	s.stashedDraft = ""
+	s.stashedAttachments = nil
+	if restore {
+		s.Draft.Set(draft)
+		s.Attachments.Set(atts)
+		s.ErrorMsg.Set("")
+	}
+}
+
 // OnSessionSwitching preserves prevID's draft and attachments and restores
 // nextID's saved draft and attachments. Same-ID reloads are no-ops.
 func (s *ComposerState) OnSessionSwitching(prevID, nextID string) {
 	if prevID == nextID {
 		return
 	}
-	s.draftsBySession[prevID] = s.Draft.Peek()
-	s.attachmentsBySession[prevID] = slices.Clone(s.Attachments.Peek())
+	if s.hasBranchStash {
+		s.draftsBySession[prevID] = s.stashedDraft
+		s.attachmentsBySession[prevID] = slices.Clone(s.stashedAttachments)
+		s.hasBranchStash = false
+		s.stashedDraft = ""
+		s.stashedAttachments = nil
+	} else {
+		s.draftsBySession[prevID] = s.Draft.Peek()
+		s.attachmentsBySession[prevID] = slices.Clone(s.Attachments.Peek())
+	}
 	s.currentSessionID = nextID
 	s.Draft.Set(s.draftsBySession[nextID])
 	s.Attachments.Set(slices.Clone(s.attachmentsBySession[nextID]))
@@ -524,6 +568,9 @@ func (s *ComposerState) OnSessionDeleted(sessionID string) {
 	delete(s.reservedSlotsBySession, sessionID)
 	s.deletedSessions[sessionID] = true
 	if s.currentSessionID == sessionID {
+		s.hasBranchStash = false
+		s.stashedDraft = ""
+		s.stashedAttachments = nil
 		s.currentSessionID = ""
 		s.Draft.Set(s.draftsBySession[""])
 		s.Attachments.Set(slices.Clone(s.attachmentsBySession[""]))
@@ -582,6 +629,10 @@ func (s *ComposerState) submit(kind submitKind) {
 		if kind == submitKindSend && s.chat.SessionID.Peek() == "" {
 			s.submitDraft()
 		}
+		return
+	}
+	if kind == submitKindSend && s.chat.EditingBranch.Peek() != nil {
+		s.submitBranchEdit(sid)
 		return
 	}
 	if s.submittingBySession[sid] || s.Submitting.Peek() || s.configPendingBySession[sid] {
@@ -692,6 +743,51 @@ func (s *ComposerState) submit(kind submitKind) {
 			}
 		})
 	}()
+}
+
+func (s *ComposerState) submitBranchEdit(sid string) {
+	if s.submittingBySession[sid] || s.Submitting.Peek() || s.configPendingBySession[sid] || s.chat.IsSessionBusyPeek() {
+		return
+	}
+	text := s.Draft.Peek()
+	atts := s.Attachments.Peek()
+	if strings.TrimSpace(text) == "" && len(atts) == 0 {
+		return
+	}
+	imgs := make([]runner.ImageInput, len(atts))
+	for i, a := range atts {
+		imgs[i] = runner.ImageInput{
+			Data:     slices.Clone(a.Bytes),
+			MIMEType: a.MIMEType,
+		}
+	}
+	req := runner.SendRequest{Text: text, Images: imgs}
+	s.submittingBySession[sid] = true
+	s.Submitting.Set(true)
+	s.ErrorMsg.Set("")
+
+	s.chat.SubmitEditFrom(req, func(err error) {
+		delete(s.submittingBySession, sid)
+		s.Submitting.Set(s.submittingBySession[s.currentSessionID])
+		if err != nil {
+			msg := "创建新分支失败：" + err.Error()
+			if errors.Is(err, runner.ErrExternalConflict) {
+				msg = "会话在外部被修改，请先重新加载后再创建分支（内容已保留）。"
+			}
+			if s.currentSessionID == sid {
+				s.ErrorMsg.Set(msg)
+			}
+			if c := s.uiContext(); c != nil {
+				c.Toast(msg)
+			}
+			return
+		}
+		if s.currentSessionID == sid {
+			s.Draft.Set("")
+			s.Attachments.Set(nil)
+			s.ErrorMsg.Set("")
+		}
+	})
 }
 
 func (s *ComposerState) submitDraft() {

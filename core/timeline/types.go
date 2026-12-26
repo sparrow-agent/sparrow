@@ -82,6 +82,9 @@ const (
 	NoticeErrorKind NoticeKind = "error"
 	// NoticeAbort indicates that the active run was aborted.
 	NoticeAbort NoticeKind = "abort"
+	// NoticeBranchSummary marks a summary of an abandoned branch persisted when
+	// switching leaves with WithBranchSummary enabled.
+	NoticeBranchSummary NoticeKind = "branch_summary"
 )
 
 // ImageRef references a base64-encoded image attached to a user message.
@@ -143,19 +146,22 @@ type ApprovalItem struct {
 
 // NoticeItem holds payload data for an ItemNotice timeline entry.
 type NoticeItem struct {
-	Level NoticeLevel `json:"level"`
-	Kind  NoticeKind  `json:"kind"`
-	Title string      `json:"title"`
-	Body  string      `json:"body,omitempty"`
+	Level       NoticeLevel `json:"level"`
+	Kind        NoticeKind  `json:"kind"`
+	Title       string      `json:"title"`
+	Body        string      `json:"body,omitempty"`
+	FromEntryID string      `json:"fromEntryId,omitempty"`
 }
 
 // Item is a single renderable node in the conversation timeline.
 type Item struct {
-	ID        string    `json:"id"`
-	Kind      ItemKind  `json:"kind"`
-	TurnID    string    `json:"turnId,omitempty"`
-	MessageID string    `json:"messageId,omitempty"`
-	Timestamp time.Time `json:"timestamp"`
+	ID            string    `json:"id"`
+	EntryID       string    `json:"entryId,omitempty"`
+	ParentEntryID string    `json:"parentEntryId,omitempty"`
+	Kind          ItemKind  `json:"kind"`
+	TurnID        string    `json:"turnId,omitempty"`
+	MessageID     string    `json:"messageId,omitempty"`
+	Timestamp     time.Time `json:"timestamp"`
 
 	User      *UserItem      `json:"user,omitempty"`
 	Thinking  *ThinkingItem  `json:"thinking,omitempty"`
@@ -216,9 +222,11 @@ type Patch struct {
 
 // Snapshot is a complete point-in-time view of a session's timeline.
 type Snapshot struct {
-	Items []Item        `json:"items"`
-	Usage UsageSnapshot `json:"usage"`
-	Queue QueueState    `json:"queue"`
+	Items  []Item        `json:"items"`
+	Usage  UsageSnapshot `json:"usage"`
+	Queue  QueueState    `json:"queue"`
+	LeafID string        `json:"leafId,omitempty"`
+	Tree   TreeSnapshot  `json:"tree"`
 }
 
 // ApplyContextWindow sets ContextWindowTokens when window > 0 and recomputes
@@ -345,8 +353,10 @@ func CloneItem(item Item) Item {
 // CloneSnapshot returns a deep copy of snap.
 func CloneSnapshot(snap Snapshot) Snapshot {
 	out := Snapshot{
-		Usage: snap.Usage,
-		Queue: snap.Queue,
+		Usage:  snap.Usage,
+		Queue:  snap.Queue,
+		LeafID: snap.LeafID,
+		Tree:   CloneTreeSnapshot(snap.Tree),
 	}
 	if len(snap.Items) > 0 {
 		out.Items = make([]Item, len(snap.Items))

@@ -82,6 +82,7 @@ type managedSession struct {
 	model         string
 	provider      string
 	thinkingLevel string
+	leafID        string
 	state         RunState
 	runInFlight   bool
 	opInFlight    bool
@@ -252,6 +253,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 		model:         sess.Model(),
 		provider:      sess.Provider(),
 		thinkingLevel: sess.ThinkingLevel(),
+		leafID:        sess.LeafID(),
 		state:         StateIdle,
 		lastActiveAt:  now,
 		stamp:         stamp,
@@ -422,6 +424,7 @@ func (m *SessionManager) loadSession(ctx context.Context, sessionID string, opts
 		model:         sess.Model(),
 		provider:      sess.Provider(),
 		thinkingLevel: sess.ThinkingLevel(),
+		leafID:        sess.LeafID(),
 		state:         StateIdle,
 		hasSentMsg:    hasUserMsg,
 		lastActiveAt:  m.clock(),
@@ -640,12 +643,42 @@ func (ms *managedSession) finishRun(runErr error) {
 
 	sessLeaf := ms.sess.LeafID()
 
-	// Post-run optimistic conflict check.
-	postStamp, stampErr := readStoreStamp(ms.mgr.store, ms.id, sessLeaf)
+	// Post-run optimistic conflict check and lightweight tree/EntryID sync.
+	var (
+		postStamp storeStamp
+		stampErr  error
+		treeSync  *TreeUpdate
+		replayed  timeline.Snapshot
+	)
+	tr, getErr := ms.mgr.store.Get(ms.id)
+	if getErr != nil {
+		stampErr = getErr
+	} else {
+		postStamp = stampFromTranscript(tr, sessLeaf)
+		if res, resErr := ms.mgr.store.ResolveBranch(ms.id, sessLeaf); resErr == nil {
+			if snap, repErr := timeline.FromTranscript(tr, res); repErr == nil {
+				replayed = snap
+				treeSync = &TreeUpdate{
+					LeafID: sessLeaf,
+					Tree:   snap.Tree,
+				}
+			}
+		}
+	}
 	var sessEvents []SessionEvent
 	detectedConflict := false
 
 	ms.mu.Lock()
+	ms.leafID = sessLeaf
+	if treeSync != nil {
+		bindings := ms.reducer.SyncEntryIDs(replayed.Items, sessLeaf, treeSync.Tree)
+		treeSync.EntryByID = bindings
+		sessEvents = append(sessEvents, SessionEvent{
+			SessionID: ms.id,
+			Kind:      SessionEventTreeUpdated,
+			Tree:      treeSync,
+		})
+	}
 	if stampErr == nil {
 		ms.stamp = postStamp
 		if conflictsAfterRun(preRun, sessLeaf, postStamp) && !ms.hasConflict {
@@ -1312,6 +1345,7 @@ func (ms *managedSession) finishIdleWriteOp(
 		onSuccess()
 	}
 	if stampErr == nil {
+		ms.leafID = sessLeaf
 		ms.stamp = postStamp
 		if conflictsAfterRun(preStamp, sessLeaf, postStamp) && !ms.hasConflict {
 			ms.hasConflict = true
@@ -1453,6 +1487,10 @@ func (ms *managedSession) snapshot() *SessionSnapshot {
 }
 
 func (ms *managedSession) snapshotLocked() *SessionSnapshot {
+	tl := ms.reducer.Snapshot()
+	if tl.LeafID == "" {
+		tl.LeafID = ms.leafID
+	}
 	return &SessionSnapshot{
 		SessionID:     ms.id,
 		Title:         ms.title,
@@ -1462,8 +1500,10 @@ func (ms *managedSession) snapshotLocked() *SessionSnapshot {
 		ThinkingLevel: ms.thinkingLevel,
 		Epoch:         ms.epoch,
 		Seq:           ms.eventSeq,
+		LeafID:        ms.leafID,
+		Tree:          timeline.CloneTreeSnapshot(tl.Tree),
 		Status:        ms.statusLocked(),
-		Timeline:      ms.reducer.Snapshot(),
+		Timeline:      tl,
 	}
 }
 

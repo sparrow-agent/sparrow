@@ -77,12 +77,14 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 
 	modelControlsDisabled := func() bool {
 		return (chat.SessionID.Get() != "" && chat.Status.Get().State != runner.StateIdle) ||
+			chat.BranchSwitching.Get() ||
 			composer.ConfigPending.Get() ||
 			composer.Submitting.Get()
 	}
 	compactDisabled := func() bool {
 		return chat.SessionID.Get() == "" ||
 			chat.Status.Get().State != runner.StateIdle ||
+			chat.BranchSwitching.Get() ||
 			composer.ConfigPending.Get() ||
 			composer.Submitting.Get()
 	}
@@ -90,7 +92,7 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 		return strings.TrimSpace(composer.Draft.Get()) == "" && len(composer.Attachments.Get()) == 0
 	}
 	sendDisabled := func() bool {
-		return composer.Submitting.Get() || composer.ConfigPending.Get() || payloadEmpty()
+		return composer.Submitting.Get() || composer.ConfigPending.Get() || chat.BranchSwitching.Get() || payloadEmpty()
 	}
 
 	ui.Column().
@@ -108,6 +110,28 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 			})
 
 			ui.Column().Style(theme.ComposerCard).Children(func() {
+				// Branch-edit mode banner when editing a historical user message.
+				ui.Show(func() bool { return chat.EditingBranch.Get() != nil }, func() {
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Padding(6, 10),
+						s.Radius(6),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Accent),
+						s.Background(s.Palette.Background),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(8),
+						s.Wrap(true),
+					).Children(func() {
+						ui.Text("正在从历史节点编辑新分支（提交将保留原分支）").Style(theme.Body, s.Grow(1), s.MinWidth(0))
+						ui.Checkbox(chat.EditWithSummary, "生成放弃分支摘要")
+						ui.Button("取消").
+							Disabled(chat.BranchSwitching.Get).
+							OnClick(chat.CancelEditFrom)
+					})
+				})
+
 				// Draft-mode target directory indicator (cold launch with no open session).
 				ui.Show(func() bool { return chat.SessionID.Get() == "" }, func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
@@ -242,7 +266,12 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 								ui.Text("压缩中…").Style(theme.Muted)
 							})
 						default:
-							ui.PrimaryButton("发送").
+							ui.PrimaryButton(func() string {
+								if chat.EditingBranch.Get() != nil {
+									return "发送新分支"
+								}
+								return "发送"
+							}).
 								Disabled(sendDisabled).
 								OnClick(composer.SubmitSend)
 						}

@@ -18,6 +18,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/agent"
+	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/timeline"
@@ -56,6 +57,22 @@ func (f *fakeRunner) OpenSession(_ context.Context, sid string, _ runner.OpenOpt
 
 func (f *fakeRunner) Snapshot(string) (*runner.SessionSnapshot, error) {
 	return nil, runner.ErrSessionNotOpen
+}
+
+func (f *fakeRunner) SwitchBranch(_ context.Context, sid, targetLeafID string, _ bool) (*runner.SessionSnapshot, error) {
+	return &runner.SessionSnapshot{SessionID: sid, LeafID: targetLeafID, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, nil
+}
+
+func (f *fakeRunner) EditFromEntry(context.Context, string, string, runner.SendRequest, bool) error {
+	return nil
+}
+
+func (f *fakeRunner) ForkSession(_ context.Context, sid, _ string, opts session.ForkOptions) (*session.Summary, error) {
+	return &session.Summary{ID: "forked-" + sid, Cwd: opts.Cwd, Title: opts.Title}, nil
+}
+
+func (f *fakeRunner) ExportSessionToFile(context.Context, string, string, session.ExportOptions) error {
+	return nil
 }
 
 func (f *fakeRunner) ReloadSession(ctx context.Context, sid string) (*runner.SessionSnapshot, error) {
@@ -184,7 +201,7 @@ func TestChatViewStreamingDoesNotRebuildRow(t *testing.T) {
 	var mountedRow *state.TimelineRow
 
 	tt := ui.NewTester(func() {
-		viewWithOptions(cs, nil, NewMarkdownOptions(), func(r *state.TimelineRow) {
+		viewWithOptions(cs, nil, NewMarkdownOptions(), nil, func(r *state.TimelineRow) {
 			if r.ID == "a1" {
 				mounts.Add(1)
 				mountedRow = r

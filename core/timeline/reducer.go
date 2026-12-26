@@ -17,6 +17,8 @@ type Reducer struct {
 	idIndex map[string]int
 	usage   UsageSnapshot
 	queue   QueueState
+	leafID  string
+	tree    TreeSnapshot
 
 	lastProvider             string
 	seq                      uint64
@@ -47,6 +49,8 @@ func (r *Reducer) Reset(s Snapshot) []Patch {
 	}
 	r.usage = cloned.Usage
 	r.queue = cloned.Queue
+	r.leafID = cloned.LeafID
+	r.tree = cloned.Tree
 	r.activeThinkingFallbackID = ""
 	r.activeAssistFallbackID = ""
 	r.activeCompactionNoticeID = ""
@@ -102,10 +106,109 @@ func (r *Reducer) Snapshot() Snapshot {
 
 func (r *Reducer) snapshotLocked() Snapshot {
 	return Snapshot{
-		Items: r.items,
-		Usage: r.usage,
-		Queue: r.queue,
+		Items:  r.items,
+		Usage:  r.usage,
+		Queue:  r.queue,
+		LeafID: r.leafID,
+		Tree:   r.tree,
 	}
+}
+
+// SyncEntryIDs binds persisted JSONL EntryID/ParentEntryID values from replayed
+// items onto the reducer's live items without replacing or reordering items.
+// It returns a map of timeline Item.ID -> EntryBinding for updated items.
+func (r *Reducer) SyncEntryIDs(replayed []Item, leafID string, tree TreeSnapshot) map[string]EntryBinding {
+	r.leafID = leafID
+	r.tree = CloneTreeSnapshot(tree)
+
+	bindings := make(map[string]EntryBinding, len(replayed))
+	// Index replayed tool calls by ToolCallID for exact matching.
+	toolByCallID := make(map[string]EntryBinding)
+	// Bucket remaining persisted items by matching key in chronological order.
+	replayedUsers := make([]EntryBinding, 0)
+	replayedAssists := make([]EntryBinding, 0)
+	replayedThinks := make([]EntryBinding, 0)
+	replayedCompactions := make([]EntryBinding, 0)
+	replayedSummaries := make([]EntryBinding, 0)
+
+	for _, it := range replayed {
+		if it.EntryID == "" {
+			continue
+		}
+		b := EntryBinding{EntryID: it.EntryID, ParentEntryID: it.ParentEntryID}
+		switch it.Kind {
+		case ItemToolCall:
+			if it.ToolCall != nil && it.ToolCall.ToolCallID != "" {
+				toolByCallID[it.ToolCall.ToolCallID] = b
+			}
+		case ItemUser:
+			replayedUsers = append(replayedUsers, b)
+		case ItemAssistant:
+			replayedAssists = append(replayedAssists, b)
+		case ItemThinking:
+			replayedThinks = append(replayedThinks, b)
+		case ItemNotice:
+			if it.Notice != nil {
+				switch it.Notice.Kind {
+				case NoticeCompaction:
+					replayedCompactions = append(replayedCompactions, b)
+				case NoticeBranchSummary:
+					replayedSummaries = append(replayedSummaries, b)
+				}
+			}
+		}
+	}
+
+	var uIdx, aIdx, tIdx, cIdx, sIdx int
+	for i := range r.items {
+		it := &r.items[i]
+		var (
+			b  EntryBinding
+			ok bool
+		)
+		switch it.Kind {
+		case ItemToolCall:
+			if it.ToolCall != nil && it.ToolCall.ToolCallID != "" {
+				b, ok = toolByCallID[it.ToolCall.ToolCallID]
+			}
+		case ItemUser:
+			if uIdx < len(replayedUsers) {
+				b, ok = replayedUsers[uIdx], true
+				uIdx++
+			}
+		case ItemAssistant:
+			if aIdx < len(replayedAssists) {
+				b, ok = replayedAssists[aIdx], true
+				aIdx++
+			}
+		case ItemThinking:
+			if tIdx < len(replayedThinks) {
+				b, ok = replayedThinks[tIdx], true
+				tIdx++
+			}
+		case ItemNotice:
+			if it.Notice != nil {
+				switch it.Notice.Kind {
+				case NoticeCompaction:
+					if cIdx < len(replayedCompactions) {
+						b, ok = replayedCompactions[cIdx], true
+						cIdx++
+					}
+				case NoticeBranchSummary:
+					if sIdx < len(replayedSummaries) {
+						b, ok = replayedSummaries[sIdx], true
+						sIdx++
+					}
+				}
+			}
+		}
+		if ok {
+			it.EntryID = b.EntryID
+			it.ParentEntryID = b.ParentEntryID
+			bindings[it.ID] = b
+		}
+	}
+	return bindings
 }
 
 // Apply consumes one agent.Event and returns the resulting incremental patches.

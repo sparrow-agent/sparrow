@@ -17,6 +17,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/agent"
 	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/timeline"
@@ -42,6 +43,18 @@ func (r *stubRunner) Snapshot(string) (*runner.SessionSnapshot, error) {
 }
 func (r *stubRunner) ReloadSession(_ context.Context, sid string) (*runner.SessionSnapshot, error) {
 	return &runner.SessionSnapshot{SessionID: sid, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, nil
+}
+func (r *stubRunner) SwitchBranch(_ context.Context, sid, targetLeafID string, _ bool) (*runner.SessionSnapshot, error) {
+	return &runner.SessionSnapshot{SessionID: sid, LeafID: targetLeafID, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, nil
+}
+func (r *stubRunner) EditFromEntry(context.Context, string, string, runner.SendRequest, bool) error {
+	return nil
+}
+func (r *stubRunner) ForkSession(_ context.Context, sid, _ string, opts session.ForkOptions) (*session.Summary, error) {
+	return &session.Summary{ID: "forked-" + sid, Cwd: opts.Cwd, Title: opts.Title}, nil
+}
+func (r *stubRunner) ExportSessionToFile(context.Context, string, string, session.ExportOptions) error {
+	return nil
 }
 func (r *stubRunner) ResolveApproval(string, string, agent.ApprovalDecision) error { return nil }
 func (r *stubRunner) Subscribe(string, func(runner.SessionEvent)) func()           { return func() {} }
@@ -420,5 +433,61 @@ func TestComposerColdLaunchControlsEnabledAndDirectSend(t *testing.T) {
 	}
 	if untracked := tt.Untracked(); len(untracked) != 0 {
 		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}
+
+func TestComposerBranchEditBannerAndCancel(t *testing.T) {
+	fr := &stubRunner{}
+	var cs *state.ComposerState
+	chat := state.NewChatState(fr, state.ChatStateOptions{
+		OnStartBranchEdit: func(target *state.BranchEditTarget) {
+			if target != nil {
+				cs.EnterBranchEdit(target.OriginalText)
+			}
+		},
+		OnCancelBranchEdit: func(restore bool) {
+			cs.ExitBranchEdit(restore)
+		},
+	})
+	defer chat.Dispose()
+
+	cat := config.NewCatalog([]config.ModelEntry{{ID: "gpt-5", Provider: "openai"}})
+	cs = state.NewComposerState(fr, chat, cat)
+	defer cs.Dispose()
+
+	tt := ui.NewTester(func() {
+		View(cs, chat)
+	}, 760, 280)
+
+	chat.ApplySnapshot(&runner.SessionSnapshot{
+		SessionID: "s-be",
+		LeafID:    "e-u1",
+		Status:    runner.SessionStatus{SessionID: "s-be", State: runner.StateIdle},
+		Timeline: timeline.Snapshot{
+			Items: []timeline.Item{{ID: "user:e-u1", EntryID: "e-u1", Kind: timeline.ItemUser, User: &timeline.UserItem{Text: "orig msg"}}},
+		},
+	})
+	cs.Draft.Set("my draft")
+	tt.Frame()
+
+	chat.StartEditFrom(chat.Items.Peek()[0])
+	tt.Frame()
+	if !tt.HasText("正在从历史节点编辑新分支（提交将保留原分支）") {
+		t.Fatal("expected branch edit banner visible")
+	}
+	if !tt.HasText("发送新分支") {
+		t.Fatal("expected send button renamed to '发送新分支'")
+	}
+	if cs.Draft.Peek() != "orig msg" {
+		t.Fatalf("expected draft populated with original message, got %q", cs.Draft.Peek())
+	}
+
+	tt.Click("取消")
+	tt.Frame()
+	if tt.HasText("正在从历史节点编辑新分支（提交将保留原分支）") {
+		t.Fatal("expected branch edit banner dismissed after cancel")
+	}
+	if cs.Draft.Peek() != "my draft" {
+		t.Fatalf("expected draft restored on cancel, got %q", cs.Draft.Peek())
 	}
 }

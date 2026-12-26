@@ -294,4 +294,19 @@ func TestForkToNewCwdPreservesHistory(t *testing.T) {
 	if len(tr.Entries) != 2 {
 		t.Fatalf("expected all 2 history entries copied to fork, got %d", len(tr.Entries))
 	}
+
+	forkedFromFirst, err := svc.ForkFromEntry(hdr.ID, "e1", dstDir, "ForkedFromE1")
+	if err != nil {
+		t.Fatalf("ForkFromEntry: %v", err)
+	}
+	tr1, err := store.Get(forkedFromFirst.ID)
+	if err != nil {
+		t.Fatalf("store.Get forkedFromFirst: %v", err)
+	}
+	if len(tr1.Entries) != 1 || tr1.Entries[0].ID != "e1" {
+		t.Fatalf("expected only entry e1 copied, got %+v", tr1.Entries)
+	}
+	if _, err := svc.ForkFromEntry(hdr.ID, "", dstDir, "Bad"); err == nil {
+		t.Fatal("expected error for empty fromEntryID")
+	}
 }

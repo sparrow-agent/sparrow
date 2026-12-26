@@ -2,8 +2,10 @@
 package chat
 
 import (
+	"fmt"
 	"strings"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -12,6 +14,12 @@ import (
 	"github.com/sparrow-agent/sparrow/app/theme"
 	"github.com/sparrow-agent/sparrow/core/timeline"
 )
+
+// Options configures optional host integrations for the chat view.
+type Options struct {
+	SaveFile        func(mygo.SaveDialogOptions) (string, error)
+	MarkdownOptions *markdown.Options
+}
 
 // NewMarkdownOptions returns the shared markdown.Options used for assistant
 // streaming replies, restricting external links to http, https, and mailto.
@@ -35,10 +43,16 @@ func NewMarkdownOptions() *markdown.Options {
 // View renders the main conversation view with header bar, external conflict
 // banner, virtualized timeline list, image preview dialog, and bottom composer slot.
 func View(chat *state.ChatState, composerSlot func()) {
-	viewWithOptions(chat, composerSlot, NewMarkdownOptions(), nil)
+	ViewWithOptions(chat, composerSlot, Options{})
 }
 
-func viewWithOptions(chat *state.ChatState, composerSlot func(), mdOpts *markdown.Options, onRowMount func(*state.TimelineRow)) {
+// ViewWithOptions renders the main conversation view with optional export save
+// dialog and markdown rendering hooks.
+func ViewWithOptions(chat *state.ChatState, composerSlot func(), opts Options) {
+	viewWithOptions(chat, composerSlot, opts.MarkdownOptions, opts.SaveFile, nil)
+}
+
+func viewWithOptions(chat *state.ChatState, composerSlot func(), mdOpts *markdown.Options, saveFile func(mygo.SaveDialogOptions) (string, error), onRowMount func(*state.TimelineRow)) {
 	c := ui.Current()
 	chat.Bind(c)
 	ui.OnCleanup(chat.Dispose)
@@ -48,6 +62,9 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), mdOpts *markdow
 	}
 
 	previewImg := ui.NewSignal[*state.DecodedImage](nil)
+	treeOpen := ui.NewSignal(false)
+	exportOpen := ui.NewSignal(false)
+
 	ui.DialogFor(previewImg, func(img *state.DecodedImage, panel ui.Element) {
 		panel.Style(s.Gap(12), s.Align(s.Center))
 		ui.Image(func() ui.ImageSource { return img.Source }).
@@ -56,6 +73,21 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), mdOpts *markdow
 			previewImg.Set(nil)
 		})
 	})
+	components.BranchTreeDialog(treeOpen, chat)
+	components.ExportDialog(exportOpen, chat, saveFile)
+
+	msgActions := components.MessageActions{
+		IsBusy: chat.IsSessionBusy,
+		OnFork: func(row *state.TimelineRow) {
+			chat.ForkFrom(row, "")
+		},
+		OnEditFrom: func(row *state.TimelineRow) {
+			chat.StartEditFrom(row)
+		},
+		OnSwitchBranch: func(leafID string) {
+			chat.SwitchBranch(leafID, chat.EditWithSummary.Peek())
+		},
+	}
 
 	var list *ui.ListElement[*state.TimelineRow, string]
 
@@ -112,6 +144,17 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), mdOpts *markdow
 				}, func() {
 					ui.Badge(func() string { return "Thinking: " + chat.Thinking.Get() })
 				})
+				ui.Button(func() string {
+					if n := chat.Tree.Get().LeafCount; n > 1 {
+						return fmt.Sprintf("分支树 (%d)", n)
+					}
+					return "分支树"
+				}).
+					Disabled(func() bool { return chat.SessionID.Get() == "" }).
+					OnClick(func() { treeOpen.Set(true) })
+				ui.Button("导出").
+					Disabled(func() bool { return chat.SessionID.Get() == "" || len(chat.Items.Get()) == 0 }).
+					OnClick(func() { exportOpen.Set(true) })
 			})
 		})
 
@@ -137,17 +180,17 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), mdOpts *markdow
 				case timeline.ItemUser:
 					components.UserBubble(row, func(img *state.DecodedImage) {
 						previewImg.Set(img)
-					})
+					}, msgActions)
 				case timeline.ItemThinking:
 					components.ThinkingBlock(row, toggleRow)
 				case timeline.ItemAssistant:
-					components.AssistantMarkdown(row, mdOpts)
+					components.AssistantMarkdown(row, mdOpts, msgActions)
 				case timeline.ItemToolCall:
 					components.ToolCallCard(row, toggleRow)
 				case timeline.ItemApproval:
 					components.ApprovalCard(row, chat.ResolveApproval)
 				case timeline.ItemNotice:
-					components.NoticeBanner(row, chat.ReloadCurrent)
+					components.NoticeBanner(row, chat.ReloadCurrent, toggleRow)
 				}
 			}).
 				FollowEnd().

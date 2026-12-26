@@ -51,9 +51,11 @@ func FromTranscript(tr *session.Transcript, res *session.BranchResolution) (Snap
 					}
 				}
 				items = append(items, Item{
-					ID:        "user:" + e.ID,
-					Kind:      ItemUser,
-					Timestamp: e.Timestamp,
+					ID:            "user:" + e.ID,
+					EntryID:       e.ID,
+					ParentEntryID: e.ParentID,
+					Kind:          ItemUser,
+					Timestamp:     e.Timestamp,
 					User: &UserItem{
 						Text:   textBuf.String(),
 						Images: images,
@@ -73,9 +75,11 @@ func FromTranscript(tr *session.Transcript, res *session.BranchResolution) (Snap
 							text = "[redacted thinking]"
 						}
 						items = append(items, Item{
-							ID:        fmt.Sprintf("thinking:%s:%d", e.ID, idx),
-							Kind:      ItemThinking,
-							Timestamp: e.Timestamp,
+							ID:            fmt.Sprintf("thinking:%s:%d", e.ID, idx),
+							EntryID:       e.ID,
+							ParentEntryID: e.ParentID,
+							Kind:          ItemThinking,
+							Timestamp:     e.Timestamp,
 							Thinking: &ThinkingItem{
 								Text:      text,
 								Streaming: false,
@@ -88,9 +92,11 @@ func FromTranscript(tr *session.Transcript, res *session.BranchResolution) (Snap
 							continue
 						}
 						items = append(items, Item{
-							ID:        fmt.Sprintf("assistant:%s:%d", e.ID, idx),
-							Kind:      ItemAssistant,
-							Timestamp: e.Timestamp,
+							ID:            fmt.Sprintf("assistant:%s:%d", e.ID, idx),
+							EntryID:       e.ID,
+							ParentEntryID: e.ParentID,
+							Kind:          ItemAssistant,
+							Timestamp:     e.Timestamp,
 							Assistant: &AssistantItem{
 								Text:      b.Text,
 								Streaming: false,
@@ -109,9 +115,11 @@ func FromTranscript(tr *session.Transcript, res *session.BranchResolution) (Snap
 							unmatched[callID] = stoppedAbnormal
 						}
 						items = append(items, Item{
-							ID:        itemID,
-							Kind:      ItemToolCall,
-							Timestamp: e.Timestamp,
+							ID:            itemID,
+							EntryID:       e.ID,
+							ParentEntryID: e.ParentID,
+							Kind:          ItemToolCall,
+							Timestamp:     e.Timestamp,
 							ToolCall: &ToolCallItem{
 								ToolCallID: callID,
 								ToolName:   b.Name,
@@ -177,9 +185,11 @@ func FromTranscript(tr *session.Transcript, res *session.BranchResolution) (Snap
 					toolIndex[msg.ToolCallID] = len(items)
 				}
 				items = append(items, Item{
-					ID:        itemID,
-					Kind:      ItemToolCall,
-					Timestamp: e.Timestamp,
+					ID:            itemID,
+					EntryID:       e.ID,
+					ParentEntryID: e.ParentID,
+					Kind:          ItemToolCall,
+					Timestamp:     e.Timestamp,
 					ToolCall: &ToolCallItem{
 						ToolCallID:  msg.ToolCallID,
 						ToolName:    msg.ToolName,
@@ -201,14 +211,35 @@ func FromTranscript(tr *session.Transcript, res *session.BranchResolution) (Snap
 				body = fmt.Sprintf("压缩前 %d tokens", e.Compaction.TokensBefore)
 			}
 			items = append(items, Item{
-				ID:        "notice:" + e.ID,
-				Kind:      ItemNotice,
-				Timestamp: e.Timestamp,
+				ID:            "notice:" + e.ID,
+				EntryID:       e.ID,
+				ParentEntryID: e.ParentID,
+				Kind:          ItemNotice,
+				Timestamp:     e.Timestamp,
 				Notice: &NoticeItem{
 					Level: NoticeInfo,
 					Kind:  NoticeCompaction,
 					Title: "历史上下文已压缩",
 					Body:  body,
+				},
+			})
+
+		case session.EntryTypeBranchSummary:
+			if e.BranchSummary == nil {
+				continue
+			}
+			items = append(items, Item{
+				ID:            "notice:" + e.ID,
+				EntryID:       e.ID,
+				ParentEntryID: e.ParentID,
+				Kind:          ItemNotice,
+				Timestamp:     e.Timestamp,
+				Notice: &NoticeItem{
+					Level:       NoticeInfo,
+					Kind:        NoticeBranchSummary,
+					Title:       "分支切换摘要",
+					Body:        e.BranchSummary.Summary,
+					FromEntryID: e.BranchSummary.FromID,
 				},
 			})
 
@@ -249,9 +280,15 @@ func FromTranscript(tr *session.Transcript, res *session.BranchResolution) (Snap
 	}
 
 	ComputeUsageRatios(&usage, lastProvider, lastAPI)
+	leafID := tr.LeafID
+	if res != nil && res.LeafID != "" {
+		leafID = res.LeafID
+	}
 	return Snapshot{
-		Items: items,
-		Usage: usage,
+		Items:  items,
+		Usage:  usage,
+		LeafID: leafID,
+		Tree:   BuildTree(tr, leafID),
 	}, nil
 }
 

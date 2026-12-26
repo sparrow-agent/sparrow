@@ -28,6 +28,10 @@ type ChatRunner interface {
 	OpenSession(ctx context.Context, sessionID string, opts runner.OpenOptions) (*runner.SessionSnapshot, error)
 	Snapshot(sessionID string) (*runner.SessionSnapshot, error)
 	ReloadSession(ctx context.Context, sessionID string) (*runner.SessionSnapshot, error)
+	SwitchBranch(ctx context.Context, sessionID, targetLeafID string, withSummary bool) (*runner.SessionSnapshot, error)
+	EditFromEntry(ctx context.Context, sessionID, userEntryID string, req runner.SendRequest, withSummary bool) error
+	ForkSession(ctx context.Context, sessionID, fromEntryID string, opts session.ForkOptions) (*session.Summary, error)
+	ExportSessionToFile(ctx context.Context, sessionID, outPath string, opts session.ExportOptions) error
 	ResolveApproval(sessionID, approvalID string, dec agent.ApprovalDecision) error
 	Subscribe(sessionID string, fn func(runner.SessionEvent)) func()
 	SubscribeSnapshot(sessionID string, fn func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error)
@@ -85,6 +89,9 @@ type TimelineRow struct {
 	ID   string
 	Kind timeline.ItemKind
 
+	EntryID *ui.Signal[string]
+	Branch  *ui.Signal[*timeline.BranchPoint]
+
 	Text     *ui.Signal[string]
 	Done     *ui.Signal[bool]
 	Expanded *ui.Signal[bool]
@@ -99,11 +106,14 @@ type TimelineRow struct {
 
 // ChatStateOptions configures ChatState behavior and callbacks.
 type ChatStateOptions struct {
-	CoalesceInterval time.Duration
-	OnMissingCwd     func(sessionID string, err *session.MissingCwdError)
-	OnSessionSynced  func(snap *runner.SessionSnapshot)
-	OnStatusSynced   func(status runner.SessionStatus)
-	OnSessionDeleted func(sessionID string)
+	CoalesceInterval   time.Duration
+	OnMissingCwd       func(sessionID string, err *session.MissingCwdError)
+	OnSessionSynced    func(snap *runner.SessionSnapshot)
+	OnStatusSynced     func(status runner.SessionStatus)
+	OnSessionDeleted   func(sessionID string)
+	OnSessionForked    func(summary *session.Summary)
+	OnStartBranchEdit  func(target *BranchEditTarget)
+	OnCancelBranchEdit func(restoreDraft bool)
 }
 
 type pendingItemOp struct {
@@ -118,6 +128,7 @@ type flushedBatch struct {
 	resetPatch  *timeline.Patch
 	order       []string
 	items       map[string]pendingItemOp
+	treeUpdate  *runner.TreeUpdate
 	hasUsage    bool
 	usage       timeline.UsageSnapshot
 	hasQueue    bool
@@ -165,17 +176,22 @@ func (g *gatedSub) cancel() {
 // ChatState bridges a single active runner session to MyGo reactive Signals
 // using c.Post and 16ms frame-level coalescing for high-frequency deltas.
 type ChatState struct {
-	SessionID   *ui.Signal[string]
-	Title       *ui.Signal[string]
-	Cwd         *ui.Signal[string]
-	Model       *ui.Signal[string]
-	Provider    *ui.Signal[string]
-	Thinking    *ui.Signal[string]
-	Status      *ui.Signal[runner.SessionStatus]
-	Usage       *ui.Signal[timeline.UsageSnapshot]
-	Queue       *ui.Signal[timeline.QueueState]
-	ConflictMsg *ui.Signal[string]
-	Items       *ui.Signal[[]*TimelineRow]
+	SessionID       *ui.Signal[string]
+	Title           *ui.Signal[string]
+	Cwd             *ui.Signal[string]
+	Model           *ui.Signal[string]
+	Provider        *ui.Signal[string]
+	Thinking        *ui.Signal[string]
+	Status          *ui.Signal[runner.SessionStatus]
+	Usage           *ui.Signal[timeline.UsageSnapshot]
+	Queue           *ui.Signal[timeline.QueueState]
+	ConflictMsg     *ui.Signal[string]
+	Items           *ui.Signal[[]*TimelineRow]
+	CurrentLeafID   *ui.Signal[string]
+	Tree            *ui.Signal[timeline.TreeSnapshot]
+	BranchSwitching *ui.Signal[bool]
+	EditingBranch   *ui.Signal[*BranchEditTarget]
+	EditWithSummary *ui.Signal[bool]
 
 	runner    ChatRunner
 	opts      ChatStateOptions
@@ -211,6 +227,7 @@ type ChatState struct {
 	flushTimer         flushTimer
 	pendingReset       *runner.SessionSnapshot
 	pendingResetPatch  *timeline.Patch
+	pendingTreeUpdate  *runner.TreeUpdate
 	pendingOrder       []string
 	pendingItems       map[string]pendingItemOp
 	hasUsage           bool
@@ -244,6 +261,11 @@ func NewChatState(r ChatRunner, opts ChatStateOptions) *ChatState {
 		Queue:            ui.NewSignal(timeline.QueueState{}),
 		ConflictMsg:      ui.NewSignal(""),
 		Items:            ui.NewSignalFunc([]*TimelineRow(nil), nil),
+		CurrentLeafID:    ui.NewSignal(""),
+		Tree:             ui.NewSignalFunc(timeline.TreeSnapshot{}, nil),
+		BranchSwitching:  ui.NewSignal(false),
+		EditingBranch:    ui.NewSignal[*BranchEditTarget](nil),
+		EditWithSummary:  ui.NewSignal(false),
 		runner:           r,
 		opts:             opts,
 		afterFunc:        func(d time.Duration, fn func()) flushTimer { return time.AfterFunc(d, fn) },
@@ -824,6 +846,32 @@ func (s *ChatState) mergeEventLocked(ev runner.SessionEvent) bool {
 	}
 
 	switch ev.Kind {
+	case runner.SessionEventTreeUpdated:
+		if ev.Tree != nil {
+			if s.pendingTreeUpdate == nil {
+				cp := *ev.Tree
+				cp.Tree = timeline.CloneTreeSnapshot(ev.Tree.Tree)
+				if len(ev.Tree.EntryByID) > 0 {
+					cp.EntryByID = make(map[string]timeline.EntryBinding, len(ev.Tree.EntryByID))
+					for k, v := range ev.Tree.EntryByID {
+						cp.EntryByID[k] = v
+					}
+				}
+				s.pendingTreeUpdate = &cp
+			} else {
+				s.pendingTreeUpdate.LeafID = ev.Tree.LeafID
+				s.pendingTreeUpdate.Tree = timeline.CloneTreeSnapshot(ev.Tree.Tree)
+				if len(ev.Tree.EntryByID) > 0 {
+					if s.pendingTreeUpdate.EntryByID == nil {
+						s.pendingTreeUpdate.EntryByID = make(map[string]timeline.EntryBinding, len(ev.Tree.EntryByID))
+					}
+					for k, v := range ev.Tree.EntryByID {
+						s.pendingTreeUpdate.EntryByID[k] = v
+					}
+				}
+			}
+			return true
+		}
 	case runner.SessionEventConflict:
 		s.hasConflict = true
 		s.latestConflict = ev.Message
@@ -941,6 +989,7 @@ func (s *ChatState) flush(gen uint64) {
 		resetPatch:  s.pendingResetPatch,
 		order:       s.pendingOrder,
 		items:       s.pendingItems,
+		treeUpdate:  s.pendingTreeUpdate,
 		hasUsage:    s.hasUsage,
 		usage:       s.latestUsage,
 		hasQueue:    s.hasQueue,
@@ -956,6 +1005,7 @@ func (s *ChatState) flush(gen uint64) {
 	s.pendingDeleted = false
 	s.pendingReset = nil
 	s.pendingResetPatch = nil
+	s.pendingTreeUpdate = nil
 	s.pendingOrder = nil
 	s.pendingItems = make(map[string]pendingItemOp)
 	s.hasUsage = false
@@ -1051,6 +1101,9 @@ func (s *ChatState) flush(gen uint64) {
 	if batch.hasConflict {
 		s.ConflictMsg.Set(batch.conflict)
 	}
+	if batch.treeUpdate != nil {
+		s.applyTreeUpdateUI(batch.treeUpdate)
+	}
 }
 
 func (s *ChatState) clearSessionUI() {
@@ -1064,6 +1117,15 @@ func (s *ChatState) clearSessionUI() {
 	s.Usage.Set(timeline.UsageSnapshot{})
 	s.Queue.Set(timeline.QueueState{})
 	s.ConflictMsg.Set("")
+	s.CurrentLeafID.Set("")
+	s.Tree.Set(timeline.TreeSnapshot{})
+	s.BranchSwitching.Set(false)
+	if s.EditingBranch.Peek() != nil {
+		s.EditingBranch.Set(nil)
+		if s.opts.OnCancelBranchEdit != nil {
+			s.opts.OnCancelBranchEdit(false)
+		}
+	}
 	clear(s.rowIndex)
 	s.Items.Set(nil)
 }
@@ -1085,6 +1147,23 @@ func (s *ChatState) applySnapshotUI(gen uint64, snap *runner.SessionSnapshot) {
 	s.Status.Set(snap.Status)
 	s.Usage.Set(snap.Timeline.Usage)
 	s.Queue.Set(snap.Timeline.Queue)
+	leafID := snap.LeafID
+	if leafID == "" {
+		leafID = snap.Timeline.LeafID
+	}
+	tree := snap.Tree
+	if tree.CurrentLeafID == "" && len(tree.Nodes) == 0 && len(snap.Timeline.Tree.Nodes) > 0 {
+		tree = snap.Timeline.Tree
+	}
+	s.CurrentLeafID.Set(leafID)
+	s.Tree.Set(timeline.CloneTreeSnapshot(tree))
+	s.BranchSwitching.Set(false)
+	if s.EditingBranch.Peek() != nil {
+		s.EditingBranch.Set(nil)
+		if s.opts.OnCancelBranchEdit != nil {
+			s.opts.OnCancelBranchEdit(false)
+		}
+	}
 	if snap.Status.HasConflict {
 		if s.ConflictMsg.Peek() == "" {
 			s.ConflictMsg.Set("会话在外部被修改，请重新加载以同步最新内容。")
@@ -1093,6 +1172,7 @@ func (s *ChatState) applySnapshotUI(gen uint64, snap *runner.SessionSnapshot) {
 		s.ConflictMsg.Set("")
 	}
 	s.resetTimelineUI(gen, snap.Timeline.Items)
+	s.syncBranchesUI(tree)
 	if s.opts.OnSessionSynced != nil {
 		s.opts.OnSessionSynced(snap)
 	}
@@ -1113,6 +1193,8 @@ func (s *ChatState) newRow(gen uint64, item timeline.Item) *TimelineRow {
 	row := &TimelineRow{
 		ID:       item.ID,
 		Kind:     item.Kind,
+		EntryID:  ui.NewSignal(item.EntryID),
+		Branch:   ui.NewSignal[*timeline.BranchPoint](nil),
 		Text:     ui.NewSignal(""),
 		Done:     ui.NewSignal(true),
 		Expanded: ui.NewSignal(s.expandedCache[item.ID]),
@@ -1132,6 +1214,9 @@ func (s *ChatState) updateRow(gen uint64, row *TimelineRow, item timeline.Item) 
 }
 
 func (s *ChatState) populateRow(gen uint64, row *TimelineRow, item timeline.Item, isUpdate bool) {
+	if item.EntryID != "" && row.EntryID.Peek() != item.EntryID {
+		row.EntryID.Set(item.EntryID)
+	}
 	switch item.Kind {
 	case timeline.ItemUser:
 		if item.User == nil {
@@ -1287,6 +1372,7 @@ func (s *ChatState) hasPendingLocked() bool {
 	return s.pendingDeleted ||
 		s.pendingReset != nil ||
 		s.pendingResetPatch != nil ||
+		s.pendingTreeUpdate != nil ||
 		len(s.pendingOrder) > 0 ||
 		s.hasUsage ||
 		s.hasQueue ||
@@ -1306,6 +1392,7 @@ func (s *ChatState) clearPendingLocked() {
 	s.pendingDeleted = false
 	s.pendingReset = nil
 	s.pendingResetPatch = nil
+	s.pendingTreeUpdate = nil
 	s.pendingOrder = nil
 	clear(s.pendingItems)
 	s.hasUsage = false

@@ -187,25 +187,16 @@ func CheckCwd(sessionID, dir string) error {
 	return nil
 }
 
-// ForkToNewCwd forks sessionID from its active leaf into targetCwd and
+// ForkFromEntry forks sessionID starting at fromEntryID into targetCwd and
 // registers targetCwd in the project list.
-func (s *Service) ForkToNewCwd(sessionID, targetCwd, title string) (*session.Summary, error) {
+func (s *Service) ForkFromEntry(sessionID, fromEntryID, targetCwd, title string) (*session.Summary, error) {
+	if strings.TrimSpace(fromEntryID) == "" {
+		return nil, fmt.Errorf("projects: fromEntryID must not be empty")
+	}
 	if err := CheckCwd(sessionID, targetCwd); err != nil {
 		return nil, err
 	}
 	cleanedCwd := filepath.Clean(strings.TrimSpace(targetCwd))
-
-	// Store.Fork copies zero entries when fromEntryID is empty, so resolve the
-	// source session's latest leaf ID first to preserve full history.
-	tr, err := s.store.Get(sessionID)
-	if err != nil {
-		return nil, err
-	}
-	fromEntryID := tr.LeafID
-	if fromEntryID == "" && len(tr.Entries) > 0 {
-		fromEntryID = tr.Entries[len(tr.Entries)-1].ID
-	}
-
 	summary, err := s.store.Fork(sessionID, fromEntryID, session.ForkOptions{
 		Cwd:   cleanedCwd,
 		Title: title,
@@ -217,6 +208,25 @@ func (s *Service) ForkToNewCwd(sessionID, targetCwd, title string) (*session.Sum
 		return summary, err
 	}
 	return summary, nil
+}
+
+// ForkToNewCwd forks sessionID from its active leaf into targetCwd and
+// registers targetCwd in the project list.
+func (s *Service) ForkToNewCwd(sessionID, targetCwd, title string) (*session.Summary, error) {
+	if err := CheckCwd(sessionID, targetCwd); err != nil {
+		return nil, err
+	}
+	// Store.Fork copies zero entries when fromEntryID is empty, so resolve the
+	// source session's latest leaf ID first to preserve full history.
+	tr, err := s.store.Get(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	fromEntryID := tr.LeafID
+	if fromEntryID == "" && len(tr.Entries) > 0 {
+		fromEntryID = tr.Entries[len(tr.Entries)-1].ID
+	}
+	return s.ForkFromEntry(sessionID, fromEntryID, targetCwd, title)
 }
 
 // Search performs a case-insensitive filter across project names, paths, and
