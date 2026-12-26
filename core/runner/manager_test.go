@@ -1705,3 +1705,81 @@ func TestCreateSessionPreservesProvider(t *testing.T) {
 		t.Fatalf("expected provider=openrouter model=%q, got provider=%q", snap.Model, snap.Provider)
 	}
 }
+
+func TestUpdateCatalogConcurrentRace(t *testing.T) {
+	store := session.NewMemoryStore()
+	trustMgr := trust.NewMemoryManager()
+	projDir := t.TempDir()
+	m, err := NewManager(Options{
+		SessionStore: store,
+		Catalog:      config.NewCatalog(nil),
+		TrustManager: trustMgr,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	var seq atomic.Int64
+	m.newHandleFunc = func(opts ...agent.Option) (sessionHandle, error) {
+		id := fmt.Sprintf("s-cat-%d", seq.Add(1))
+		if _, err := store.Create(session.Header{
+			Version:       session.SchemaVersion,
+			ID:            id,
+			Cwd:           projDir,
+			Model:         "demo-model",
+			Provider:      "openai",
+			ThinkingLevel: "medium",
+			CreatedAt:     time.Now().UTC(),
+			UpdatedAt:     time.Now().UTC(),
+		}); err != nil {
+			return nil, err
+		}
+		return newFakeSession(id, projDir, "demo-model", "openai", "medium", store, trustMgr, nil), nil
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = m.Close(ctx)
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+
+	go func() {
+		defer wg.Done()
+		for i := range 30 {
+			cat := config.NewCatalog([]config.ModelEntry{
+				{
+					ID:            "demo-model",
+					Provider:      "openai",
+					ContextWindow: config.IntVal(100000 + i*1000),
+					ImageLimits:   &config.ImageInputLimits{MaxWidthPx: 1024 + i},
+				},
+			})
+			m.UpdateCatalog(cat)
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for range 30 {
+			_ = m.lookupContextWindow("openai", "demo-model")
+			_ = m.lookupImageLimits("openai", "demo-model")
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for range 10 {
+			if _, err := m.CreateSession(context.Background(), CreateOptions{
+				Cwd:      projDir,
+				Model:    "demo-model",
+				Provider: "openai",
+			}); err != nil {
+				t.Errorf("CreateSession: %v", err)
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+}

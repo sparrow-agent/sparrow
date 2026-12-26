@@ -2,12 +2,15 @@ package state
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/settings"
 )
 
 // AppRunner aggregates the runner methods consumed across Sidebar, Chat, and Composer.
@@ -19,33 +22,53 @@ type AppRunner interface {
 
 var _ AppRunner = (*runner.SessionManager)(nil)
 
-// AppStore wires together SidebarState, ChatState, and ComposerState for the
-// desktop shell window.
+// AppStore wires together SidebarState, ChatState, ComposerState, and SettingsState
+// for the desktop shell window.
 type AppStore struct {
-	Runner   AppRunner
-	Projects SidebarProjects
-	Catalog  *config.Catalog
-	Sidebar  *SidebarState
-	Chat     *ChatState
-	Composer *ComposerState
+	Runner     AppRunner
+	Projects   SidebarProjects
+	Catalog    *config.Catalog
+	Sidebar    *SidebarState
+	Chat       *ChatState
+	Composer   *ComposerState
+	Settings   *SettingsState
+	ActivePane *ui.Signal[string]
+
+	settingsSvc   SettingsService
+	unsubSettings func()
+	mu            sync.Mutex
+	ctx           *ui.Context
+	disposed      atomic.Bool
 
 	prevSessionID string
+	lastConfigRev uint64
 }
 
 // NewAppStore constructs and cross-wires the application-level reactive stores
 // using catalog defaults.
 func NewAppStore(r AppRunner, proj SidebarProjects, catalog *config.Catalog) *AppStore {
-	return NewAppStoreWithConfig(r, proj, config.Config{}, catalog)
+	return NewAppStoreWithSettings(r, proj, config.Config{}, catalog, nil)
 }
 
 // NewAppStoreWithConfig constructs and cross-wires the application-level
 // reactive stores, restricting the model picker to appCfg.Models (matching
 // CLI /model) and seeding defaults from appCfg when configured.
 func NewAppStoreWithConfig(r AppRunner, proj SidebarProjects, appCfg config.Config, catalog *config.Catalog) *AppStore {
+	return NewAppStoreWithSettings(r, proj, appCfg, catalog, nil)
+}
+
+// NewAppStoreWithSettings constructs and cross-wires all application-level
+// stores, subscribing to settingsSvc (when non-nil) for live config hot-reload.
+func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Config, catalog *config.Catalog, settingsSvc SettingsService) *AppStore {
 	app := &AppStore{
-		Runner:   r,
-		Projects: proj,
-		Catalog:  catalog,
+		Runner:      r,
+		Projects:    proj,
+		Catalog:     catalog,
+		ActivePane:  ui.NewSignal("chat"),
+		settingsSvc: settingsSvc,
+	}
+	if settingsSvc != nil {
+		app.Settings = NewSettingsState(settingsSvc)
 	}
 
 	onSessionDeleted := func(sessionID string) {
@@ -83,6 +106,7 @@ func NewAppStoreWithConfig(r AppRunner, proj SidebarProjects, appCfg config.Conf
 				return
 			}
 			app.Sidebar.Refresh()
+			app.ShowChat()
 			app.Chat.OpenAndBind(summary.ID, runner.OpenOptions{})
 		},
 		OnStartBranchEdit: func(target *BranchEditTarget) {
@@ -103,9 +127,11 @@ func NewAppStoreWithConfig(r AppRunner, proj SidebarProjects, appCfg config.Conf
 			app.Chat.CancelPendingOpen()
 		},
 		OnOpenSession: func(id string, opts runner.OpenOptions) {
+			app.ShowChat()
 			app.Chat.OpenAndBind(id, opts)
 		},
 		OnSessionCreated: func(snap *runner.SessionSnapshot) {
+			app.ShowChat()
 			app.Chat.BindExisting(snap)
 			app.Composer.FocusInput()
 		},
@@ -139,26 +165,106 @@ func NewAppStoreWithConfig(r AppRunner, proj SidebarProjects, appCfg config.Conf
 			if !app.Sidebar.IsLatestNavigation(navGen) {
 				return
 			}
+			app.ShowChat()
 			app.Chat.BindExisting(snap)
 			app.Composer.FocusInput()
 		},
 	})
 
+	if settingsSvc != nil {
+		app.unsubSettings = settingsSvc.Subscribe(func(ev settings.ChangeEvent) {
+			app.handleSettingsChange(ev)
+		})
+	}
+
 	return app
+}
+
+func (a *AppStore) handleSettingsChange(ev settings.ChangeEvent) {
+	if a.disposed.Load() {
+		return
+	}
+	a.mu.Lock()
+	c := a.ctx
+	a.mu.Unlock()
+	if c == nil {
+		return
+	}
+	c.Post(func() {
+		if a.disposed.Load() {
+			return
+		}
+		if ev.Snapshot.Revision > 0 && ev.Snapshot.Revision < a.lastConfigRev {
+			return
+		}
+		if ev.Snapshot.Revision > a.lastConfigRev {
+			a.lastConfigRev = ev.Snapshot.Revision
+		}
+		a.Catalog = ev.Snapshot.Catalog
+		a.Composer.ReloadConfig(ev.Snapshot.Config, ev.Snapshot.Catalog)
+		if a.Settings != nil {
+			a.Settings.ApplyExternalSnapshot(ev.Snapshot)
+		}
+	})
+}
+
+// OpenSettings switches the main workspace pane to the Settings center without
+// disposing the active ChatState, and triggers an async refresh.
+func (a *AppStore) OpenSettings() {
+	if a.disposed.Load() {
+		return
+	}
+	a.ActivePane.Set("settings")
+	if a.Settings == nil {
+		return
+	}
+	cwd := a.Chat.Cwd.Peek()
+	if cwd == "" {
+		cwd = a.Composer.DraftCwd.Peek()
+	}
+	a.Settings.RefreshAll(cwd)
+}
+
+// ShowChat switches the main workspace pane back to the active conversation view.
+func (a *AppStore) ShowChat() {
+	if a.disposed.Load() {
+		return
+	}
+	a.ActivePane.Set("chat")
 }
 
 // Bind attaches the UI context to all sub-stores.
 func (a *AppStore) Bind(c *ui.Context) {
-	if c == nil {
+	if c == nil || a.disposed.Load() {
 		return
 	}
+	a.mu.Lock()
+	a.ctx = c
+	a.mu.Unlock()
 	a.Chat.Bind(c)
 	a.Composer.Bind(c)
 	a.Sidebar.Bind(c)
+	if a.Settings != nil {
+		a.Settings.Bind(c)
+	}
 }
 
-// Dispose tears down all sub-stores idempotently.
+// Dispose tears down all sub-stores and subscriptions idempotently.
 func (a *AppStore) Dispose() {
+	if !a.disposed.CompareAndSwap(false, true) {
+		return
+	}
+	a.mu.Lock()
+	unsub := a.unsubSettings
+	a.unsubSettings = nil
+	a.ctx = nil
+	a.mu.Unlock()
+	if unsub != nil {
+		unsub()
+	}
+	if a.Settings != nil {
+		a.Settings.Dispose()
+	}
 	a.Composer.Dispose()
 	a.Sidebar.Dispose()
 	a.Chat.Dispose()

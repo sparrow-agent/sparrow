@@ -14,6 +14,7 @@ import (
 	"github.com/sparrow-agent/sparrow/app/views/shell"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/settings"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 )
 
@@ -35,23 +36,37 @@ func main() {
 	if err != nil {
 		log.Printf("config load warning: %v", err)
 	}
-	catalog := config.NewCatalog(loaded.Config.Models)
-
+	credMgr := config.NewCredentialManager(config.DefaultCredentialsPath())
 	trustMgr, err := trust.NewManager(trust.DefaultPath())
 	if err != nil {
 		log.Fatal(err)
 	}
+
+	settingsSvc, err := settings.NewService(settings.Options{
+		ConfigStore: cfgStore,
+		Credentials: credMgr,
+		TrustMgr:    trustMgr,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	catalog := settingsSvc.Catalog()
 
 	// 3. Initialize core/runner and core/projects.
 	mgr, err := runner.NewManager(runner.Options{
 		SessionStore: sessionStore,
 		ConfigStore:  cfgStore,
 		Catalog:      catalog,
+		Credentials:  credMgr,
 		TrustManager: trustMgr,
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
+	unsubCatalog := settingsSvc.Subscribe(func(ev settings.ChangeEvent) {
+		mgr.UpdateCatalogAtRevision(ev.Snapshot.Catalog, ev.Snapshot.Revision)
+	})
+	defer unsubCatalog()
 
 	registryPath := ""
 	if cfgPath != "" {
@@ -69,7 +84,7 @@ func main() {
 			Title:   "Sparrow",
 			Width:   1280,
 			Height:  800,
-			Content: ui.View(shell.View(func() *mygo.Window { return win }, mgr, projSvc, loaded.Config, catalog, envRes)),
+			Content: ui.View(shell.View(func() *mygo.Window { return win }, mgr, projSvc, loaded.Config, catalog, settingsSvc, envRes)),
 		})
 	})
 

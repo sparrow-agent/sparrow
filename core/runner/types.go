@@ -163,6 +163,7 @@ type Options struct {
 	SessionStore session.Store
 	ConfigStore  *config.Store
 	Catalog      *config.Catalog
+	Credentials  *config.CredentialManager
 	TrustManager *trust.Manager
 	IdleTTL      time.Duration
 	ReapInterval time.Duration

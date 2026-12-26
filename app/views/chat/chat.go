@@ -17,8 +17,9 @@ import (
 
 // Options configures optional host integrations for the chat view.
 type Options struct {
-	SaveFile        func(mygo.SaveDialogOptions) (string, error)
-	MarkdownOptions *markdown.Options
+	SaveFile           func(mygo.SaveDialogOptions) (string, error)
+	MarkdownOptions    *markdown.Options
+	KeepAliveOnUnmount bool
 }
 
 // NewMarkdownOptions returns the shared markdown.Options used for assistant
@@ -49,13 +50,15 @@ func View(chat *state.ChatState, composerSlot func()) {
 // ViewWithOptions renders the main conversation view with optional export save
 // dialog and markdown rendering hooks.
 func ViewWithOptions(chat *state.ChatState, composerSlot func(), opts Options) {
-	viewWithOptions(chat, composerSlot, opts.MarkdownOptions, opts.SaveFile, nil)
+	viewWithOptions(chat, composerSlot, opts.MarkdownOptions, opts.SaveFile, opts.KeepAliveOnUnmount, nil)
 }
 
-func viewWithOptions(chat *state.ChatState, composerSlot func(), mdOpts *markdown.Options, saveFile func(mygo.SaveDialogOptions) (string, error), onRowMount func(*state.TimelineRow)) {
+func viewWithOptions(chat *state.ChatState, composerSlot func(), mdOpts *markdown.Options, saveFile func(mygo.SaveDialogOptions) (string, error), keepAlive bool, onRowMount func(*state.TimelineRow)) {
 	c := ui.Current()
 	chat.Bind(c)
-	ui.OnCleanup(chat.Dispose)
+	if !keepAlive {
+		ui.OnCleanup(chat.Dispose)
+	}
 
 	if mdOpts == nil {
 		mdOpts = NewMarkdownOptions()

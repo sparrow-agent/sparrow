@@ -25,6 +25,10 @@ type Options struct {
 	PickDirectory func(title string) (string, error)
 	// OnOpenDiagnostics opens the Stage 0 environment diagnostics dialog.
 	OnOpenDiagnostics func()
+	// OnOpenSettings switches the main workspace pane to the Settings center.
+	OnOpenSettings func()
+	// SettingsActive reports whether the Settings pane is currently visible.
+	SettingsActive func() bool
 	// ApplyTheme applies the chosen theme mode. When nil, theme.Apply is used.
 	ApplyTheme func(mode theme.Mode, modeSig *ui.Signal[theme.Mode])
 	// Now overrides time.Now for deterministic relative-time rendering in tests.
@@ -263,10 +267,24 @@ func View(sidebar *state.SidebarState, getWin func() *mygo.Window, opts Options)
 						})).
 						OnClick(func() { applyTheme(theme.ModeSystem, mode) })
 				})
-				ui.Button("环境诊断").OnClick(func() {
-					if opts.OnOpenDiagnostics != nil {
-						opts.OnOpenDiagnostics()
-					}
+				ui.Row().Style(s.Gap(4), s.NoShrink(true)).Children(func() {
+					ui.Button("设置").
+						Style(s.Dynamic(func() s.Attr {
+							if opts.SettingsActive != nil && opts.SettingsActive() {
+								return s.Background(s.Palette.Selection)
+							}
+							return s.Of()
+						})).
+						OnClick(func() {
+							if opts.OnOpenSettings != nil {
+								opts.OnOpenSettings()
+							}
+						})
+					ui.Button("环境诊断").OnClick(func() {
+						if opts.OnOpenDiagnostics != nil {
+							opts.OnOpenDiagnostics()
+						}
+					})
 				})
 			})
 		})
