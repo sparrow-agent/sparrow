@@ -28,6 +28,7 @@ type Options struct {
 // ConfigSnapshot is a sanitized snapshot of persisted config, diagnostics, and
 // the rebuilt model catalog. Config.APIKey is always cleared before returning.
 type ConfigSnapshot struct {
+	Revision        uint64              `json:"revision,omitempty"`
 	Config          config.Config       `json:"config"`
 	Diagnostics     []config.Diagnostic `json:"diagnostics,omitempty"`
 	Catalog         *config.Catalog     `json:"-"`

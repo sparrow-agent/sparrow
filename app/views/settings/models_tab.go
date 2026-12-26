@@ -108,6 +108,9 @@ func renderModelsTab(st *state.SettingsState) {
 					ui.Field("Badge", func() {
 						ui.SelectNamed(draft.Badge, badgeOptions, badgeDisplayName)
 					})
+					ui.Field("Tags", func() {
+						ui.TextInput(draft.Tags).Placeholder("逗号分隔，如 vision, local").Style(s.Width(s.Fill))
+					})
 				})
 
 				ui.Collapsible("高级参数", draft.AdvancedOpen, func() {
@@ -181,6 +184,13 @@ func renderModelsTab(st *state.SettingsState) {
 				Disabled(st.Saving.Get).
 				OnClick(st.SaveModelDraft)
 		})
+	})
+
+	// Ensure Escape or backdrop dismissal cancels and invalidates in-flight discovery.
+	ui.Watch(st.DiscoverOpen.Get, func(open, prev bool) {
+		if prev && !open {
+			st.CloseDiscoverDialog()
+		}
 	})
 
 	// Discover Models Modal

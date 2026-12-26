@@ -183,4 +183,295 @@ func TestAppStoreHotReloadUpdatesComposerWithoutInterruptingSession(t *testing.T
 	if got := app.Composer.SelectedModel.Peek(); got != "Model A" {
 		t.Fatalf("active session model must stay Model A, got %q", got)
 	}
+
+	// Out-of-order lower revision must NOT regress Composer or SettingsState.
+	app.handleSettingsChange(coresettings.ChangeEvent{
+		Snapshot: coresettings.ConfigSnapshot{
+			Revision: 1,
+			Config: config.Config{
+				Model:    "stale-model",
+				Provider: "openai",
+				Models:   []config.ModelEntry{{ID: "stale-model", Provider: "openai", Label: "Stale"}},
+			},
+			Catalog: config.NewCatalog([]config.ModelEntry{{ID: "stale-model", Provider: "openai", Label: "Stale"}}),
+		},
+	})
+	tt.Frame()
+	if app.Composer.AvailableModels.Peek()[0].ID == "stale-model" {
+		t.Fatalf("out-of-order lower revision regressed Composer.AvailableModels")
+	}
+}
+
+type hookSettingsService struct {
+	SettingsService
+	listExtFn  func(activeCwd string) (coresettings.ExtensionsSnapshot, error)
+	setTrustFn func(dir string, dec trust.Decision) error
+	forgetFn   func(dir string) error
+	discoverFn func(ctx context.Context, req config.DiscoverRequest) ([]config.ModelEntry, error)
+}
+
+func (h *hookSettingsService) ListExtensions(cwd string) (coresettings.ExtensionsSnapshot, error) {
+	if h.listExtFn != nil {
+		return h.listExtFn(cwd)
+	}
+	return h.SettingsService.ListExtensions(cwd)
+}
+
+func (h *hookSettingsService) SetDirectoryTrust(dir string, dec trust.Decision) error {
+	if h.setTrustFn != nil {
+		return h.setTrustFn(dir, dec)
+	}
+	return h.SettingsService.SetDirectoryTrust(dir, dec)
+}
+
+func (h *hookSettingsService) ForgetDirectoryTrust(dir string) error {
+	if h.forgetFn != nil {
+		return h.forgetFn(dir)
+	}
+	return h.SettingsService.ForgetDirectoryTrust(dir)
+}
+
+func (h *hookSettingsService) DiscoverModels(ctx context.Context, req config.DiscoverRequest) ([]config.ModelEntry, error) {
+	if h.discoverFn != nil {
+		return h.discoverFn(ctx, req)
+	}
+	return h.SettingsService.DiscoverModels(ctx, req)
+}
+
+func TestRefreshAllStaleSnapshotDoesNotOverwriteSave(t *testing.T) {
+	svc, _, _, _ := newTestSettingsService(t, config.Config{
+		Model:         "model-a",
+		Provider:      "openai",
+		ThinkingLevel: "low",
+		Models:        []config.ModelEntry{{ID: "model-a", Provider: "openai", Label: "Model A"}},
+	}, "")
+
+	extEntered := make(chan struct{})
+	releaseExt := make(chan struct{})
+	var blockOnce bool
+	wrapped := &hookSettingsService{
+		SettingsService: svc,
+		listExtFn: func(cwd string) (coresettings.ExtensionsSnapshot, error) {
+			if !blockOnce {
+				blockOnce = true
+				close(extEntered)
+				<-releaseExt
+			}
+			return svc.ListExtensions(cwd)
+		},
+	}
+
+	st := NewSettingsState(wrapped)
+	tt := ui.NewTester(func() {
+		st.Bind(ui.Current())
+		ui.OnCleanup(st.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	st.RefreshAll("")
+	<-extEntered
+
+	// User saves B while RefreshAll is blocked after loading A.
+	st.DefaultModel.Set("model-b")
+	st.DefaultThinking.Set("high")
+	st.SaveDefaults()
+	waitFor(t, tt, time.Second, func() bool {
+		return !st.Saving.Peek() && st.ConfigSnap.Peek().Config.Model == "model-b"
+	}, "save model-b applied")
+
+	// Release slow RefreshAll; it must clear Loading but NOT revert model-b to model-a.
+	close(releaseExt)
+	waitFor(t, tt, time.Second, func() bool {
+		return !st.Loading.Peek()
+	}, "RefreshAll finished")
+	if got := st.DefaultModel.Peek(); got != "model-b" {
+		t.Fatalf("stale RefreshAll reverted DefaultModel to %q, want model-b", got)
+	}
+	if got := st.DefaultThinking.Peek(); got != "high" {
+		t.Fatalf("stale RefreshAll reverted DefaultThinking to %q, want high", got)
+	}
+}
+
+func TestTrustRevocationSerializedNeverOverwritten(t *testing.T) {
+	projDir := t.TempDir()
+	svc, _, _, trustMgr := newTestSettingsService(t, config.Config{}, projDir)
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var callIdx int
+	wrapped := &hookSettingsService{
+		SettingsService: svc,
+		setTrustFn: func(dir string, dec trust.Decision) error {
+			callIdx++
+			if callIdx == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			}
+			return svc.SetDirectoryTrust(dir, dec)
+		},
+	}
+
+	st := NewSettingsState(wrapped)
+	tt := ui.NewTester(func() {
+		st.Bind(ui.Current())
+		ui.OnCleanup(st.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	// Grant trust (blocks inside first write), then immediately revoke trust.
+	st.SetDirectoryTrust(projDir, trust.Trusted)
+	<-firstEntered
+	st.SetDirectoryTrust(projDir, trust.Untrusted)
+	close(releaseFirst)
+
+	waitFor(t, tt, time.Second, func() bool {
+		return !st.TrustPending.Peek()[projDir] && len(st.TrustedDirs.Peek()) == 1
+	}, "serialized trust queue drained")
+	if trustMgr.IsTrusted(projDir) {
+		t.Fatalf("expected directory to end up untrusted after rapid revoke")
+	}
+	if st.TrustedDirs.Peek()[0].Decision != trust.Untrusted {
+		t.Fatalf("expected UI TrustedDirs decision Untrusted, got %v", st.TrustedDirs.Peek()[0].Decision)
+	}
+}
+
+func TestDiscoverLateCallbackDoesNotClobberNewRequest(t *testing.T) {
+	svc, _, _, _ := newTestSettingsService(t, config.Config{}, "")
+
+	aEntered := make(chan struct{})
+	releaseA := make(chan struct{})
+	bEntered := make(chan struct{})
+	releaseB := make(chan struct{})
+	var reqIdx int
+	wrapped := &hookSettingsService{
+		SettingsService: svc,
+		discoverFn: func(ctx context.Context, req config.DiscoverRequest) ([]config.ModelEntry, error) {
+			reqIdx++
+			if reqIdx == 1 {
+				close(aEntered)
+				<-releaseA
+				return []config.ModelEntry{{ID: "stale-from-A", Provider: "openrouter"}}, nil
+			}
+			close(bEntered)
+			<-releaseB
+			return []config.ModelEntry{{ID: "fresh-from-B", Provider: "ollama"}}, nil
+		},
+	}
+
+	st := NewSettingsState(wrapped)
+	tt := ui.NewTester(func() {
+		st.Bind(ui.Current())
+		ui.OnCleanup(st.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	st.OpenDiscoverDialog()
+	st.RunDiscoverModels()
+	<-aEntered
+
+	st.CloseDiscoverDialog()
+	st.OpenDiscoverDialog()
+	st.RunDiscoverModels()
+	<-bEntered
+
+	// Release A while B is still in flight.
+	close(releaseA)
+	time.Sleep(30 * time.Millisecond)
+	tt.Frame()
+	if !st.Discovering.Peek() {
+		t.Fatalf("late callback from A cleared Discovering while B is still active")
+	}
+	if len(st.Discovered.Peek()) != 0 {
+		t.Fatalf("late callback from A polluted Discovered: %+v", st.Discovered.Peek())
+	}
+
+	close(releaseB)
+	waitFor(t, tt, time.Second, func() bool {
+		return !st.Discovering.Peek() && len(st.Discovered.Peek()) == 1
+	}, "discovery B completed")
+	if got := st.Discovered.Peek()[0].ID; got != "fresh-from-B" {
+		t.Fatalf("expected fresh-from-B, got %q", got)
+	}
+}
+
+func TestModelDraftPreservesTagsOnEdit(t *testing.T) {
+	initial := config.Config{
+		Models: []config.ModelEntry{
+			{
+				ID:       "qwen-vl",
+				Provider: "ollama",
+				Label:    "Qwen VL",
+				Tags:     []string{"vision", "local"},
+			},
+		},
+	}
+	svc, store, _, _ := newTestSettingsService(t, initial, "")
+	st := NewSettingsState(svc)
+	tt := ui.NewTester(func() {
+		st.Bind(ui.Current())
+		ui.OnCleanup(st.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	// Save unchanged round-trip.
+	st.OpenEditModelDialog(initial.Models[0])
+	st.SaveModelDraft()
+	waitFor(t, tt, time.Second, func() bool { return st.EditingModel.Peek() == nil && !st.Saving.Peek() }, "unchanged save done")
+
+	loaded, _ := store.Load()
+	if got := loaded.Config.Models[0].Tags; len(got) != 2 || got[0] != "vision" || got[1] != "local" {
+		t.Fatalf("tags lost on unchanged save: %v", got)
+	}
+
+	// Edit only Label and save again.
+	st.OpenEditModelDialog(loaded.Config.Models[0])
+	st.EditingModel.Peek().Label.Set("Qwen VL Renamed")
+	st.SaveModelDraft()
+	waitFor(t, tt, time.Second, func() bool { return st.EditingModel.Peek() == nil && !st.Saving.Peek() }, "label rename save done")
+
+	loaded2, _ := store.Load()
+	if loaded2.Config.Models[0].Label != "Qwen VL Renamed" {
+		t.Fatalf("expected label updated, got %q", loaded2.Config.Models[0].Label)
+	}
+	if got := loaded2.Config.Models[0].Tags; len(got) != 2 || got[0] != "vision" || got[1] != "local" {
+		t.Fatalf("tags lost on label rename save: %v", got)
+	}
+}
+
+func TestSettingsStateBindProviderCredential(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	svc, _, creds, _ := newTestSettingsService(t, config.Config{}, "")
+	st := NewSettingsState(svc)
+	tt := ui.NewTester(func() {
+		st.Bind(ui.Current())
+		ui.OnCleanup(st.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	st.OpenBindProviderCredentialDialog("openai")
+	draft := st.CredModal.Peek()
+	draft.SecretInput.Set("sk-bound-secret-5678")
+	st.SaveCredential()
+	if draft.SecretInput.Peek() != "" {
+		t.Fatalf("expected SecretInput wiped immediately")
+	}
+	waitFor(t, tt, time.Second, func() bool {
+		return !st.Saving.Peek() && st.CredModal.Peek() == nil
+	}, "bind credential save done")
+
+	var found bool
+	for _, p := range st.CredOverview.Peek().Providers {
+		if p.Provider == "openai" {
+			found = true
+			if !p.Configured || p.Source != config.SourceFile {
+				t.Fatalf("expected openai Configured=true from file, got %+v", p)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("openai not found in CredOverview.Providers")
+	}
+	if got, _, err := creds.Resolve(context.Background(), "openai"); err != nil || got != "sk-bound-secret-5678" {
+		t.Fatalf("Resolve bound credential failed: got=%q err=%v", got, err)
+	}
 }

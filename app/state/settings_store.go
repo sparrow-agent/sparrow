@@ -36,6 +36,7 @@ type SettingsService interface {
 	SetCredential(name, value string) error
 	DeleteCredential(name string) error
 	ClearInlineAPIKey() (settings.ConfigSnapshot, error)
+	BindProviderCredential(provider, credName string) (settings.ConfigSnapshot, bool, error)
 	ListTrustedDirs() []trust.Entry
 	SetDirectoryTrust(dir string, dec trust.Decision) error
 	ForgetDirectoryTrust(dir string) error
@@ -63,6 +64,7 @@ type ModelDraft struct {
 	IsEdit       bool
 	OrigProvider string
 	OrigID       string
+	baseEntry    config.ModelEntry
 
 	ID            *ui.Signal[string]
 	Label         *ui.Signal[string]
@@ -74,6 +76,7 @@ type ModelDraft struct {
 	ContextWindow *ui.Signal[string]
 	Rank          *ui.Signal[string]
 	Badge         *ui.Signal[string]
+	Tags          *ui.Signal[string]
 
 	// Collapsible advanced parameters.
 	AdvancedOpen         *ui.Signal[bool]
@@ -93,12 +96,20 @@ type ModelDraft struct {
 // CredentialDraft holds signals for the add/update credential dialog.
 // SecretInput is strictly wiped on save, cancel, close, and Dispose.
 type CredentialDraft struct {
-	Name        *ui.Signal[string]
-	IsEdit      bool
-	Mode        *ui.Signal[CredInputMode]
-	SecretInput *ui.Signal[string]
-	MaskSecret  *ui.Signal[bool]
-	ErrorMsg    *ui.Signal[string]
+	Name         *ui.Signal[string]
+	BindProvider string
+	IsEdit       bool
+	Mode         *ui.Signal[CredInputMode]
+	SecretInput  *ui.Signal[string]
+	MaskSecret   *ui.Signal[bool]
+	ErrorMsg     *ui.Signal[string]
+}
+
+type trustOp struct {
+	dir       string
+	dec       trust.Decision
+	forget    bool
+	activeCwd string
 }
 
 // TemplatePreview holds the lazily loaded body of a prompt template.
@@ -143,7 +154,8 @@ type SettingsState struct {
 	CredModal    *ui.Signal[*CredentialDraft]
 
 	// Tab 3: Directory Trust.
-	TrustedDirs *ui.Signal[[]trust.Entry]
+	TrustedDirs  *ui.Signal[[]trust.Entry]
+	TrustPending *ui.Signal[map[string]bool]
 
 	// Tab 4: Extensions.
 	Extensions       *ui.Signal[settings.ExtensionsSnapshot]
@@ -160,14 +172,28 @@ type SettingsState struct {
 	baseCancel context.CancelFunc
 	disposed   atomic.Bool
 
-	mu              sync.Mutex
-	ctx             *ui.Context
-	refreshGen      atomic.Uint64
-	extGen          atomic.Uint64
-	skillGen        atomic.Uint64
-	tplGen          atomic.Uint64
-	discoverCancel  context.CancelFunc
-	probeCancelByID map[string]context.CancelFunc
+	mu                sync.Mutex
+	ctx               *ui.Context
+	refreshGen        atomic.Uint64
+	configEpoch       atomic.Uint64
+	credEpoch         atomic.Uint64
+	trustEpoch        atomic.Uint64
+	extEpoch          atomic.Uint64
+	skillGen          atomic.Uint64
+	tplGen            atomic.Uint64
+	discoverGen       atomic.Uint64
+	discoverCancelGen uint64
+	discoverCancel    context.CancelFunc
+	probeCancelByID   map[string]context.CancelFunc
+
+	// UI-thread only monotonic revision guard for ConfigSnapshot.
+	lastConfigRev uint64
+
+	// Serialized FIFO trust mutation queue (prevents revoke being overwritten by earlier grant).
+	trustMu          sync.Mutex
+	trustRunning     bool
+	trustQ           []trustOp
+	trustPendingCnts map[string]int
 }
 
 // NewSettingsState creates a SettingsState backed by svc.
@@ -233,6 +259,7 @@ func NewSettingsState(svc SettingsService) *SettingsState {
 		CredOverview:        ui.NewSignalFunc(settings.CredentialOverview{}, nil),
 		CredModal:           ui.NewSignal[*CredentialDraft](nil),
 		TrustedDirs:         ui.NewSignalFunc([]trust.Entry(nil), nil),
+		TrustPending:        ui.NewSignalFunc(map[string]bool(nil), nil),
 		Extensions:          ui.NewSignalFunc(settings.ExtensionsSnapshot{}, nil),
 		ExtSubTab:           ui.NewSignal(0),
 		SelectedSkill:       ui.NewSignal[*config.SkillDetail](nil),
@@ -245,6 +272,7 @@ func NewSettingsState(svc SettingsService) *SettingsState {
 		baseCtx:             baseCtx,
 		baseCancel:          baseCancel,
 		probeCancelByID:     make(map[string]context.CancelFunc),
+		trustPendingCnts:    make(map[string]int),
 	}
 }
 
@@ -286,6 +314,10 @@ func (s *SettingsState) RefreshAll(activeCwd string) {
 	trimmedCwd := strings.TrimSpace(activeCwd)
 	s.ActiveCwd.Set(trimmedCwd)
 	gen := s.refreshGen.Add(1)
+	startCfg := s.configEpoch.Load()
+	startCred := s.credEpoch.Load()
+	startTrust := s.trustEpoch.Load()
+	startExt := s.extEpoch.Load()
 	s.Loading.Set(true)
 	s.ErrorMsg.Set("")
 
@@ -296,28 +328,35 @@ func (s *SettingsState) RefreshAll(activeCwd string) {
 		extSnap, extErr := s.svc.ListExtensions(trimmedCwd)
 
 		s.postUI(func() {
-			if s.refreshGen.Load() != gen {
-				return
+			if s.refreshGen.Load() == gen {
+				s.Loading.Set(false)
 			}
-			s.Loading.Set(false)
 			var errs []string
 			if cfgErr != nil {
-				errs = append(errs, "读取配置失败："+cfgErr.Error())
-			} else {
+				if s.configEpoch.Load() == startCfg {
+					errs = append(errs, "读取配置失败："+cfgErr.Error())
+				}
+			} else if s.configEpoch.Load() == startCfg && (cfgSnap.Revision == 0 || cfgSnap.Revision >= s.lastConfigRev) {
 				s.applyConfigSnapshot(cfgSnap)
 			}
 			if credErr != nil {
-				errs = append(errs, "读取凭证状态失败："+credErr.Error())
-			} else {
+				if s.credEpoch.Load() == startCred {
+					errs = append(errs, "读取凭证状态失败："+credErr.Error())
+				}
+			} else if s.credEpoch.Load() == startCred {
 				s.CredOverview.Set(credOv)
 			}
-			s.TrustedDirs.Set(dirs)
+			if s.trustEpoch.Load() == startTrust {
+				s.TrustedDirs.Set(dirs)
+			}
 			if extErr != nil {
-				errs = append(errs, "扫描扩展资源失败："+extErr.Error())
-			} else {
+				if s.extEpoch.Load() == startExt {
+					errs = append(errs, "扫描扩展资源失败："+extErr.Error())
+				}
+			} else if s.extEpoch.Load() == startExt {
 				s.Extensions.Set(extSnap)
 			}
-			if len(errs) > 0 {
+			if len(errs) > 0 && s.refreshGen.Load() == gen {
 				s.ErrorMsg.Set(strings.Join(errs, "；"))
 			}
 		})
@@ -330,10 +369,17 @@ func (s *SettingsState) ApplyExternalSnapshot(snap settings.ConfigSnapshot) {
 	if s.disposed.Load() {
 		return
 	}
+	if snap.Revision > 0 && snap.Revision < s.lastConfigRev {
+		return
+	}
+	s.configEpoch.Add(1)
 	s.applyConfigSnapshot(snap)
 }
 
 func (s *SettingsState) applyConfigSnapshot(snap settings.ConfigSnapshot) {
+	if snap.Revision > s.lastConfigRev {
+		s.lastConfigRev = snap.Revision
+	}
 	s.ConfigSnap.Set(snap)
 	s.Models.Set(slices.Clone(snap.Config.Models))
 	s.Diagnostics.Set(slices.Clone(snap.Diagnostics))
@@ -444,6 +490,7 @@ func (s *SettingsState) SaveModelDraft() {
 				s.ErrorMsg.Set(msg)
 				return
 			}
+			s.configEpoch.Add(1)
 			s.applyConfigSnapshot(snap)
 			s.EditingModel.Set(nil)
 			s.setNotice("已保存模型：" + entry.ID)
@@ -459,10 +506,12 @@ func (s *SettingsState) OpenDiscoverDialog() {
 
 // CloseDiscoverDialog closes the discovery dialog and cancels any in-flight request.
 func (s *SettingsState) CloseDiscoverDialog() {
+	s.discoverGen.Add(1)
 	s.mu.Lock()
 	if s.discoverCancel != nil {
 		s.discoverCancel()
 		s.discoverCancel = nil
+		s.discoverCancelGen = 0
 	}
 	s.mu.Unlock()
 	s.Discovering.Set(false)
@@ -498,12 +547,14 @@ func (s *SettingsState) RunDiscoverModels() {
 		Protocol:   strings.TrimSpace(s.DiscoverProtocol.Peek()),
 		Credential: strings.TrimSpace(s.DiscoverCredential.Peek()),
 	}
+	gen := s.discoverGen.Add(1)
 	ctx, cancel := context.WithTimeout(s.baseCtx, discoverTimeout)
 	s.mu.Lock()
 	if s.discoverCancel != nil {
 		s.discoverCancel()
 	}
 	s.discoverCancel = cancel
+	s.discoverCancelGen = gen
 	s.mu.Unlock()
 
 	s.Discovering.Set(true)
@@ -515,8 +566,14 @@ func (s *SettingsState) RunDiscoverModels() {
 		defer cancel()
 		found, err := s.svc.DiscoverModels(ctx, req)
 		s.postUI(func() {
+			if s.discoverGen.Load() != gen {
+				return
+			}
 			s.mu.Lock()
-			s.discoverCancel = nil
+			if s.discoverCancelGen == gen {
+				s.discoverCancel = nil
+				s.discoverCancelGen = 0
+			}
 			s.mu.Unlock()
 			s.Discovering.Set(false)
 			if err != nil {
@@ -584,6 +641,7 @@ func (s *SettingsState) ImportSelectedModels() {
 				s.DiscoverError.Set("导入失败：" + err.Error())
 				return
 			}
+			s.configEpoch.Add(1)
 			s.applyConfigSnapshot(snap)
 			s.CloseDiscoverDialog()
 			s.setNotice(fmt.Sprintf("已导入 %d 个模型", len(chosen)))
@@ -601,6 +659,23 @@ func (s *SettingsState) OpenAddCredentialDialog(name string, isEdit bool) {
 		SecretInput: ui.NewSignal(""),
 		MaskSecret:  ui.NewSignal(true),
 		ErrorMsg:    ui.NewSignal(""),
+	}
+	s.CredModal.Set(draft)
+}
+
+// OpenBindProviderCredentialDialog opens the credential modal configured to
+// create a named credential and explicitly bind it to provider.
+func (s *SettingsState) OpenBindProviderCredentialDialog(provider string) {
+	s.wipeCredentialDraft(s.CredModal.Peek())
+	prov := strings.TrimSpace(provider)
+	draft := &CredentialDraft{
+		Name:         ui.NewSignal(prov),
+		BindProvider: prov,
+		IsEdit:       false,
+		Mode:         ui.NewSignal(CredModeLiteral),
+		SecretInput:  ui.NewSignal(""),
+		MaskSecret:   ui.NewSignal(true),
+		ErrorMsg:     ui.NewSignal(""),
 	}
 	s.CredModal.Set(draft)
 }
@@ -655,6 +730,7 @@ func (s *SettingsState) SaveCredential() {
 	}
 
 	// Wipe UI memory signal immediately before launching background save.
+	bindProvider := strings.TrimSpace(draft.BindProvider)
 	draft.SecretInput.Set("")
 	draft.ErrorMsg.Set("")
 	s.Saving.Set(true)
@@ -662,9 +738,17 @@ func (s *SettingsState) SaveCredential() {
 
 	go func() {
 		err := s.svc.SetCredential(name, stored)
-		var ov settings.CredentialOverview
-		var ovErr error
+		var (
+			snap    settings.ConfigSnapshot
+			bound   bool
+			bindErr error
+			ov      settings.CredentialOverview
+			ovErr   error
+		)
 		if err == nil {
+			if bindProvider != "" {
+				snap, bound, bindErr = s.svc.BindProviderCredential(bindProvider, name)
+			}
 			ov, ovErr = s.svc.CredentialOverview()
 		}
 		s.postUI(func() {
@@ -678,11 +762,25 @@ func (s *SettingsState) SaveCredential() {
 				s.ErrorMsg.Set(msg)
 				return
 			}
+			s.credEpoch.Add(1)
+			if bindProvider != "" && bindErr == nil {
+				s.configEpoch.Add(1)
+				s.applyConfigSnapshot(snap)
+			}
 			s.CredModal.Set(nil)
 			if ovErr == nil {
 				s.CredOverview.Set(ov)
 			}
-			s.setNotice("已保存凭证：" + name)
+			switch {
+			case bindProvider != "" && bindErr != nil:
+				s.ErrorMsg.Set("凭证已保存，但绑定 Provider 失败：" + bindErr.Error())
+			case bindProvider != "" && bound:
+				s.setNotice("已保存并绑定 Provider " + bindProvider + " 凭证：" + name)
+			case bindProvider != "" && !bound:
+				s.setNotice("已保存命名凭证 " + name + "；当前默认 Provider 为其他服务商，请在模型配置中将 Credential 设为 " + name + " 完成绑定")
+			default:
+				s.setNotice("已保存凭证：" + name)
+			}
 		})
 	}()
 }
@@ -707,6 +805,7 @@ func (s *SettingsState) DeleteCredential(name string) {
 				s.ErrorMsg.Set("删除凭证失败：" + err.Error())
 				return
 			}
+			s.credEpoch.Add(1)
 			if ovErr == nil {
 				s.CredOverview.Set(ov)
 			}
@@ -735,6 +834,8 @@ func (s *SettingsState) ClearInlineAPIKey() {
 				s.ErrorMsg.Set("移除内联 api_key 失败：" + err.Error())
 				return
 			}
+			s.configEpoch.Add(1)
+			s.credEpoch.Add(1)
 			s.applyConfigSnapshot(snap)
 			if ovErr == nil {
 				s.CredOverview.Set(ov)
@@ -744,61 +845,110 @@ func (s *SettingsState) ClearInlineAPIKey() {
 	}()
 }
 
-// SetDirectoryTrust updates the trust decision for dir and refreshes both the
-// trust table and extensions snapshot (since project scanning depends on trust).
+// SetDirectoryTrust enqueues a serialized trust update for dir so rapid
+// grant-then-revoke actions cannot persist out of order.
 func (s *SettingsState) SetDirectoryTrust(dir string, dec trust.Decision) {
-	if s.disposed.Load() || s.svc == nil {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" || s.disposed.Load() || s.svc == nil {
 		return
 	}
-	cwd := s.ActiveCwd.Peek()
-	extGen := s.extGen.Add(1)
-	go func() {
-		err := s.svc.SetDirectoryTrust(dir, dec)
-		dirs := s.svc.ListTrustedDirs()
-		var extSnap settings.ExtensionsSnapshot
-		var extErr error
-		if err == nil {
-			extSnap, extErr = s.svc.ListExtensions(cwd)
-		}
-		s.postUI(func() {
-			if err != nil {
-				s.ErrorMsg.Set("更新目录信任失败：" + err.Error())
-				return
-			}
-			s.TrustedDirs.Set(dirs)
-			if extErr == nil && s.extGen.Load() == extGen {
-				s.Extensions.Set(extSnap)
-			}
-		})
-	}()
+	s.enqueueTrustOp(trustOp{
+		dir:       trimmed,
+		dec:       dec,
+		activeCwd: s.ActiveCwd.Peek(),
+	})
 }
 
-// ForgetDirectoryTrust removes a directory trust record and refreshes extensions.
+// ForgetDirectoryTrust enqueues a serialized trust removal for dir.
 func (s *SettingsState) ForgetDirectoryTrust(dir string) {
-	if s.disposed.Load() || s.svc == nil {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" || s.disposed.Load() || s.svc == nil {
 		return
 	}
-	cwd := s.ActiveCwd.Peek()
-	extGen := s.extGen.Add(1)
-	go func() {
-		err := s.svc.ForgetDirectoryTrust(dir)
-		dirs := s.svc.ListTrustedDirs()
-		var extSnap settings.ExtensionsSnapshot
-		var extErr error
-		if err == nil {
-			extSnap, extErr = s.svc.ListExtensions(cwd)
+	s.enqueueTrustOp(trustOp{
+		dir:       trimmed,
+		forget:    true,
+		activeCwd: s.ActiveCwd.Peek(),
+	})
+}
+
+func (s *SettingsState) enqueueTrustOp(op trustOp) {
+	s.trustEpoch.Add(1)
+	s.extEpoch.Add(1)
+
+	s.trustMu.Lock()
+	s.trustPendingCnts[op.dir]++
+	snapshot := make(map[string]bool, len(s.trustPendingCnts))
+	for k, v := range s.trustPendingCnts {
+		if v > 0 {
+			snapshot[k] = true
 		}
-		s.postUI(func() {
-			if err != nil {
-				s.ErrorMsg.Set("移除目录信任失败：" + err.Error())
-				return
+	}
+	s.trustQ = append(s.trustQ, op)
+	shouldStart := !s.trustRunning
+	if shouldStart {
+		s.trustRunning = true
+	}
+	s.trustMu.Unlock()
+
+	s.TrustPending.Set(snapshot)
+	if shouldStart {
+		go s.drainTrustQueue()
+	}
+}
+
+func (s *SettingsState) drainTrustQueue() {
+	for {
+		s.trustMu.Lock()
+		if len(s.trustQ) == 0 || s.disposed.Load() {
+			s.trustQ = nil
+			s.trustRunning = false
+			s.trustMu.Unlock()
+			return
+		}
+		op := s.trustQ[0]
+		s.trustQ = s.trustQ[1:]
+		s.trustMu.Unlock()
+
+		var err error
+		if op.forget {
+			err = s.svc.ForgetDirectoryTrust(op.dir)
+		} else {
+			err = s.svc.SetDirectoryTrust(op.dir, op.dec)
+		}
+		dirs := s.svc.ListTrustedDirs()
+		extEpoch := s.extEpoch.Add(1)
+		extSnap, extErr := s.svc.ListExtensions(op.activeCwd)
+
+		s.trustMu.Lock()
+		s.trustPendingCnts[op.dir]--
+		if s.trustPendingCnts[op.dir] <= 0 {
+			delete(s.trustPendingCnts, op.dir)
+		}
+		pendingSnap := make(map[string]bool, len(s.trustPendingCnts))
+		for k, v := range s.trustPendingCnts {
+			if v > 0 {
+				pendingSnap[k] = true
 			}
+		}
+		s.trustMu.Unlock()
+
+		s.postUI(func() {
+			s.trustEpoch.Add(1)
+			s.TrustPending.Set(pendingSnap)
 			s.TrustedDirs.Set(dirs)
-			if extErr == nil && s.extGen.Load() == extGen {
+			if err != nil {
+				if op.forget {
+					s.ErrorMsg.Set("移除目录信任失败：" + err.Error())
+				} else {
+					s.ErrorMsg.Set("更新目录信任失败：" + err.Error())
+				}
+			}
+			if extErr == nil && s.extEpoch.Load() == extEpoch {
 				s.Extensions.Set(extSnap)
 			}
 		})
-	}()
+	}
 }
 
 // RefreshExtensions rescans skills, templates, and plugins for activeCwd.
@@ -808,11 +958,11 @@ func (s *SettingsState) RefreshExtensions(activeCwd string) {
 	}
 	cwd := strings.TrimSpace(activeCwd)
 	s.ActiveCwd.Set(cwd)
-	gen := s.extGen.Add(1)
+	gen := s.extEpoch.Add(1)
 	go func() {
 		extSnap, err := s.svc.ListExtensions(cwd)
 		s.postUI(func() {
-			if s.extGen.Load() != gen {
+			if s.extEpoch.Load() != gen {
 				return
 			}
 			if err != nil {
@@ -880,7 +1030,7 @@ func (s *SettingsState) SetPluginEnabled(plugin config.PluginSummary, enabled bo
 		target = strings.TrimSpace(plugin.Path)
 	}
 	cwd := s.ActiveCwd.Peek()
-	extGen := s.extGen.Add(1)
+	extGen := s.extEpoch.Add(1)
 	s.Saving.Set(true)
 	s.ErrorMsg.Set("")
 	go func() {
@@ -896,8 +1046,9 @@ func (s *SettingsState) SetPluginEnabled(plugin config.PluginSummary, enabled bo
 				s.ErrorMsg.Set("更新插件状态失败：" + err.Error())
 				return
 			}
+			s.configEpoch.Add(1)
 			s.applyConfigSnapshot(snap)
-			if extErr == nil && s.extGen.Load() == extGen {
+			if extErr == nil && s.extEpoch.Load() == extGen {
 				s.Extensions.Set(extSnap)
 			}
 		})
@@ -961,6 +1112,7 @@ func (s *SettingsState) runConfigSave(okMsg string, fn func() (settings.ConfigSn
 				s.ErrorMsg.Set("保存失败：" + err.Error())
 				return
 			}
+			s.configEpoch.Add(1)
 			s.applyConfigSnapshot(snap)
 			if okMsg != "" {
 				s.setNotice(okMsg)
@@ -1033,6 +1185,7 @@ func newModelDraft(isEdit bool, entry config.ModelEntry) *ModelDraft {
 		IsEdit:               isEdit,
 		OrigProvider:         strings.TrimSpace(entry.Provider),
 		OrigID:               strings.TrimSpace(entry.ID),
+		baseEntry:            cloneDraftModelEntry(entry),
 		ID:                   ui.NewSignal(entry.ID),
 		Label:                ui.NewSignal(entry.Label),
 		Provider:             ui.NewSignal(entry.Provider),
@@ -1043,6 +1196,7 @@ func newModelDraft(isEdit bool, entry config.ModelEntry) *ModelDraft {
 		ContextWindow:        ui.NewSignal(entry.ContextWindow.String()),
 		Rank:                 ui.NewSignal(rankStr),
 		Badge:                ui.NewSignal(entry.Badge),
+		Tags:                 ui.NewSignal(strings.Join(entry.Tags, ", ")),
 		AdvancedOpen:         ui.NewSignal(false),
 		SamplingLevel:        ui.NewSignal("medium"),
 		SamplingTemp:         ui.NewSignal(""),
@@ -1120,16 +1274,17 @@ func (d *ModelDraft) ToModelEntry() (config.ModelEntry, error) {
 	if id == "" {
 		return config.ModelEntry{}, fmt.Errorf("模型 ID 不能为空")
 	}
-	entry := config.ModelEntry{
-		ID:            id,
-		Label:         strings.TrimSpace(d.Label.Peek()),
-		Provider:      strings.TrimSpace(d.Provider.Peek()),
-		Protocol:      strings.TrimSpace(d.Protocol.Peek()),
-		BaseURL:       strings.TrimSpace(d.BaseURL.Peek()),
-		Credential:    strings.TrimSpace(d.Credential.Peek()),
-		ThinkingLevel: strings.TrimSpace(d.ThinkingLevel.Peek()),
-		Badge:         strings.TrimSpace(d.Badge.Peek()),
-	}
+	entry := cloneDraftModelEntry(d.baseEntry)
+	entry.ID = id
+	entry.Label = strings.TrimSpace(d.Label.Peek())
+	entry.Provider = strings.TrimSpace(d.Provider.Peek())
+	entry.Protocol = strings.TrimSpace(d.Protocol.Peek())
+	entry.BaseURL = strings.TrimSpace(d.BaseURL.Peek())
+	entry.Credential = strings.TrimSpace(d.Credential.Peek())
+	entry.ThinkingLevel = strings.TrimSpace(d.ThinkingLevel.Peek())
+	entry.Badge = strings.TrimSpace(d.Badge.Peek())
+	entry.Tags = parseTagsInput(d.Tags.Peek())
+	entry.Rank = 0
 	if rankStr := strings.TrimSpace(d.Rank.Peek()); rankStr != "" {
 		r, err := strconv.Atoi(rankStr)
 		if err != nil {
@@ -1137,6 +1292,7 @@ func (d *ModelDraft) ToModelEntry() (config.ModelEntry, error) {
 		}
 		entry.Rank = r
 	}
+	entry.ContextWindow = config.IntOrString{}
 	if cwStr := strings.TrimSpace(d.ContextWindow.Peek()); cwStr != "" {
 		cw, err := parseIntOrString(cwStr)
 		if err != nil {
@@ -1144,9 +1300,11 @@ func (d *ModelDraft) ToModelEntry() (config.ModelEntry, error) {
 		}
 		entry.ContextWindow = cw
 	}
+	entry.SamplingParamsByThinkingLevel = nil
 	if sm := d.SamplingMap.Peek(); len(sm) > 0 {
 		entry.SamplingParamsByThinkingLevel = maps.Clone(sm)
 	}
+	entry.Compaction = nil
 	compMax := strings.TrimSpace(d.CompactionMaxContext.Peek())
 	compRes := strings.TrimSpace(d.CompactionReserved.Peek())
 	if compMax != "" || compRes != "" {
@@ -1167,6 +1325,7 @@ func (d *ModelDraft) ToModelEntry() (config.ModelEntry, error) {
 		}
 		entry.Compaction = cb
 	}
+	entry.ImageLimits = nil
 	imgW := strings.TrimSpace(d.ImageMaxWidth.Peek())
 	imgH := strings.TrimSpace(d.ImageMaxHeight.Peek())
 	imgB := strings.TrimSpace(d.ImageMaxBytes.Peek())
@@ -1196,6 +1355,49 @@ func (d *ModelDraft) ToModelEntry() (config.ModelEntry, error) {
 		entry.ImageLimits = il
 	}
 	return entry, nil
+}
+
+func cloneDraftModelEntry(m config.ModelEntry) config.ModelEntry {
+	cp := m
+	cp.Tags = slices.Clone(m.Tags)
+	if m.SamplingParamsByThinkingLevel != nil {
+		cp.SamplingParamsByThinkingLevel = make(map[string]config.SamplingParams, len(m.SamplingParamsByThinkingLevel))
+		for k, v := range m.SamplingParamsByThinkingLevel {
+			var sp config.SamplingParams
+			if v.Temperature != nil {
+				t := *v.Temperature
+				sp.Temperature = &t
+			}
+			if v.TopP != nil {
+				tp := *v.TopP
+				sp.TopP = &tp
+			}
+			cp.SamplingParamsByThinkingLevel[k] = sp
+		}
+	}
+	if m.Compaction != nil {
+		c := *m.Compaction
+		cp.Compaction = &c
+	}
+	if m.ImageLimits != nil {
+		il := *m.ImageLimits
+		cp.ImageLimits = &il
+	}
+	return cp
+}
+
+func parseTagsInput(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	var out []string
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func parseIntOrString(raw string) (config.IntOrString, error) {

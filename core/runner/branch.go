@@ -56,21 +56,22 @@ func (m *SessionManager) SwitchBranch(ctx context.Context, sessionID, targetLeaf
 	if withSummary {
 		opts = append(opts, agent.WithBranchSummary())
 	}
-	if opErr := ms.sess.SwitchLeaf(ctx, targetLeafID, opts...); opErr != nil {
+	sess := ms.handle()
+	if opErr := sess.SwitchLeaf(ctx, targetLeafID, opts...); opErr != nil {
 		ms.abortIdleWriteOp()
 		return nil, opErr
 	}
 
-	sessLeaf := ms.sess.LeafID()
+	sessLeaf := sess.LeafID()
 	explicitRoot := targetLeafID == "" && sessLeaf == ""
-	replayed, postStamp, err := m.replayAtLeaf(sessionID, sessLeaf, explicitRoot, ms.sess.Provider(), ms.sess.Model())
+	replayed, postStamp, err := m.replayAtLeaf(sessionID, sessLeaf, explicitRoot, sess.Provider(), sess.Model())
 	if err != nil {
 		ms.abortIdleWriteOp()
 		return nil, err
 	}
-	newModel := ms.sess.Model()
-	newProvider := ms.sess.Provider()
-	newThinking := ms.sess.ThinkingLevel()
+	newModel := sess.Model()
+	newProvider := sess.Provider()
+	newThinking := sess.ThinkingLevel()
 	detectedConflict := false
 
 	ms.mu.Lock()
@@ -188,16 +189,17 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 	if withSummary {
 		opts = append(opts, agent.WithBranchSummary())
 	}
-	if opErr := ms.sess.SwitchLeaf(ctx, targetParent, opts...); opErr != nil {
+	sess := ms.handle()
+	if opErr := sess.SwitchLeaf(ctx, targetParent, opts...); opErr != nil {
 		ms.abortIdleWriteOp()
 		return opErr
 	}
 
-	sessLeaf := ms.sess.LeafID()
+	sessLeaf := sess.LeafID()
 	explicitRoot := targetParent == "" && sessLeaf == ""
-	newModel := ms.sess.Model()
-	newProvider := ms.sess.Provider()
-	newThinking := ms.sess.ThinkingLevel()
+	newModel := sess.Model()
+	newProvider := sess.Provider()
+	newThinking := sess.ThinkingLevel()
 
 	replayed, postStamp, err := m.replayAtLeaf(sessionID, sessLeaf, explicitRoot, newProvider, newModel)
 	if err != nil {
@@ -299,7 +301,7 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 			ms.finishRun(err)
 			return
 		}
-		_, runErr := ms.sess.StreamContent(runCtx, parts, nil)
+		_, runErr := sess.StreamContent(runCtx, parts, nil)
 		ms.finishRun(runErr)
 	}()
 

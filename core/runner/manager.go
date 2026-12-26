@@ -58,6 +58,8 @@ type SessionManager struct {
 	// methods, or subscriber callbacks.
 	mu              sync.RWMutex
 	closed          bool
+	catalogRev      uint64
+	configRev       uint64
 	pinnedSessionID string
 	sessions        map[string]*managedSession
 	deleting        map[string]bool
@@ -85,6 +87,7 @@ type managedSession struct {
 	leafID        string
 	explicitRoot  bool
 	state         RunState
+	configRev     uint64
 	runInFlight   bool
 	opInFlight    bool
 	settledSeen   bool
@@ -174,7 +177,32 @@ func (m *SessionManager) SetPinnedSession(sessionID string) {
 func (m *SessionManager) UpdateCatalog(cat *config.Catalog) {
 	m.mu.Lock()
 	m.catalog = cat
+	m.configRev++
 	m.mu.Unlock()
+}
+
+// UpdateCatalogAtRevision atomically replaces the catalog only when rev is zero
+// or strictly newer than/equal to the last applied revision, preventing delayed
+// broadcasts from regressing runtime routing or lookups.
+func (m *SessionManager) UpdateCatalogAtRevision(cat *config.Catalog, rev uint64) {
+	m.mu.Lock()
+	if rev > 0 && rev < m.catalogRev {
+		m.mu.Unlock()
+		return
+	}
+	m.catalog = cat
+	if rev > m.catalogRev {
+		m.catalogRev = rev
+	}
+	m.configRev++
+	m.mu.Unlock()
+}
+
+func (m *SessionManager) currentConfigRev() uint64 {
+	m.mu.RLock()
+	rev := m.configRev
+	m.mu.RUnlock()
+	return rev
 }
 
 func (m *SessionManager) currentCatalog() *config.Catalog {
@@ -201,6 +229,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 	}
 	cleanedCwd := filepath.Clean(strings.TrimSpace(opts.Cwd))
 
+	cfgRev := m.currentConfigRev()
 	aOpts := m.buildAgentOptions()
 	aOpts = append(aOpts, agent.WithWorkingDir(cleanedCwd))
 	model := strings.TrimSpace(opts.Model)
@@ -272,6 +301,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 		thinkingLevel: sess.ThinkingLevel(),
 		leafID:        sess.LeafID(),
 		state:         StateIdle,
+		configRev:     cfgRev,
 		lastActiveAt:  now,
 		stamp:         stamp,
 		reducer:       reducer,
@@ -390,6 +420,7 @@ func (m *SessionManager) loadSession(ctx context.Context, sessionID string, opts
 		return nil, nil, err
 	}
 
+	cfgRev := m.currentConfigRev()
 	aOpts := m.buildAgentOptions()
 	aOpts = append(aOpts, agent.WithMissingCwdPolicy(opts.MissingCwdPolicy))
 	if fb := strings.TrimSpace(opts.FallbackCwd); fb != "" {
@@ -443,6 +474,7 @@ func (m *SessionManager) loadSession(ctx context.Context, sessionID string, opts
 		thinkingLevel: sess.ThinkingLevel(),
 		leafID:        sess.LeafID(),
 		state:         StateIdle,
+		configRev:     cfgRev,
 		hasSentMsg:    hasUserMsg,
 		lastActiveAt:  m.clock(),
 		stamp:         stamp,
@@ -507,7 +539,8 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	model := ms.model
 	ms.mu.Unlock()
 
-	sessLeaf := ms.sess.LeafID()
+	sess := ms.handle()
+	sessLeaf := sess.LeafID()
 
 	releaseBusy := func() {
 		ms.mu.Lock()
@@ -525,6 +558,12 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 		ms.markConflictAndClear(false, false)
 		return ErrExternalConflict
 	}
+
+	if err := ms.refreshHandleIfStale(ctx); err != nil {
+		releaseBusy()
+		return err
+	}
+	sess = ms.handle()
 
 	parts, imgRefs, err := m.prepareContentParts(provider, model, req)
 	if err != nil {
@@ -613,7 +652,7 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 			ms.finishRun(err)
 			return
 		}
-		_, runErr := ms.sess.StreamContent(runCtx, parts, nil)
+		_, runErr := sess.StreamContent(runCtx, parts, nil)
 		ms.finishRun(runErr)
 	}()
 
@@ -659,7 +698,7 @@ func (ms *managedSession) finishRun(runErr error) {
 		ms.flushEvents()
 	}
 
-	sessLeaf := ms.sess.LeafID()
+	sessLeaf := ms.handle().LeafID()
 	ms.mu.Lock()
 	explicitRoot := ms.explicitRoot && sessLeaf == ""
 	ms.mu.Unlock()
@@ -760,10 +799,11 @@ func (m *SessionManager) enqueue(ctx context.Context, sessionID string, req Send
 		return err
 	}
 
+	sess := ms.handle()
 	if isSteer {
-		err = ms.sess.SteerContent(ctx, parts)
+		err = sess.SteerContent(ctx, parts)
 	} else {
-		err = ms.sess.FollowUpContent(ctx, parts)
+		err = sess.FollowUpContent(ctx, parts)
 	}
 	if err != nil {
 		return err
@@ -795,11 +835,12 @@ func (m *SessionManager) Abort(sessionID string) error {
 	}
 	ms.mu.Lock()
 	cancel := ms.runCancel
+	sess := ms.sess
 	ms.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	ms.sess.Abort()
+	sess.Abort()
 	ms.broker.CancelAll()
 	return nil
 }
@@ -831,17 +872,27 @@ func (m *SessionManager) SetModel(ctx context.Context, sessionID, model string, 
 		return err
 	}
 
-	opErr := ms.sess.SetModel(model, opts...)
-	sessLeaf := ms.sess.LeafID()
+	if refreshErr := ms.refreshHandleIfStale(ctx); refreshErr != nil {
+		sessLeaf := ms.handle().LeafID()
+		ms.mu.Lock()
+		explicitRoot := ms.explicitRoot && sessLeaf == ""
+		ms.mu.Unlock()
+		postStamp, stampErr, treeSync, replayed := ms.readTreeSync(sessLeaf, explicitRoot)
+		ms.finishIdleWriteOp(preStamp, sessLeaf, explicitRoot, postStamp, stampErr, refreshErr, treeSync, replayed, nil, false)
+		return refreshErr
+	}
+	sess := ms.handle()
+	opErr := sess.SetModel(model, opts...)
+	sessLeaf := sess.LeafID()
 	ms.mu.Lock()
 	explicitRoot := ms.explicitRoot && sessLeaf == ""
 	ms.mu.Unlock()
 	postStamp, stampErr, treeSync, replayed := ms.readTreeSync(sessLeaf, explicitRoot)
 
 	ms.finishIdleWriteOp(preStamp, sessLeaf, explicitRoot, postStamp, stampErr, opErr, treeSync, replayed, func() {
-		ms.model = ms.sess.Model()
-		ms.provider = ms.sess.Provider()
-		ms.thinkingLevel = ms.sess.ThinkingLevel()
+		ms.model = sess.Model()
+		ms.provider = sess.Provider()
+		ms.thinkingLevel = sess.ThinkingLevel()
 	}, false)
 	return opErr
 }
@@ -864,15 +915,16 @@ func (m *SessionManager) SetThinkingLevel(ctx context.Context, sessionID, level 
 		return err
 	}
 
-	opErr := ms.sess.SetThinkingLevel(level)
-	sessLeaf := ms.sess.LeafID()
+	sess := ms.handle()
+	opErr := sess.SetThinkingLevel(level)
+	sessLeaf := sess.LeafID()
 	ms.mu.Lock()
 	explicitRoot := ms.explicitRoot && sessLeaf == ""
 	ms.mu.Unlock()
 	postStamp, stampErr, treeSync, replayed := ms.readTreeSync(sessLeaf, explicitRoot)
 
 	ms.finishIdleWriteOp(preStamp, sessLeaf, explicitRoot, postStamp, stampErr, opErr, treeSync, replayed, func() {
-		ms.thinkingLevel = ms.sess.ThinkingLevel()
+		ms.thinkingLevel = sess.ThinkingLevel()
 	}, false)
 	return opErr
 }
@@ -910,8 +962,9 @@ func (m *SessionManager) Compact(ctx context.Context, sessionID, instructions st
 	if strings.TrimSpace(instructions) != "" {
 		cOpts = append(cOpts, agent.WithCompactInstructions(instructions))
 	}
-	res, opErr := ms.sess.Compact(ctx, cOpts...)
-	sessLeaf := ms.sess.LeafID()
+	sess := ms.handle()
+	res, opErr := sess.Compact(ctx, cOpts...)
+	sessLeaf := sess.LeafID()
 	ms.mu.Lock()
 	explicitRoot := ms.explicitRoot && sessLeaf == ""
 	ms.mu.Unlock()
@@ -1185,11 +1238,12 @@ func (m *SessionManager) Close(ctx context.Context) error {
 		for _, ms := range handles {
 			ms.mu.Lock()
 			cancel := ms.runCancel
+			sess := ms.sess
 			ms.mu.Unlock()
 			if cancel != nil {
 				cancel()
 			}
-			ms.sess.Abort()
+			sess.Abort()
 			ms.broker.CancelAll()
 		}
 
@@ -1320,7 +1374,7 @@ func (ms *managedSession) beginIdleWriteOp(compacting bool) (storeStamp, error) 
 	}
 	ms.mu.Unlock()
 
-	sessLeaf := ms.sess.LeafID()
+	sessLeaf := ms.handle().LeafID()
 	currentStamp, err := readStoreStamp(ms.mgr.store, ms.id, sessLeaf, explicitRoot && sessLeaf == "")
 	if err != nil {
 		ms.mu.Lock()
@@ -1564,15 +1618,80 @@ func (ms *managedSession) snapshotLocked() *SessionSnapshot {
 	}
 }
 
+func (ms *managedSession) handle() sessionHandle {
+	ms.mu.Lock()
+	sess := ms.sess
+	ms.mu.Unlock()
+	return sess
+}
+
+// refreshHandleIfStale rebuilds the underlying SDK session handle at an idle
+// exclusive boundary whenever SessionManager's config/catalog revision has
+// advanced, ensuring subsequent SetModel/Send calls use the latest endpoints
+// and credentials. The caller must already own idle exclusivity (opInFlight
+// or pre-StateRunning runInFlight).
+func (ms *managedSession) refreshHandleIfStale(ctx context.Context) error {
+	targetRev := ms.mgr.currentConfigRev()
+	ms.mu.Lock()
+	curRev := ms.configRev
+	cwd := ms.cwd
+	sess := ms.sess
+	explicitRoot := ms.explicitRoot
+	ms.mu.Unlock()
+	if curRev == targetRev {
+		return nil
+	}
+
+	sessLeaf := sess.LeafID()
+	aOpts := ms.mgr.buildAgentOptions()
+	if cwd != "" {
+		aOpts = append(aOpts, agent.WithWorkingDir(cwd))
+	}
+	aOpts = append(aOpts, agent.WithApprovalHandler(ms.broker.Handler))
+
+	newSess, err := ms.mgr.resumeHandleFunc(ctx, ms.mgr.store, ms.id, aOpts...)
+	if err != nil {
+		return err
+	}
+	if (explicitRoot && sessLeaf == "") || (sessLeaf != "" && newSess.LeafID() != sessLeaf) {
+		if err := newSess.SwitchLeaf(ctx, sessLeaf); err != nil {
+			_ = newSess.Close()
+			return err
+		}
+	}
+	newUnsub := newSess.Subscribe(ms.handleAgentEvent)
+
+	ms.mu.Lock()
+	if ms.closed {
+		ms.mu.Unlock()
+		newUnsub()
+		_ = newSess.Close()
+		return agent.ErrSessionClosed
+	}
+	oldSess := ms.sess
+	oldUnsub := ms.unsub
+	ms.sess = newSess
+	ms.unsub = newUnsub
+	ms.configRev = targetRev
+	ms.mu.Unlock()
+
+	if oldUnsub != nil {
+		oldUnsub()
+	}
+	_ = oldSess.Close()
+	return nil
+}
+
 func (ms *managedSession) closeHandle() error {
 	ms.mu.Lock()
 	unsub := ms.unsub
 	ms.unsub = nil
+	sess := ms.sess
 	ms.mu.Unlock()
 	if unsub != nil {
 		unsub()
 	}
-	return ms.sess.Close()
+	return sess.Close()
 }
 
 func (m *SessionManager) getSession(sessionID string) *managedSession {

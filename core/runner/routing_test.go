@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sparrow-agent/sparrow-agent/agent"
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
 )
@@ -152,5 +153,146 @@ base_url = %q
 		if p != "POST /v1/responses" {
 			t.Fatalf("request %d = %q, want POST /v1/responses (all=%v)", i, p, gotPaths)
 		}
+	}
+}
+
+func TestUpdateCatalogAtRevisionIgnoresStale(t *testing.T) {
+	store := session.NewMemoryStore()
+	m, err := NewManager(Options{SessionStore: store, Catalog: config.NewCatalog(nil)})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close(context.Background()) }()
+
+	catB := config.NewCatalog([]config.ModelEntry{{ID: "model-b", Provider: "openai", ContextWindow: config.IntVal(200000)}})
+	catA := config.NewCatalog([]config.ModelEntry{{ID: "model-a", Provider: "openai", ContextWindow: config.IntVal(100000)}})
+
+	m.UpdateCatalogAtRevision(catB, 2)
+	m.UpdateCatalogAtRevision(catA, 1) // stale revision must be ignored
+
+	if got := m.lookupContextWindow("openai", "model-b"); got != 200000 {
+		t.Fatalf("expected catalog to stay on rev 2 (model-b window 200000), got %d", got)
+	}
+	if got := m.lookupContextWindow("openai", "model-a"); got != 0 {
+		t.Fatalf("stale rev 1 leaked into catalog: model-a window=%d", got)
+	}
+}
+
+func TestSessionManagerHotAddedModelRoutesToNewEndpoint(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		hits []string
+	)
+	makeServer := func(tag, modelID string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits = append(hits, tag)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n", modelID)
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n", modelID)
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+	}
+	srvA := makeServer("A", "model-a")
+	defer srvA.Close()
+	srvB := makeServer("B", "model-b")
+	defer srvB.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfgA := fmt.Sprintf(`
+protocol = "openai"
+api_key = "test-key"
+model = "model-a"
+provider = "openai"
+
+[[models]]
+id = "model-a"
+provider = "openai"
+base_url = %q
+`, srvA.URL+"/v1")
+	if err := os.WriteFile(cfgPath, []byte(cfgA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	cfgStore := config.NewStore(cfgPath)
+	loaded, err := cfgStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(Options{
+		SessionStore: store,
+		ConfigStore:  cfgStore,
+		Catalog:      config.NewCatalog(loaded.Config.Models),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	waitHits := func(sid string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(hits)
+			mu.Unlock()
+			snap, err := mgr.Snapshot(sid)
+			if err == nil && snap.Status.State == StateIdle && n >= want {
+				if snap.Status.LastError != "" {
+					t.Fatalf("unexpected run error: %s", snap.Status.LastError)
+				}
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d hits; hits=%v", want, hits)
+	}
+
+	ctx := context.Background()
+	snap, err := mgr.CreateSession(ctx, CreateOptions{Cwd: t.TempDir(), Model: "model-a", Provider: "openai"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "turn A"}); err != nil {
+		t.Fatalf("Send A: %v", err)
+	}
+	waitHits(snap.SessionID, 1)
+
+	// Hot-add model-b pointing at srvB while session remains open & idle.
+	if _, err := cfgStore.Update(func(c *config.Config) error {
+		c.Models = append(c.Models, config.ModelEntry{
+			ID:       "model-b",
+			Provider: "openai",
+			BaseURL:  srvB.URL + "/v1",
+		})
+		return nil
+	}); err != nil {
+		t.Fatalf("update config: %v", err)
+	}
+	updated, err := cfgStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.UpdateCatalogAtRevision(config.NewCatalog(updated.Config.Models), 1)
+
+	if err := mgr.SetModel(ctx, snap.SessionID, "model-b", agent.WithModelProvider("openai")); err != nil {
+		t.Fatalf("SetModel model-b: %v", err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "turn B"}); err != nil {
+		t.Fatalf("Send B: %v", err)
+	}
+	waitHits(snap.SessionID, 2)
+
+	mu.Lock()
+	got := append([]string(nil), hits...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != "A" || got[1] != "B" {
+		t.Fatalf("expected requests routed [A B], got %v", got)
 	}
 }

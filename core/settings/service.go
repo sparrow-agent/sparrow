@@ -28,10 +28,17 @@ type Service struct {
 	discoverFunc   func(ctx context.Context, req config.DiscoverRequest, creds *config.CredentialManager) ([]config.ModelEntry, error)
 	probeFunc      func(ctx context.Context, pluginPath string) (config.PluginDetail, error)
 
-	// writeMu serializes Load/Update operations with catalog swaps so a slower
-	// read or write never regresses the in-memory catalog behind disk state.
-	// Never held while invoking subscriber callbacks.
+	// writeMu serializes Load/Update operations with catalog swaps and revision
+	// assignment so a slower read or write never regresses the in-memory catalog
+	// behind disk state. Never held while invoking subscriber callbacks.
 	writeMu sync.Mutex
+	rev     uint64
+
+	// Ordered FIFO broadcast queue guaranteeing subscribers observe events in
+	// strict write revision order without holding writeMu across callbacks.
+	dispatchMu  sync.Mutex
+	dispatching bool
+	eventQ      []ChangeEvent
 
 	mu        sync.RWMutex
 	catalog   *config.Catalog
@@ -94,7 +101,7 @@ func (s *Service) Load() (ConfigSnapshot, error) {
 	if path == "" {
 		path = s.configStore.Path()
 	}
-	snap := buildSnapshot(res.Config, res.Diagnostics, cat, path)
+	snap := buildSnapshot(s.rev, res.Config, res.Diagnostics, cat, path)
 	s.writeMu.Unlock()
 	return snap, nil
 }
@@ -177,11 +184,48 @@ func (s *Service) updateConfigWithExtraDiags(mut func(*config.Config) ([]config.
 	s.mu.Lock()
 	s.catalog = cat
 	s.mu.Unlock()
-	snap := buildSnapshot(savedRaw, diags, cat, s.configStore.Path())
+	s.rev++
+	snap := buildSnapshot(s.rev, savedRaw, diags, cat, s.configStore.Path())
+	s.dispatchMu.Lock()
+	s.eventQ = append(s.eventQ, ChangeEvent{Snapshot: snap})
+	shouldDispatch := !s.dispatching
+	if shouldDispatch {
+		s.dispatching = true
+	}
+	s.dispatchMu.Unlock()
 	s.writeMu.Unlock()
 
-	s.broadcast(ChangeEvent{Snapshot: snap})
+	if shouldDispatch {
+		s.flushEvents()
+	}
 	return snap, nil
+}
+
+func (s *Service) flushEvents() {
+	done := false
+	defer func() {
+		if !done {
+			s.dispatchMu.Lock()
+			s.dispatching = false
+			s.dispatchMu.Unlock()
+		}
+	}()
+	for {
+		s.dispatchMu.Lock()
+		if len(s.eventQ) == 0 {
+			s.dispatching = false
+			done = true
+			s.dispatchMu.Unlock()
+			return
+		}
+		batch := s.eventQ
+		s.eventQ = nil
+		s.dispatchMu.Unlock()
+
+		for _, ev := range batch {
+			s.broadcast(ev)
+		}
+	}
 }
 
 func (s *Service) broadcast(ev ChangeEvent) {
@@ -207,8 +251,9 @@ func safeInvoke(fn func(ChangeEvent), ev ChangeEvent) {
 	fn(ev)
 }
 
-func buildSnapshot(raw config.Config, diags []config.Diagnostic, cat *config.Catalog, path string) ConfigSnapshot {
+func buildSnapshot(rev uint64, raw config.Config, diags []config.Diagnostic, cat *config.Catalog, path string) ConfigSnapshot {
 	return ConfigSnapshot{
+		Revision:        rev,
 		Config:          sanitizeConfig(raw),
 		Diagnostics:     slices.Clone(diags),
 		Catalog:         cat,

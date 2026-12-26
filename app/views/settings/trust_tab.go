@@ -116,13 +116,17 @@ func renderTrustTab(st *state.SettingsState, opts Options) {
 				})
 				ui.SelectNamed(decKey, []string{"trusted", "untrusted", "undecided"}, decisionLabel).
 					Label("信任策略 " + path).
+					Disabled(func() bool { return st.TrustPending.Get()[path] }).
 					OnChange(func() {
 						st.SetDirectoryTrust(path, keyToDecision(decKey.Peek()))
 					})
 			case 2:
-				ui.Button("移除").Style(s.TextColor(s.Palette.Danger)).OnClick(func() {
-					st.ForgetDirectoryTrust(path)
-				})
+				ui.Button("移除").
+					Style(s.TextColor(s.Palette.Danger)).
+					Disabled(func() bool { return st.TrustPending.Get()[path] }).
+					OnClick(func() {
+						st.ForgetDirectoryTrust(path)
+					})
 			}
 		}).Label("目录信任列表").Style(s.Grow(1), s.MinHeight(200), s.Width(s.Fill))
 

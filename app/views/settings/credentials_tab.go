@@ -50,7 +50,9 @@ func renderCredentialsTab(st *state.SettingsState) {
 	ui.DialogFor(st.CredModal, func(draft *state.CredentialDraft, panel ui.Element) {
 		panel.Style(s.Width(480), s.MaxWidth(560), s.Gap(12))
 		title := "添加命名凭证"
-		if draft.IsEdit {
+		if draft.BindProvider != "" {
+			title = "绑定 Provider 凭证（" + draft.BindProvider + "）"
+		} else if draft.IsEdit {
 			title = "更新凭证"
 		}
 		modeStr := ui.NewSignal(string(draft.Mode.Peek()))
@@ -95,6 +97,9 @@ func renderCredentialsTab(st *state.SettingsState) {
 			})
 		})
 
+		if draft.BindProvider != "" {
+			ui.Text("保存后将自动绑定到 Provider " + draft.BindProvider + "（不覆写其他 Provider 或已有自定义凭证的模型）。").Style(theme.Muted)
+		}
 		ui.Text("密钥仅写入 ~/.sparrow/.credentials.yaml（权限 0600），界面永不回显明文。").Style(theme.Muted)
 
 		ui.Show(func() bool { return draft.ErrorMsg.Get() != "" }, func() {
@@ -188,7 +193,7 @@ func renderCredentialsTab(st *state.SettingsState) {
 						ui.Text(func() string { return get().Warning }).Style(s.FontSize(11), s.TextColor(s.Palette.Warning), s.SingleLine(true))
 					case 6:
 						ui.Button("配置").OnClick(func() {
-							st.OpenAddCredentialDialog(prov, false)
+							st.OpenBindProviderCredentialDialog(prov)
 						})
 					}
 				}).Label("Provider 凭证状态").Style(s.Width(s.Fill), s.Height(240))

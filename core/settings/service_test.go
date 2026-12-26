@@ -503,3 +503,130 @@ func TestConcurrentSubscribeUpdateLoadRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestOrderedBroadcastAndRevisionGuard(t *testing.T) {
+	store := config.NewMemoryStore(config.Config{Model: "init", Provider: "openai"})
+	svc, err := NewService(Options{ConfigStore: store})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var (
+		mu   sync.Mutex
+		seen []ChangeEvent
+	)
+	var once sync.Once
+	svc.Subscribe(func(ev ChangeEvent) {
+		if ev.Snapshot.Config.Model == "model-a" {
+			once.Do(func() { close(firstEntered) })
+			<-releaseFirst
+		}
+		mu.Lock()
+		seen = append(seen, ev)
+		mu.Unlock()
+	})
+
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		if _, err := svc.SetDefaultModel("model-a", "openai"); err != nil {
+			t.Errorf("SetDefaultModel A: %v", err)
+		}
+	}()
+	<-firstEntered
+
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneB)
+		if _, err := svc.SetDefaultModel("model-b", "openai"); err != nil {
+			t.Errorf("SetDefaultModel B: %v", err)
+		}
+	}()
+	// Give B a brief moment to persist and enqueue behind A.
+	time.Sleep(30 * time.Millisecond)
+
+	close(releaseFirst)
+	<-doneA
+	<-doneB
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("expected 2 events, got %d", len(seen))
+	}
+	if seen[0].Snapshot.Config.Model != "model-a" || seen[1].Snapshot.Config.Model != "model-b" {
+		t.Fatalf("out-of-order broadcast: %q then %q", seen[0].Snapshot.Config.Model, seen[1].Snapshot.Config.Model)
+	}
+	if seen[0].Snapshot.Revision >= seen[1].Snapshot.Revision {
+		t.Fatalf("expected strictly increasing revisions, got %d then %d", seen[0].Snapshot.Revision, seen[1].Snapshot.Revision)
+	}
+}
+
+func TestBindProviderCredential(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	store := config.NewMemoryStore(config.Config{})
+	creds := config.NewMemoryCredentialManager()
+	svc, err := NewService(Options{ConfigStore: store, Credentials: creds})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	if err := svc.SetCredential("openai", "sk-live-test-1234"); err != nil {
+		t.Fatalf("SetCredential: %v", err)
+	}
+	snap, bound, err := svc.BindProviderCredential("openai", "openai")
+	if err != nil {
+		t.Fatalf("BindProviderCredential: %v", err)
+	}
+	if !bound {
+		t.Fatalf("expected bound=true on empty config")
+	}
+	if snap.Config.Provider != "openai" || snap.Config.Credential != "openai" {
+		t.Fatalf("unexpected bound config: provider=%q cred=%q", snap.Config.Provider, snap.Config.Credential)
+	}
+	ov, err := svc.CredentialOverview()
+	if err != nil {
+		t.Fatalf("CredentialOverview: %v", err)
+	}
+	foundOpenAI := false
+	for _, p := range ov.Providers {
+		if p.Provider == "openai" {
+			foundOpenAI = true
+			if !p.Configured || p.Source != config.SourceFile {
+				t.Fatalf("expected openai configured from file, got %+v", p)
+			}
+		}
+	}
+	if !foundOpenAI {
+		t.Fatalf("openai missing from ProviderStatuses")
+	}
+	val, _, err := creds.Resolve(context.Background(), snap.Config.Credential)
+	if err != nil || val != "sk-live-test-1234" {
+		t.Fatalf("Resolve bound credential: val=%q err=%v", val, err)
+	}
+
+	// Must not overwrite a different active provider when no unbound models match.
+	otherStore := config.NewMemoryStore(config.Config{
+		Provider:   "anthropic",
+		Credential: "anth_key",
+		Models: []config.ModelEntry{
+			{ID: "gpt-custom", Provider: "openai", Credential: "already_set"},
+		},
+	})
+	otherSvc, err := NewService(Options{ConfigStore: otherStore, Credentials: creds})
+	if err != nil {
+		t.Fatalf("NewService other: %v", err)
+	}
+	otherSnap, otherBound, err := otherSvc.BindProviderCredential("openai", "openai_new")
+	if err != nil {
+		t.Fatalf("BindProviderCredential other: %v", err)
+	}
+	if otherBound {
+		t.Fatalf("expected bound=false when active provider is anthropic and openai model already has credential")
+	}
+	if otherSnap.Config.Provider != "anthropic" || otherSnap.Config.Credential != "anth_key" || otherSnap.Config.Models[0].Credential != "already_set" {
+		t.Fatalf("existing config was clobbered: %+v", otherSnap.Config)
+	}
+}

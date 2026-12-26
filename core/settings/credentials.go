@@ -69,3 +69,41 @@ func (s *Service) ClearInlineAPIKey() (ConfigSnapshot, error) {
 		return nil
 	})
 }
+
+// BindProviderCredential binds credName to unbound [[models]] entries for
+// provider and to top-level cfg.Credential when cfg.Provider matches provider
+// (or when cfg.Provider is empty and no models were bound). It never overwrites
+// a different active provider or models that already specify a credential ref.
+// It returns (snapshot, bound, error).
+func (s *Service) BindProviderCredential(provider, credName string) (ConfigSnapshot, bool, error) {
+	prov := strings.TrimSpace(provider)
+	cred := strings.TrimSpace(credName)
+	if prov == "" {
+		return ConfigSnapshot{}, false, fmt.Errorf("settings: provider must not be empty")
+	}
+	if cred == "" {
+		return ConfigSnapshot{}, false, fmt.Errorf("settings: credential name must not be empty")
+	}
+
+	bound := false
+	snap, err := s.updateConfig(func(cur *config.Config) error {
+		for i := range cur.Models {
+			if strings.EqualFold(strings.TrimSpace(cur.Models[i].Provider), prov) &&
+				strings.TrimSpace(cur.Models[i].Credential) == "" {
+				cur.Models[i].Credential = cred
+				bound = true
+			}
+		}
+		topProv := strings.TrimSpace(cur.Provider)
+		if strings.EqualFold(topProv, prov) {
+			cur.Credential = cred
+			bound = true
+		} else if topProv == "" && !bound {
+			cur.Provider = prov
+			cur.Credential = cred
+			bound = true
+		}
+		return nil
+	})
+	return snap, bound, err
+}

@@ -63,7 +63,7 @@ func main() {
 		log.Fatal(err)
 	}
 	unsubCatalog := settingsSvc.Subscribe(func(ev settings.ChangeEvent) {
-		mgr.UpdateCatalog(ev.Snapshot.Catalog)
+		mgr.UpdateCatalogAtRevision(ev.Snapshot.Catalog, ev.Snapshot.Revision)
 	})
 	defer unsubCatalog()
 

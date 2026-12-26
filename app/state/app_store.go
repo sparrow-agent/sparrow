@@ -41,6 +41,7 @@ type AppStore struct {
 	disposed      atomic.Bool
 
 	prevSessionID string
+	lastConfigRev uint64
 }
 
 // NewAppStore constructs and cross-wires the application-level reactive stores
@@ -192,6 +193,12 @@ func (a *AppStore) handleSettingsChange(ev settings.ChangeEvent) {
 	c.Post(func() {
 		if a.disposed.Load() {
 			return
+		}
+		if ev.Snapshot.Revision > 0 && ev.Snapshot.Revision < a.lastConfigRev {
+			return
+		}
+		if ev.Snapshot.Revision > a.lastConfigRev {
+			a.lastConfigRev = ev.Snapshot.Revision
 		}
 		a.Catalog = ev.Snapshot.Catalog
 		a.Composer.ReloadConfig(ev.Snapshot.Config, ev.Snapshot.Catalog)
