@@ -351,6 +351,63 @@ func TestBranchEditAtoBtoAClearsSubmittingAndPreservesStash(t *testing.T) {
 	}
 	app.Chat.CancelEditFrom()
 
+	// Verify user-initiated same-session Reload restores original draft stash.
+	app.Chat.ApplySnapshot(snapA)
+	tt.Frame()
+	app.Composer.Draft.Set("real unsent draft A")
+	app.Chat.StartEditFrom(app.Chat.Items.Peek()[0])
+	app.Chat.ApplySnapshot(&runner.SessionSnapshot{
+		SessionID: "A",
+		LeafID:    "a-u1",
+		Status:    runner.SessionStatus{SessionID: "A", State: runner.StateIdle},
+		Timeline:  snapA.Timeline,
+	})
+	tt.Frame()
+	if app.Chat.EditingBranch.Peek() != nil || app.Composer.Draft.Peek() != "real unsent draft A" {
+		t.Fatalf("user-initiated same-session reload must restore original draft, got edit=%+v draft=%q", app.Chat.EditingBranch.Peek(), app.Composer.Draft.Peek())
+	}
+
+	// Verify late SUCCESS after A -> B -> A does NOT wipe restored original draft A.
+	app.Chat.ApplySnapshot(snapA)
+	tt.Frame()
+	app.Composer.Draft.Set("original keep A")
+	app.Chat.StartEditFrom(app.Chat.Items.Peek()[0])
+	app.Composer.Draft.Set("edited A-success")
+	app.Composer.SubmitSend()
+	<-fr.editStarted
+	app.Chat.ApplySnapshot(snapB)
+	tt.Frame()
+	app.Chat.ApplySnapshot(snapA)
+	tt.Frame()
+	if app.Composer.Draft.Peek() != "original keep A" {
+		t.Fatalf("expected original draft restored on return to A, got %q", app.Composer.Draft.Peek())
+	}
+	fr.editRelease <- nil
+	for i := 0; i < 20; i++ {
+		tt.Frame()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if app.Composer.Submitting.Peek() {
+		t.Fatal("Submitting stuck true after late success")
+	}
+	if app.Composer.Draft.Peek() != "original keep A" {
+		t.Fatalf("late success wiped restored original draft A, got %q", app.Composer.Draft.Peek())
+	}
+
+	// Verify normal in-place success clears only submitted edit text (not newly typed text).
+	app.Chat.StartEditFrom(app.Chat.Items.Peek()[0])
+	app.Composer.Draft.Set("edited A-inplace")
+	app.Composer.SubmitSend()
+	<-fr.editStarted
+	fr.editRelease <- nil
+	for i := 0; i < 20; i++ {
+		tt.Frame()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if app.Composer.Draft.Peek() != "" || app.Chat.EditingBranch.Peek() != nil {
+		t.Fatalf("in-place success should clear submitted text and exit edit mode, got draft=%q edit=%+v", app.Composer.Draft.Peek(), app.Chat.EditingBranch.Peek())
+	}
+
 	// Verify submittingBySession["A"] is cleaned up even if completed while viewing B.
 	app.Chat.ApplySnapshot(snapA)
 	tt.Frame()

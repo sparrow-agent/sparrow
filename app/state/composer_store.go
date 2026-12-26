@@ -150,6 +150,7 @@ type ComposerState struct {
 	deletedSessions        map[string]bool
 
 	hasBranchStash     bool
+	editOpGen          uint64
 	stashedDraft       string
 	stashedAttachments []*ImageAttachment
 }
@@ -500,6 +501,7 @@ func (s *ComposerState) DefaultNewSessionSelection() (ModelSelection, bool) {
 // EnterBranchEdit stashes the current draft/attachments and loads originalText
 // into the composer for editing a historical user message into a new branch.
 func (s *ComposerState) EnterBranchEdit(originalText string) {
+	s.editOpGen++
 	if !s.hasBranchStash {
 		s.stashedDraft = s.Draft.Peek()
 		s.stashedAttachments = slices.Clone(s.Attachments.Peek())
@@ -514,6 +516,7 @@ func (s *ComposerState) EnterBranchEdit(originalText string) {
 // ExitBranchEdit clears the temporary branch-edit stash, optionally restoring
 // the stashed draft and attachments when the user cancels editing.
 func (s *ComposerState) ExitBranchEdit(restore bool) {
+	s.editOpGen++
 	if !s.hasBranchStash {
 		return
 	}
@@ -535,6 +538,7 @@ func (s *ComposerState) OnSessionSwitching(prevID, nextID string) {
 	if prevID == nextID {
 		return
 	}
+	s.editOpGen++
 	if s.hasBranchStash {
 		s.draftsBySession[prevID] = s.stashedDraft
 		s.attachmentsBySession[prevID] = slices.Clone(s.stashedAttachments)
@@ -568,6 +572,7 @@ func (s *ComposerState) OnSessionDeleted(sessionID string) {
 	delete(s.reservedSlotsBySession, sessionID)
 	s.deletedSessions[sessionID] = true
 	if s.currentSessionID == sessionID {
+		s.editOpGen++
 		s.hasBranchStash = false
 		s.stashedDraft = ""
 		s.stashedAttachments = nil
@@ -754,14 +759,17 @@ func (s *ComposerState) submitBranchEdit(sid string) {
 	if strings.TrimSpace(text) == "" && len(atts) == 0 {
 		return
 	}
+	submittedAttIDs := make(map[string]bool, len(atts))
 	imgs := make([]runner.ImageInput, len(atts))
 	for i, a := range atts {
+		submittedAttIDs[a.ID] = true
 		imgs[i] = runner.ImageInput{
 			Data:     slices.Clone(a.Bytes),
 			MIMEType: a.MIMEType,
 		}
 	}
 	req := runner.SendRequest{Text: text, Images: imgs}
+	myEditGen := s.editOpGen
 	s.submittingBySession[sid] = true
 	s.Submitting.Set(true)
 	s.ErrorMsg.Set("")
@@ -774,7 +782,7 @@ func (s *ComposerState) submitBranchEdit(sid string) {
 			if errors.Is(err, runner.ErrExternalConflict) {
 				msg = "会话在外部被修改，请先重新加载后再创建分支（内容已保留）。"
 			}
-			if s.currentSessionID == sid {
+			if s.currentSessionID == sid && s.editOpGen == myEditGen {
 				s.ErrorMsg.Set(msg)
 			}
 			if c := s.uiContext(); c != nil {
@@ -782,9 +790,24 @@ func (s *ComposerState) submitBranchEdit(sid string) {
 			}
 			return
 		}
-		if s.currentSessionID == sid {
-			s.Draft.Set("")
-			s.Attachments.Set(nil)
+		// Only consume the exact submitted payload when this edit session token
+		// is still active — never wipe a restored original draft or newer edits.
+		if s.currentSessionID == sid && s.editOpGen == myEditGen {
+			if s.Draft.Peek() == text {
+				s.Draft.Set("")
+			}
+			curAtts := s.Attachments.Peek()
+			if len(curAtts) > 0 && len(submittedAttIDs) > 0 {
+				kept := make([]*ImageAttachment, 0, len(curAtts))
+				for _, a := range curAtts {
+					if !submittedAttIDs[a.ID] {
+						kept = append(kept, a)
+					}
+				}
+				if len(kept) != len(curAtts) {
+					s.Attachments.Set(kept)
+				}
+			}
 			s.ErrorMsg.Set("")
 		}
 	})

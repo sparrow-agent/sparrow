@@ -1,6 +1,8 @@
 package timeline
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -176,48 +178,52 @@ func (r *Reducer) SyncEntryIDs(replayed []Item, leafID string, tree TreeSnapshot
 		}
 	}
 
-	// Second pass: match remaining unbound items backwards by exact content key
-	// so unpersisted leading/aborted items stay unbound instead of shifting IDs.
-	cursors := make(map[ItemKind]int, len(buckets))
-	for kind, list := range buckets {
-		cursors[kind] = len(list) - 1
-	}
-
-	for i := len(r.items) - 1; i >= 0; i-- {
+	// Second pass: bind remaining unbound items ONLY when the full content key
+	// (including SHA-256 digests of attached images) appears uniquely in both
+	// unbound live items and unbound replayed entries. Ambiguous duplicates stay
+	// unbound so Fork/Edit actions never target the wrong entry.
+	liveCounts := make(map[string]int)
+	for i := range r.items {
 		it := &r.items[i]
 		if it.EntryID != "" || it.Kind == ItemToolCall {
 			continue
 		}
-		wantKey, ok := itemMatchKey(*it)
+		if k, ok := itemMatchKey(*it); ok {
+			liveCounts[k]++
+		}
+	}
+	replayCounts := make(map[string]int)
+	replayByKey := make(map[string]EntryBinding)
+	for kind, list := range buckets {
+		for _, cand := range list {
+			if kind == ItemUser && boundIDs[cand.binding.EntryID] {
+				continue
+			}
+			replayCounts[cand.key]++
+			replayByKey[cand.key] = cand.binding
+		}
+	}
+
+	for i := range r.items {
+		it := &r.items[i]
+		if it.EntryID != "" || it.Kind == ItemToolCall {
+			continue
+		}
+		k, ok := itemMatchKey(*it)
 		if !ok {
 			continue
 		}
-		list := buckets[it.Kind]
-		if len(list) == 0 {
+		if liveCounts[k] != 1 || replayCounts[k] != 1 {
 			continue
 		}
-		cur, hasCur := cursors[it.Kind]
-		if !hasCur || cur < 0 {
+		b, found := replayByKey[k]
+		if !found || (it.Kind == ItemUser && boundIDs[b.EntryID]) {
 			continue
 		}
-		for cur >= 0 {
-			cand := list[cur]
-			if cand.key == wantKey && (it.Kind != ItemUser || !boundIDs[cand.binding.EntryID]) {
-				it.EntryID = cand.binding.EntryID
-				it.ParentEntryID = cand.binding.ParentEntryID
-				bindings[it.ID] = cand.binding
-				boundIDs[cand.binding.EntryID] = true
-				cur--
-				break
-			}
-			cur--
-		}
-		if cur >= -1 {
-			// Only consume candidate cursor when a match was actually found.
-			if it.EntryID != "" {
-				cursors[it.Kind] = cur
-			}
-		}
+		it.EntryID = b.EntryID
+		it.ParentEntryID = b.ParentEntryID
+		bindings[it.ID] = b
+		boundIDs[b.EntryID] = true
 	}
 	return bindings
 }
@@ -228,7 +234,15 @@ func itemMatchKey(it Item) (string, bool) {
 		if it.User == nil {
 			return "", false
 		}
-		return fmt.Sprintf("u:%d:%s", len(it.User.Images), strings.TrimSpace(it.User.Text)), true
+		h := sha256.New()
+		for _, img := range it.User.Images {
+			_, _ = h.Write([]byte(img.MIMEType))
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write([]byte(img.Data))
+			_, _ = h.Write([]byte{0})
+		}
+		imgDigest := hex.EncodeToString(h.Sum(nil))
+		return fmt.Sprintf("u:%d:%s:%s", len(it.User.Images), imgDigest, strings.TrimSpace(it.User.Text)), true
 	case ItemAssistant:
 		if it.Assistant == nil {
 			return "", false

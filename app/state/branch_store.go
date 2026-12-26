@@ -313,6 +313,9 @@ func (s *ChatState) SubmitEditFrom(req runner.SendRequest, onDone func(error)) {
 			s.bufMu.Lock()
 			isCurrent := !s.disposed.Load() && s.sessionGen == gen && s.displayedSessionID == sid
 			s.bufMu.Unlock()
+			if onDone != nil {
+				onDone(err)
+			}
 			if isCurrent {
 				s.submittingEdit = false
 				s.BranchSwitching.Set(false)
@@ -322,9 +325,6 @@ func (s *ChatState) SubmitEditFrom(req runner.SendRequest, onDone func(error)) {
 						s.opts.OnCancelBranchEdit(false)
 					}
 				}
-			}
-			if onDone != nil {
-				onDone(err)
 			}
 		})
 	}()

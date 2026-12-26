@@ -258,7 +258,8 @@ func TestSyncEntryIDsSkipsUnpersistedLeadingMessages(t *testing.T) {
 		t.Fatalf("persisted row should bind e-ok, got %q", snap1.Items[1].EntryID)
 	}
 
-	// Case 2: duplicate text [unpersisted "hi", persisted "hi"] vs replay ["hi"].
+	// Case 2: duplicate text [unpersisted "hi", persisted "hi"] vs replay ["hi"]
+	// is ambiguous and must stay unbound rather than risk misattributing EntryID.
 	r2 := NewReducer(func() time.Time { return base })
 	r2.AppendUserMessage("hi", nil, "")
 	r2.AppendUserMessage("hi", nil, "")
@@ -266,8 +267,20 @@ func TestSyncEntryIDsSkipsUnpersistedLeadingMessages(t *testing.T) {
 		{ID: "user:e-hi2", EntryID: "e-hi2", Kind: ItemUser, User: &UserItem{Text: "hi"}},
 	}, "e-hi2", TreeSnapshot{CurrentLeafID: "e-hi2"})
 	snap2 := r2.Snapshot()
-	if snap2.Items[0].EntryID != "" || snap2.Items[1].EntryID != "e-hi2" {
-		t.Fatalf("backward match failed on duplicate text: items=%+v", snap2.Items)
+	if snap2.Items[0].EntryID != "" || snap2.Items[1].EntryID != "" {
+		t.Fatalf("ambiguous duplicate user messages must stay unbound, got %q and %q", snap2.Items[0].EntryID, snap2.Items[1].EntryID)
+	}
+
+	// Case 3: same text & image count, different image bytes (imgA vs imgB).
+	r3 := NewReducer(func() time.Time { return base })
+	r3.AppendUserMessage("look", []ImageRef{{Data: "QUFB", MIMEType: "image/png"}}, "")
+	r3.AppendUserMessage("look", []ImageRef{{Data: "QkJC", MIMEType: "image/png"}}, "")
+	r3.SyncEntryIDs([]Item{
+		{ID: "user:e-imgA", EntryID: "e-imgA", Kind: ItemUser, User: &UserItem{Text: "look", Images: []ImageRef{{Data: "QUFB", MIMEType: "image/png"}}}},
+	}, "e-imgA", TreeSnapshot{CurrentLeafID: "e-imgA"})
+	snap3 := r3.Snapshot()
+	if snap3.Items[0].EntryID != "e-imgA" || snap3.Items[1].EntryID != "" {
+		t.Fatalf("image digest mismatch: got %q and %q (want e-imgA and empty)", snap3.Items[0].EntryID, snap3.Items[1].EntryID)
 	}
 }
 

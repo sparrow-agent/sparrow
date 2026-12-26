@@ -180,3 +180,37 @@ func TestExportDialogCapturesSessionBeforeAsyncSave(t *testing.T) {
 	}
 	t.Fatal("timeout waiting for captured export")
 }
+
+func TestExportDialogBlocksEmptyRootCurrentBranchExport(t *testing.T) {
+	fr := newFakeRunner()
+	fr.snaps = make(map[string]*runner.SessionSnapshot)
+	cs := state.NewChatState(fr, state.ChatStateOptions{})
+	defer cs.Dispose()
+
+	called := false
+	saveFn := func(opts mygo.SaveDialogOptions) (string, error) {
+		called = true
+		return "/tmp/should-not-happen.md", nil
+	}
+
+	tt := ui.NewTester(func() {
+		ViewWithOptions(cs, nil, Options{SaveFile: saveFn})
+	}, 960, 720)
+
+	// Session positioned at empty root (LeafID == "") with an optimistic user item.
+	bindFake(cs, fr, &runner.SessionSnapshot{
+		SessionID: "sess-empty-root",
+		Title:     "Root Edit",
+		LeafID:    "",
+		Status:    runner.SessionStatus{SessionID: "sess-empty-root", State: runner.StateRunning},
+		Timeline:  timeline.Snapshot{Items: []timeline.Item{{ID: "u-opt", Kind: timeline.ItemUser, User: &timeline.UserItem{Text: "optimistic"}}}},
+	})
+	tt.Frame()
+	tt.Click("导出")
+	tt.Frame()
+	tt.Click("选择路径并导出")
+	tt.Frame()
+	if called {
+		t.Fatal("current-branch-only export must NOT widen to all branches when LeafID is empty")
+	}
+}

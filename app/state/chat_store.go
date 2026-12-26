@@ -1171,10 +1171,10 @@ func (s *ChatState) applySnapshotUI(gen uint64, snap *runner.SessionSnapshot) {
 		s.submittingEdit = false
 		s.EditingBranch.Set(nil)
 	} else if s.EditingBranch.Peek() != nil && !s.submittingEdit {
-		// Preserve EditingBranch during an in-flight EditFromEntry's own Reloaded event.
+		// User-initiated reload/branch switch cancels uncommitted edit and restores original draft.
 		s.EditingBranch.Set(nil)
 		if s.opts.OnCancelBranchEdit != nil {
-			s.opts.OnCancelBranchEdit(false)
+			s.opts.OnCancelBranchEdit(true)
 		}
 	}
 	if snap.Status.HasConflict {

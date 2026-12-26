@@ -496,6 +496,8 @@ func TestEditFromEntryAtomicBlocksConcurrentSwitch(t *testing.T) {
 	cwd := t.TempDir()
 	seedBranchingSession(t, store, "s-atom", cwd)
 
+	entered := make(chan struct{})
+	release := make(chan struct{})
 	runDone := make(chan struct{}, 1)
 	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
 	m.resumeHandleFunc = func(_ context.Context, s session.Store, id string, _ ...agent.Option) (sessionHandle, error) {
@@ -503,6 +505,8 @@ func TestEditFromEntryAtomicBlocksConcurrentSwitch(t *testing.T) {
 		fs := newFakeSession(id, tr.Header.Cwd, tr.Header.Model, tr.Header.Provider, tr.Header.ThinkingLevel, s, trust.NewMemoryManager(), nil)
 		fs.leafID = "a2-b"
 		fs.streamHook = func(_ context.Context, f *fakeSession, parts []agent.ContentPart) (string, error) {
+			close(entered)
+			<-release
 			runDone <- struct{}{}
 			return "ok", nil
 		}
@@ -517,8 +521,10 @@ func TestEditFromEntryAtomicBlocksConcurrentSwitch(t *testing.T) {
 	unsub := m.Subscribe("s-atom", func(ev SessionEvent) {
 		if ev.Kind == SessionEventReloaded {
 			once.Do(func() {
+				<-entered
 				_, err := m.SwitchBranch(context.Background(), "s-atom", "a2-a", false)
 				hijackErrCh <- err
+				close(release)
 			})
 		}
 	})

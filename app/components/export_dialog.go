@@ -79,6 +79,11 @@ func ExportDialog(open *ui.Signal[bool], chat *state.ChatState, saveFile func(my
 			IncludeSystemPrompt: includeSystem.Peek(),
 		}
 		if currentBranchOnly.Peek() {
+			if strings.TrimSpace(target.LeafID) == "" {
+				saving.Store(false)
+				c.Toast("当前分支尚无已落盘节点，请等待本轮完成后再导出")
+				return
+			}
 			opts.LeafID = target.LeafID
 		}
 
