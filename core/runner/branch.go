@@ -263,7 +263,7 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 		prevCredRef := ms.activeCredRef
 		ms.mu.Unlock()
 		if newCredRef != prevCredRef || newCredRef != "" {
-			if rbErr := ms.rebuildHandleForIdentity(ctx, m.currentConfigRev(), newProvider, newAlias, newModel, false); rbErr != nil {
+			if rbErr := ms.rebuildHandleForIdentity(ctx, m.currentConfigRev(), sessLeaf, explicitRoot, newProvider, newAlias, newModel, false); rbErr != nil {
 				// Keep cached branch/model identity and stamp aligned with persisted
 				// state so a retry never injects the old branch's credential or trips
 				// a false external conflict.

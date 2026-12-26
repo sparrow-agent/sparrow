@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -937,6 +938,289 @@ credential = "key_canon"
 	for i := range want {
 		if got[i] != want[i] {
 			t.Fatalf("req[%d] = %+v, want %+v (all=%+v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestEditFirstMessageWithNamedCredentialPreservesExplicitEmptyRoot(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+
+	type reqRecord struct {
+		auth string
+		body string
+	}
+	var (
+		mu   sync.Mutex
+		reqs []reqRecord
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reqs = append(reqs, reqRecord{auth: r.Header.Get("Authorization"), body: string(bodyBytes)})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"root-m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"root-m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfgTOML := fmt.Sprintf(`
+protocol = "openai"
+model = "root-m"
+provider = "openai"
+
+[[models]]
+id = "root-m"
+provider = "openai"
+base_url = %q
+credential = "cred_root"
+`, srv.URL+"/v1")
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := config.NewStore(cfgPath)
+	creds := config.NewMemoryCredentialManager()
+	if err := creds.Set("cred_root", "sk-root-999"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := cfgStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(Options{
+		SessionStore: store,
+		ConfigStore:  cfgStore,
+		Catalog:      config.NewCatalog(loaded.Config.Models),
+		Credentials:  creds,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	waitReqs := func(sid string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(reqs)
+			mu.Unlock()
+			snap, err := mgr.Snapshot(sid)
+			if err == nil && snap.Status.State == StateIdle && n >= want {
+				if snap.Status.LastError != "" {
+					t.Fatalf("unexpected run error: %s", snap.Status.LastError)
+				}
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d requests; reqs=%d", want, len(reqs))
+	}
+
+	ctx := context.Background()
+	snap, err := mgr.CreateSession(ctx, CreateOptions{Cwd: t.TempDir(), Model: "root-m", Provider: "openai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "UNIQUE_OLD_TURN_MARKER"}); err != nil {
+		t.Fatal(err)
+	}
+	waitReqs(snap.SessionID, 1)
+
+	tr, err := store.Get(snap.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var firstUserID string
+	for _, e := range tr.Entries {
+		if e.Type == session.EntryTypeMessage && e.Message != nil && e.Message.Role == session.RoleUser {
+			firstUserID = e.ID
+			break
+		}
+	}
+	if firstUserID == "" {
+		t.Fatal("missing first user entry")
+	}
+
+	if err := mgr.EditFromEntry(ctx, snap.SessionID, firstUserID, SendRequest{Text: "REPLACED_FIRST_TURN"}, false); err != nil {
+		t.Fatalf("EditFromEntry first message: %v", err)
+	}
+	waitReqs(snap.SessionID, 2)
+
+	mu.Lock()
+	second := reqs[1]
+	mu.Unlock()
+	if second.auth != "Bearer sk-root-999" {
+		t.Fatalf("edited turn auth = %q, want Bearer sk-root-999", second.auth)
+	}
+	if strings.Contains(second.body, "UNIQUE_OLD_TURN_MARKER") {
+		t.Fatalf("edited first turn leaked old branch history into request body: %s", second.body)
+	}
+
+	tr2, err := store.Get(snap.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRootEdit := false
+	for _, e := range tr2.Entries {
+		if e.ID != firstUserID && e.Type == session.EntryTypeMessage && e.Message != nil && e.Message.Role == session.RoleUser {
+			if e.ParentID == "" {
+				foundRootEdit = true
+			} else {
+				t.Fatalf("expected edited first user entry ParentID=\"\", got %q", e.ParentID)
+			}
+		}
+	}
+	if !foundRootEdit {
+		t.Fatal("did not find new root-level edited user entry")
+	}
+}
+
+func TestCreateSessionResolvesTargetProviderBeforeCredential(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	type reqRecord struct {
+		tag string
+		key string
+	}
+	var (
+		mu   sync.Mutex
+		reqs []reqRecord
+	)
+	srvOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs = append(reqs, reqRecord{tag: "OPENAI", key: r.Header.Get("Authorization")})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srvOpenAI.Close()
+
+	srvAnthropic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("X-Api-Key")
+		if key == "" {
+			key = r.Header.Get("Authorization")
+		}
+		mu.Lock()
+		reqs = append(reqs, reqRecord{tag: "ANTHROPIC", key: key})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"model-b\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n")
+		_, _ = fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+		_, _ = fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n")
+		_, _ = fmt.Fprint(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+		_, _ = fmt.Fprint(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n")
+		_, _ = fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer srvAnthropic.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfgTOML := fmt.Sprintf(`
+provider = "openai"
+credential = "key_openai"
+model = "model-b"
+
+[[models]]
+id = "model-a"
+provider = "openai"
+base_url = %q
+
+[[models]]
+id = "model-b"
+provider = "anthropic"
+base_url = %q
+credential = "key_anthropic"
+`, srvOpenAI.URL+"/v1", srvAnthropic.URL)
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := config.NewStore(cfgPath)
+	creds := config.NewMemoryCredentialManager()
+	if err := creds.Set("key_openai", "sk-openai-AAA"); err != nil {
+		t.Fatal(err)
+	}
+	if err := creds.Set("key_anthropic", "sk-anthropic-BBB"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := cfgStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(Options{
+		SessionStore: store,
+		ConfigStore:  cfgStore,
+		Catalog:      config.NewCatalog(loaded.Config.Models),
+		Credentials:  creds,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	waitReqs := func(sid string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(reqs)
+			mu.Unlock()
+			snap, err := mgr.Snapshot(sid)
+			if err == nil && snap.Status.State == StateIdle && n >= want {
+				if snap.Status.LastError != "" {
+					t.Fatalf("unexpected run error: %s", snap.Status.LastError)
+				}
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d requests; reqs=%+v", want, reqs)
+	}
+
+	ctx := context.Background()
+	// Scenario 1: CreateOptions with Model only (Provider empty) where top-level provider differs.
+	s1, err := mgr.CreateSession(ctx, CreateOptions{Cwd: t.TempDir(), Model: "model-b"})
+	if err != nil {
+		t.Fatalf("CreateSession model-b: %v", err)
+	}
+	if err := mgr.Send(ctx, s1.SessionID, SendRequest{Text: "scenario 1"}); err != nil {
+		t.Fatal(err)
+	}
+	waitReqs(s1.SessionID, 1)
+
+	// Scenario 2: Default session where top-level model="model-b" (anthropic) differs from top-level provider="openai".
+	s2, err := mgr.CreateSession(ctx, CreateOptions{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatalf("CreateSession default: %v", err)
+	}
+	if err := mgr.Send(ctx, s2.SessionID, SendRequest{Text: "scenario 2"}); err != nil {
+		t.Fatal(err)
+	}
+	waitReqs(s2.SessionID, 2)
+
+	mu.Lock()
+	got := append([]reqRecord(nil), reqs...)
+	mu.Unlock()
+	for i, r := range got {
+		if r.tag != "ANTHROPIC" || r.key != "sk-anthropic-BBB" {
+			t.Fatalf("req[%d] = %+v, want {ANTHROPIC sk-anthropic-BBB}", i, r)
 		}
 	}
 }
