@@ -129,13 +129,24 @@ func (r *Reducer) SyncEntryIDs(replayed []Item, leafID string, tree TreeSnapshot
 	bindings := make(map[string]EntryBinding, len(replayed))
 	toolByCallID := make(map[string]EntryBinding)
 	boundIDs := make(map[string]bool)
+	// Track already-bound (EntryID, contentKey) occurrences so confirmed blocks
+	// (including individual blocks of a multi-block assistant entry) are
+	// consumed before building candidate pools for unbound live items.
+	boundBlockCounts := make(map[string]int)
 
 	for i := range r.items {
-		if r.items[i].EntryID != "" {
-			boundIDs[r.items[i].EntryID] = true
-			bindings[r.items[i].ID] = EntryBinding{
-				EntryID:       r.items[i].EntryID,
-				ParentEntryID: r.items[i].ParentEntryID,
+		it := r.items[i]
+		if it.EntryID == "" {
+			continue
+		}
+		boundIDs[it.EntryID] = true
+		bindings[it.ID] = EntryBinding{
+			EntryID:       it.EntryID,
+			ParentEntryID: it.ParentEntryID,
+		}
+		if it.Kind != ItemToolCall {
+			if k, ok := itemMatchKey(it); ok {
+				boundBlockCounts[it.EntryID+"\x00"+k]++
 			}
 		}
 	}
@@ -156,12 +167,19 @@ func (r *Reducer) SyncEntryIDs(replayed []Item, leafID string, tree TreeSnapshot
 			}
 			continue
 		}
-		if boundIDs[it.EntryID] && it.Kind == ItemUser {
+		k, ok := itemMatchKey(it)
+		if !ok {
 			continue
 		}
-		if k, ok := itemMatchKey(it); ok {
-			buckets[it.Kind] = append(buckets[it.Kind], candEntry{binding: b, key: k})
+		bk := it.EntryID + "\x00" + k
+		if n := boundBlockCounts[bk]; n > 0 {
+			boundBlockCounts[bk] = n - 1
+			continue
 		}
+		if it.Kind == ItemUser && boundIDs[it.EntryID] {
+			continue
+		}
+		buckets[it.Kind] = append(buckets[it.Kind], candEntry{binding: b, key: k})
 	}
 
 	// First pass: bind all tool calls by unique ToolCallID.

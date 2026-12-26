@@ -282,6 +282,40 @@ func TestSyncEntryIDsSkipsUnpersistedLeadingMessages(t *testing.T) {
 	if snap3.Items[0].EntryID != "e-imgA" || snap3.Items[1].EntryID != "" {
 		t.Fatalf("image digest mismatch: got %q and %q (want e-imgA and empty)", snap3.Items[0].EntryID, snap3.Items[1].EntryID)
 	}
+
+	// Case 4: already-bound assistant ("ok" -> e-old) + new unpersisted assistant ("ok").
+	// Confirmed (EntryID, contentKey) block must be consumed so the new row stays unbound.
+	r4 := NewReducer(func() time.Time { return base })
+	r4.Reset(Snapshot{
+		Items: []Item{
+			{ID: "a-old", EntryID: "e-old", Kind: ItemAssistant, Assistant: &AssistantItem{Text: "ok"}},
+		},
+	})
+	r4.Apply(agent.MessageEndEvent{TurnID: "t2", MessageID: "m2", Text: "ok"})
+	r4.SyncEntryIDs([]Item{
+		{ID: "assistant:e-old:0", EntryID: "e-old", Kind: ItemAssistant, Assistant: &AssistantItem{Text: "ok"}},
+	}, "e-old", TreeSnapshot{CurrentLeafID: "e-old"})
+	snap4 := r4.Snapshot()
+	if snap4.Items[0].EntryID != "e-old" || snap4.Items[1].EntryID != "" {
+		t.Fatalf("already-bound assistant block leaked onto unpersisted duplicate: %q, %q", snap4.Items[0].EntryID, snap4.Items[1].EntryID)
+	}
+
+	// Case 5: multi-block assistant entry where thinking is already bound, text block is not yet bound.
+	r5 := NewReducer(func() time.Time { return base })
+	r5.Reset(Snapshot{
+		Items: []Item{
+			{ID: "th-1", EntryID: "e-multi", Kind: ItemThinking, Thinking: &ThinkingItem{Text: "plan"}},
+		},
+	})
+	r5.Apply(agent.MessageEndEvent{TurnID: "t1", MessageID: "m1", Text: "final answer"})
+	r5.SyncEntryIDs([]Item{
+		{ID: "thinking:e-multi:0", EntryID: "e-multi", Kind: ItemThinking, Thinking: &ThinkingItem{Text: "plan"}},
+		{ID: "assistant:e-multi:1", EntryID: "e-multi", Kind: ItemAssistant, Assistant: &AssistantItem{Text: "final answer"}},
+	}, "e-multi", TreeSnapshot{CurrentLeafID: "e-multi"})
+	snap5 := r5.Snapshot()
+	if snap5.Items[0].EntryID != "e-multi" || snap5.Items[1].EntryID != "e-multi" {
+		t.Fatalf("multi-block assistant sibling failed to bind: %q, %q", snap5.Items[0].EntryID, snap5.Items[1].EntryID)
+	}
 }
 
 func TestBuildTreeMetadataNestedForkDeterministic(t *testing.T) {
