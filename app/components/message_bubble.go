@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/app/theme"
+	"github.com/sparrow-agent/sparrow/core/timeline"
 )
 
 // MessageActions wires tree navigation, branch editing, and fork callbacks for
@@ -21,7 +22,52 @@ type MessageActions struct {
 	OnSwitchBranch func(leafID string)
 }
 
+func renderOneBranchPoint(bp timeline.BranchPoint, actions MessageActions) {
+	if len(bp.Siblings) <= 1 {
+		return
+	}
+	disabled := func() bool {
+		return actions.IsBusy != nil && actions.IsBusy()
+	}
+	ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
+		ui.Button("‹").
+			Label("上一个分支").
+			Disabled(func() bool {
+				return disabled() || bp.ActiveIndex <= 0
+			}).
+			OnClick(func() {
+				if bp.ActiveIndex <= 0 || actions.OnSwitchBranch == nil {
+					return
+				}
+				actions.OnSwitchBranch(bp.Siblings[bp.ActiveIndex-1].LeafID)
+			})
+		ui.Text(fmt.Sprintf("%d / %d", bp.ActiveIndex+1, len(bp.Siblings))).Style(theme.Muted)
+		ui.Button("›").
+			Label("下一个分支").
+			Disabled(func() bool {
+				return disabled() || bp.ActiveIndex >= len(bp.Siblings)-1
+			}).
+			OnClick(func() {
+				if bp.ActiveIndex >= len(bp.Siblings)-1 || actions.OnSwitchBranch == nil {
+					return
+				}
+				actions.OnSwitchBranch(bp.Siblings[bp.ActiveIndex+1].LeafID)
+			})
+	})
+}
+
 func branchSwitcher(row *state.TimelineRow, actions MessageActions) {
+	ui.Show(func() bool {
+		return len(row.ExtraBranches.Get()) > 0
+	}, func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+			ui.For(row.ExtraBranches, func(bp timeline.BranchPoint) string {
+				return bp.ParentEntryID + ":" + fmt.Sprintf("%d/%d", bp.ActiveIndex, len(bp.Siblings))
+			}, func(bp timeline.BranchPoint) {
+				renderOneBranchPoint(bp, actions)
+			})
+		})
+	})
 	ui.Show(func() bool {
 		bp := row.Branch.Get()
 		return bp != nil && len(bp.Siblings) > 1

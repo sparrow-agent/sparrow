@@ -1,11 +1,13 @@
 package chat
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/timeline"
@@ -106,4 +108,75 @@ func TestBranchSwitcherSummaryAndExportDialog(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for saveFile callback")
 	}
+}
+
+func TestExportDialogCapturesSessionBeforeAsyncSave(t *testing.T) {
+	fr := newFakeRunner()
+	fr.snaps = make(map[string]*runner.SessionSnapshot)
+	cs := state.NewChatState(fr, state.ChatStateOptions{})
+	defer cs.Dispose()
+
+	saveStarted := make(chan struct{}, 1)
+	saveRelease := make(chan string, 1)
+	saveFn := func(opts mygo.SaveDialogOptions) (string, error) {
+		saveStarted <- struct{}{}
+		return <-saveRelease, nil
+	}
+
+	// Track exported session ID safely across goroutines.
+	type exportCall struct {
+		sid  string
+		opts session.ExportOptions
+	}
+	exportedCh := make(chan exportCall, 1)
+	fr.exportFn = func(_ context.Context, sid, _ string, opts session.ExportOptions) error {
+		exportedCh <- exportCall{sid: sid, opts: opts}
+		return nil
+	}
+
+	tt := ui.NewTester(func() {
+		ViewWithOptions(cs, nil, Options{SaveFile: saveFn})
+	}, 960, 720)
+
+	snapA := &runner.SessionSnapshot{
+		SessionID: "sess-A",
+		Title:     "Secret A",
+		LeafID:    "leaf-A",
+		Status:    runner.SessionStatus{SessionID: "sess-A", State: runner.StateIdle},
+		Timeline:  timeline.Snapshot{Items: []timeline.Item{{ID: "u-a", EntryID: "leaf-A", Kind: timeline.ItemUser, User: &timeline.UserItem{Text: "A"}}}},
+	}
+	snapB := &runner.SessionSnapshot{
+		SessionID: "sess-B",
+		Title:     "Secret B",
+		LeafID:    "leaf-B",
+		Status:    runner.SessionStatus{SessionID: "sess-B", State: runner.StateIdle},
+		Timeline:  timeline.Snapshot{Items: []timeline.Item{{ID: "u-b", EntryID: "leaf-B", Kind: timeline.ItemUser, User: &timeline.UserItem{Text: "B"}}}},
+	}
+
+	bindFake(cs, fr, snapA)
+	tt.Frame()
+	tt.Click("导出")
+	tt.Frame()
+	tt.Click("选择路径并导出")
+	<-saveStarted
+
+	// Switch to session B while Save dialog is still open.
+	bindFake(cs, fr, snapB)
+	tt.Frame()
+	saveRelease <- "/tmp/secret-a.md"
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		select {
+		case got := <-exportedCh:
+			if got.sid != "sess-A" || got.opts.LeafID != "leaf-A" {
+				t.Fatalf("expected export bound to sess-A/leaf-A, got %s/%s", got.sid, got.opts.LeafID)
+			}
+			return
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	t.Fatal("timeout waiting for captured export")
 }

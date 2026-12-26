@@ -190,7 +190,11 @@ func CheckCwd(sessionID, dir string) error {
 // ForkFromEntry forks sessionID starting at fromEntryID into targetCwd and
 // registers targetCwd in the project list.
 func (s *Service) ForkFromEntry(sessionID, fromEntryID, targetCwd, title string) (*session.Summary, error) {
-	if strings.TrimSpace(fromEntryID) == "" {
+	return s.forkFromEntry(sessionID, fromEntryID, targetCwd, title, false)
+}
+
+func (s *Service) forkFromEntry(sessionID, fromEntryID, targetCwd, title string, allowEmptyRoot bool) (*session.Summary, error) {
+	if !allowEmptyRoot && strings.TrimSpace(fromEntryID) == "" {
 		return nil, fmt.Errorf("projects: fromEntryID must not be empty")
 	}
 	if err := CheckCwd(sessionID, targetCwd); err != nil {
@@ -211,7 +215,8 @@ func (s *Service) ForkFromEntry(sessionID, fromEntryID, targetCwd, title string)
 }
 
 // ForkToNewCwd forks sessionID from its active leaf into targetCwd and
-// registers targetCwd in the project list.
+// registers targetCwd in the project list. Empty sessions (header only, zero
+// entries) are allowed and fork with an empty entry list.
 func (s *Service) ForkToNewCwd(sessionID, targetCwd, title string) (*session.Summary, error) {
 	if err := CheckCwd(sessionID, targetCwd); err != nil {
 		return nil, err
@@ -226,7 +231,7 @@ func (s *Service) ForkToNewCwd(sessionID, targetCwd, title string) (*session.Sum
 	if fromEntryID == "" && len(tr.Entries) > 0 {
 		fromEntryID = tr.Entries[len(tr.Entries)-1].ID
 	}
-	return s.ForkFromEntry(sessionID, fromEntryID, targetCwd, title)
+	return s.forkFromEntry(sessionID, fromEntryID, targetCwd, title, true)
 }
 
 // Search performs a case-insensitive filter across project names, paths, and

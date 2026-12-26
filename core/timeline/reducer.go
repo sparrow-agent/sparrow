@@ -115,100 +115,143 @@ func (r *Reducer) snapshotLocked() Snapshot {
 }
 
 // SyncEntryIDs binds persisted JSONL EntryID/ParentEntryID values from replayed
-// items onto the reducer's live items without replacing or reordering items.
-// It returns a map of timeline Item.ID -> EntryBinding for updated items.
+// items onto the reducer's unbound live items without replacing or reordering
+// items. Existing confirmed bindings are preserved. Unbound items are matched
+// backwards from the tail with content verification so unpersisted local rows
+// (e.g. from an aborted Send) can never steal IDs from subsequent persisted entries.
+// It returns a map of timeline Item.ID -> EntryBinding for bound items.
 func (r *Reducer) SyncEntryIDs(replayed []Item, leafID string, tree TreeSnapshot) map[string]EntryBinding {
 	r.leafID = leafID
 	r.tree = CloneTreeSnapshot(tree)
 
 	bindings := make(map[string]EntryBinding, len(replayed))
-	// Index replayed tool calls by ToolCallID for exact matching.
 	toolByCallID := make(map[string]EntryBinding)
-	// Bucket remaining persisted items by matching key in chronological order.
-	replayedUsers := make([]EntryBinding, 0)
-	replayedAssists := make([]EntryBinding, 0)
-	replayedThinks := make([]EntryBinding, 0)
-	replayedCompactions := make([]EntryBinding, 0)
-	replayedSummaries := make([]EntryBinding, 0)
+	boundIDs := make(map[string]bool)
 
+	for i := range r.items {
+		if r.items[i].EntryID != "" {
+			boundIDs[r.items[i].EntryID] = true
+			bindings[r.items[i].ID] = EntryBinding{
+				EntryID:       r.items[i].EntryID,
+				ParentEntryID: r.items[i].ParentEntryID,
+			}
+		}
+	}
+
+	type candEntry struct {
+		binding EntryBinding
+		key     string
+	}
+	buckets := make(map[ItemKind][]candEntry)
 	for _, it := range replayed {
 		if it.EntryID == "" {
 			continue
 		}
 		b := EntryBinding{EntryID: it.EntryID, ParentEntryID: it.ParentEntryID}
-		switch it.Kind {
-		case ItemToolCall:
+		if it.Kind == ItemToolCall {
 			if it.ToolCall != nil && it.ToolCall.ToolCallID != "" {
 				toolByCallID[it.ToolCall.ToolCallID] = b
 			}
-		case ItemUser:
-			replayedUsers = append(replayedUsers, b)
-		case ItemAssistant:
-			replayedAssists = append(replayedAssists, b)
-		case ItemThinking:
-			replayedThinks = append(replayedThinks, b)
-		case ItemNotice:
-			if it.Notice != nil {
-				switch it.Notice.Kind {
-				case NoticeCompaction:
-					replayedCompactions = append(replayedCompactions, b)
-				case NoticeBranchSummary:
-					replayedSummaries = append(replayedSummaries, b)
-				}
-			}
+			continue
+		}
+		if boundIDs[it.EntryID] && it.Kind == ItemUser {
+			continue
+		}
+		if k, ok := itemMatchKey(it); ok {
+			buckets[it.Kind] = append(buckets[it.Kind], candEntry{binding: b, key: k})
 		}
 	}
 
-	var uIdx, aIdx, tIdx, cIdx, sIdx int
+	// First pass: bind all tool calls by unique ToolCallID.
 	for i := range r.items {
 		it := &r.items[i]
-		var (
-			b  EntryBinding
-			ok bool
-		)
-		switch it.Kind {
-		case ItemToolCall:
-			if it.ToolCall != nil && it.ToolCall.ToolCallID != "" {
-				b, ok = toolByCallID[it.ToolCall.ToolCallID]
-			}
-		case ItemUser:
-			if uIdx < len(replayedUsers) {
-				b, ok = replayedUsers[uIdx], true
-				uIdx++
-			}
-		case ItemAssistant:
-			if aIdx < len(replayedAssists) {
-				b, ok = replayedAssists[aIdx], true
-				aIdx++
-			}
-		case ItemThinking:
-			if tIdx < len(replayedThinks) {
-				b, ok = replayedThinks[tIdx], true
-				tIdx++
-			}
-		case ItemNotice:
-			if it.Notice != nil {
-				switch it.Notice.Kind {
-				case NoticeCompaction:
-					if cIdx < len(replayedCompactions) {
-						b, ok = replayedCompactions[cIdx], true
-						cIdx++
-					}
-				case NoticeBranchSummary:
-					if sIdx < len(replayedSummaries) {
-						b, ok = replayedSummaries[sIdx], true
-						sIdx++
-					}
-				}
-			}
+		if it.Kind != ItemToolCall || it.EntryID != "" || it.ToolCall == nil || it.ToolCall.ToolCallID == "" {
+			continue
 		}
-		if ok {
+		if b, ok := toolByCallID[it.ToolCall.ToolCallID]; ok {
 			it.EntryID = b.EntryID
 			it.ParentEntryID = b.ParentEntryID
 			bindings[it.ID] = b
+			boundIDs[b.EntryID] = true
+		}
+	}
+
+	// Second pass: match remaining unbound items backwards by exact content key
+	// so unpersisted leading/aborted items stay unbound instead of shifting IDs.
+	cursors := make(map[ItemKind]int, len(buckets))
+	for kind, list := range buckets {
+		cursors[kind] = len(list) - 1
+	}
+
+	for i := len(r.items) - 1; i >= 0; i-- {
+		it := &r.items[i]
+		if it.EntryID != "" || it.Kind == ItemToolCall {
+			continue
+		}
+		wantKey, ok := itemMatchKey(*it)
+		if !ok {
+			continue
+		}
+		list := buckets[it.Kind]
+		if len(list) == 0 {
+			continue
+		}
+		cur, hasCur := cursors[it.Kind]
+		if !hasCur || cur < 0 {
+			continue
+		}
+		for cur >= 0 {
+			cand := list[cur]
+			if cand.key == wantKey && (it.Kind != ItemUser || !boundIDs[cand.binding.EntryID]) {
+				it.EntryID = cand.binding.EntryID
+				it.ParentEntryID = cand.binding.ParentEntryID
+				bindings[it.ID] = cand.binding
+				boundIDs[cand.binding.EntryID] = true
+				cur--
+				break
+			}
+			cur--
+		}
+		if cur >= -1 {
+			// Only consume candidate cursor when a match was actually found.
+			if it.EntryID != "" {
+				cursors[it.Kind] = cur
+			}
 		}
 	}
 	return bindings
+}
+
+func itemMatchKey(it Item) (string, bool) {
+	switch it.Kind {
+	case ItemUser:
+		if it.User == nil {
+			return "", false
+		}
+		return fmt.Sprintf("u:%d:%s", len(it.User.Images), strings.TrimSpace(it.User.Text)), true
+	case ItemAssistant:
+		if it.Assistant == nil {
+			return "", false
+		}
+		return "a:" + strings.TrimSpace(it.Assistant.Text), true
+	case ItemThinking:
+		if it.Thinking == nil {
+			return "", false
+		}
+		return "t:" + strings.TrimSpace(it.Thinking.Text), true
+	case ItemNotice:
+		if it.Notice == nil {
+			return "", false
+		}
+		switch it.Notice.Kind {
+		case NoticeCompaction, NoticeBranchSummary:
+			return fmt.Sprintf("n:%s:%s", it.Notice.Kind, strings.TrimSpace(it.Notice.Body)), true
+		default:
+			return "", false
+		}
+	default:
+		return "", false
+	}
 }
 
 // Apply consumes one agent.Event and returns the resulting incremental patches.

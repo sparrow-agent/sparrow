@@ -16,6 +16,53 @@ type BranchEditTarget struct {
 	OriginalText  string
 }
 
+// ExportTarget is an immutable snapshot of the session being exported, captured
+// before opening the asynchronous native Save dialog so concurrent session
+// switches can never export the wrong conversation.
+type ExportTarget struct {
+	SessionID string
+	Gen       uint64
+	Title     string
+	LeafID    string
+}
+
+// CaptureExportTarget atomically captures the currently displayed session for export.
+func (s *ChatState) CaptureExportTarget() (ExportTarget, bool) {
+	if s == nil || s.disposed.Load() {
+		return ExportTarget{}, false
+	}
+	s.bufMu.Lock()
+	defer s.bufMu.Unlock()
+	if s.disposed.Load() || s.sessionGen != s.displayedGen || s.activeSessionID != s.displayedSessionID || s.displayedSessionID == "" {
+		return ExportTarget{}, false
+	}
+	return ExportTarget{
+		SessionID: s.displayedSessionID,
+		Gen:       s.displayedGen,
+		Title:     s.Title.Peek(),
+		LeafID:    s.CurrentLeafID.Peek(),
+	}, true
+}
+
+func (s *ChatState) postUIAnySession(fn func()) {
+	if s.disposed.Load() || fn == nil {
+		return
+	}
+	s.bufMu.Lock()
+	c := s.ctx
+	disposed := s.disposed.Load()
+	s.bufMu.Unlock()
+	if disposed || c == nil {
+		return
+	}
+	c.Post(func() {
+		if s.disposed.Load() {
+			return
+		}
+		fn()
+	})
+}
+
 func (s *ChatState) applyTreeUpdateUI(upd *runner.TreeUpdate) {
 	if upd == nil {
 		return
@@ -52,17 +99,42 @@ func (s *ChatState) syncBranchesUI(tree timeline.TreeSnapshot) {
 	for _, r := range rows {
 		eid := r.EntryID.Peek()
 		var target *timeline.BranchPoint
+		var extras []timeline.BranchPoint
 		if eid != "" && repByEntry[eid] == r {
-			if bp, ok := tree.BranchPoints[eid]; ok && len(bp.Siblings) > 1 {
-				cp := bp
-				cp.Siblings = slices.Clone(bp.Siblings)
-				target = &cp
+			all := tree.BranchPointsFor(eid)
+			if len(all) > 0 {
+				last := all[len(all)-1]
+				last.Siblings = slices.Clone(last.Siblings)
+				target = &last
+				if len(all) > 1 {
+					extras = make([]timeline.BranchPoint, len(all)-1)
+					for i := 0; i < len(all)-1; i++ {
+						cp := all[i]
+						cp.Siblings = slices.Clone(cp.Siblings)
+						extras[i] = cp
+					}
+				}
 			}
 		}
 		if !branchPointsEqual(r.Branch.Peek(), target) {
 			r.Branch.Set(target)
 		}
+		if !branchPointSlicesEqual(r.ExtraBranches.Peek(), extras) {
+			r.ExtraBranches.Set(extras)
+		}
 	}
+}
+
+func branchPointSlicesEqual(a, b []timeline.BranchPoint) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !branchPointsEqual(&a[i], &b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func branchPointsEqual(a, b *timeline.BranchPoint) bool {
@@ -230,16 +302,25 @@ func (s *ChatState) SubmitEditFrom(req runner.SendRequest, onDone func(error)) {
 
 	withSummary := s.EditWithSummary.Peek()
 	userEntryID := target.UserEntryID
+	s.submittingEdit = true
 	s.BranchSwitching.Set(true)
 
 	go func() {
 		err := s.runner.EditFromEntry(s.baseCtx, sid, userEntryID, req, withSummary)
-		s.postUI(gen, func() {
-			s.BranchSwitching.Set(false)
-			if err == nil {
-				s.EditingBranch.Set(nil)
-				if s.opts.OnCancelBranchEdit != nil {
-					s.opts.OnCancelBranchEdit(false)
+		// Always deliver per-session completion accounting even if the user
+		// navigated to another session while EditFromEntry was in flight.
+		s.postUIAnySession(func() {
+			s.bufMu.Lock()
+			isCurrent := !s.disposed.Load() && s.sessionGen == gen && s.displayedSessionID == sid
+			s.bufMu.Unlock()
+			if isCurrent {
+				s.submittingEdit = false
+				s.BranchSwitching.Set(false)
+				if err == nil {
+					s.EditingBranch.Set(nil)
+					if s.opts.OnCancelBranchEdit != nil {
+						s.opts.OnCancelBranchEdit(false)
+					}
 				}
 			}
 			if onDone != nil {
@@ -299,24 +380,23 @@ func (s *ChatState) ForkFrom(row *TimelineRow, customTitle string) {
 
 // Export writes the active session to outPath using opts on a background goroutine.
 func (s *ChatState) Export(outPath string, opts session.ExportOptions) {
-	if s.disposed.Load() || s.runner == nil || outPath == "" {
+	target, ok := s.CaptureExportTarget()
+	if !ok {
 		return
 	}
-	s.bufMu.Lock()
-	if s.sessionGen != s.displayedGen || s.activeSessionID != s.displayedSessionID {
-		s.bufMu.Unlock()
-		return
-	}
-	sid := s.displayedSessionID
-	gen := s.displayedGen
-	s.bufMu.Unlock()
-	if sid == "" {
-		return
-	}
+	s.ExportToTarget(target, outPath, opts)
+}
 
+// ExportToTarget writes the previously captured immutable ExportTarget to
+// outPath on a background goroutine so switching sessions while the Save dialog
+// is open can never export the wrong session.
+func (s *ChatState) ExportToTarget(target ExportTarget, outPath string, opts session.ExportOptions) {
+	if s.disposed.Load() || s.runner == nil || outPath == "" || target.SessionID == "" {
+		return
+	}
 	go func() {
-		err := s.runner.ExportSessionToFile(s.baseCtx, sid, outPath, opts)
-		s.postUI(gen, func() {
+		err := s.runner.ExportSessionToFile(s.baseCtx, target.SessionID, outPath, opts)
+		s.postUIAnySession(func() {
 			c := s.uiContext()
 			if c == nil {
 				return

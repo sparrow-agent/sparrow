@@ -309,4 +309,27 @@ func TestForkToNewCwdPreservesHistory(t *testing.T) {
 	if _, err := svc.ForkFromEntry(hdr.ID, "", dstDir, "Bad"); err == nil {
 		t.Fatal("expected error for empty fromEntryID")
 	}
+
+	// Empty session (header only, zero entries) must still fork cleanly via ForkToNewCwd.
+	emptyHdr, err := store.Create(session.Header{
+		Version: session.SchemaVersion,
+		ID:      "empty-orig",
+		Title:   "Empty",
+		Cwd:     srcDir,
+		Model:   "gpt-5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyFork, err := svc.ForkToNewCwd(emptyHdr.ID, dstDir, "Empty Fork")
+	if err != nil {
+		t.Fatalf("ForkToNewCwd on empty session failed: %v", err)
+	}
+	emptyTr, err := store.Get(emptyFork.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyTr.Entries) != 0 || emptyFork.Cwd != dstDir {
+		t.Fatalf("unexpected empty fork: %+v entries=%d", emptyFork, len(emptyTr.Entries))
+	}
 }

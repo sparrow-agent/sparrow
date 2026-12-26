@@ -14,8 +14,8 @@ import (
 )
 
 // SwitchBranch switches an idle session to targetLeafID (empty string switches
-// back to the session root), optionally generating a branch summary of the
-// abandoned path, and broadcasts SessionEventReloaded with the replayed timeline.
+// back to the empty session root), optionally generating a branch summary of
+// the abandoned path, and broadcasts SessionEventReloaded with the replayed timeline.
 func (m *SessionManager) SwitchBranch(ctx context.Context, sessionID, targetLeafID string, withSummary bool) (*SessionSnapshot, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -62,28 +62,15 @@ func (m *SessionManager) SwitchBranch(ctx context.Context, sessionID, targetLeaf
 	}
 
 	sessLeaf := ms.sess.LeafID()
-	tr, getErr := m.store.Get(sessionID)
-	if getErr != nil {
+	explicitRoot := targetLeafID == "" && sessLeaf == ""
+	replayed, postStamp, err := m.replayAtLeaf(sessionID, sessLeaf, explicitRoot, ms.sess.Provider(), ms.sess.Model())
+	if err != nil {
 		ms.abortIdleWriteOp()
-		return nil, getErr
-	}
-	res, resErr := m.store.ResolveBranch(sessionID, sessLeaf)
-	if resErr != nil {
-		ms.abortIdleWriteOp()
-		return nil, resErr
-	}
-	replayed, repErr := timeline.FromTranscript(tr, res)
-	if repErr != nil {
-		ms.abortIdleWriteOp()
-		return nil, repErr
+		return nil, err
 	}
 	newModel := ms.sess.Model()
 	newProvider := ms.sess.Provider()
 	newThinking := ms.sess.ThinkingLevel()
-	if win := m.lookupContextWindow(newProvider, newModel); win > 0 {
-		timeline.ApplyContextWindow(&replayed.Usage, win)
-	}
-	postStamp := stampFromTranscript(tr, sessLeaf)
 	detectedConflict := false
 
 	ms.mu.Lock()
@@ -93,6 +80,7 @@ func (m *SessionManager) SwitchBranch(ctx context.Context, sessionID, targetLeaf
 	ms.provider = newProvider
 	ms.thinkingLevel = newThinking
 	ms.leafID = sessLeaf
+	ms.explicitRoot = explicitRoot
 	ms.stamp = postStamp
 	ms.lastActiveAt = m.clock()
 	ms.reducer.Reset(replayed)
@@ -126,8 +114,11 @@ func (m *SessionManager) SwitchBranch(ctx context.Context, sessionID, targetLeaf
 	return snap, nil
 }
 
-// EditFromEntry creates a sibling branch at userEntryID's parent entry
-// (including "" for the first message in a session) and immediately sends req.
+// EditFromEntry atomically reserves the session, validates req against the
+// target parent branch, switches to userEntryID's parent entry (including ""
+// for the first message in a session), and transitions directly into running
+// req without exposing an intermediate idle window where another operation
+// could hijack the branch.
 func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntryID string, req SendRequest, withSummary bool) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -141,12 +132,19 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 	if strings.TrimSpace(userEntryID) == "" {
 		return fmt.Errorf("runner: userEntryID must not be empty")
 	}
-	if m.getSession(sessionID) == nil {
+	ms := m.getSession(sessionID)
+	if ms == nil {
 		return ErrSessionNotOpen
+	}
+
+	preStamp, err := ms.beginIdleWriteOp(false)
+	if err != nil {
+		return err
 	}
 
 	tr, err := m.store.Get(sessionID)
 	if err != nil {
+		ms.abortIdleWriteOp()
 		return err
 	}
 	var target *session.Entry
@@ -157,16 +155,182 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 		}
 	}
 	if target == nil {
+		ms.abortIdleWriteOp()
 		return fmt.Errorf("%w: %s", session.ErrEntryNotFound, userEntryID)
 	}
 	if target.Type != session.EntryTypeMessage || target.Message == nil || target.Message.Role != session.RoleUser {
+		ms.abortIdleWriteOp()
 		return fmt.Errorf("runner: entry %s is not a user message", userEntryID)
 	}
 
-	if _, err := m.SwitchBranch(ctx, sessionID, target.ParentID, withSummary); err != nil {
+	targetParent := target.ParentID
+	targetProvider := tr.Header.Provider
+	targetModel := tr.Header.Model
+	if targetParent != "" {
+		if res, resErr := m.store.ResolveBranch(sessionID, targetParent); resErr == nil {
+			if res.ActiveProvider != "" {
+				targetProvider = res.ActiveProvider
+			}
+			if res.ActiveModel != "" {
+				targetModel = res.ActiveModel
+			}
+		}
+	}
+
+	// Prepare and validate payload BEFORE mutating the active branch.
+	parts, imgRefs, err := m.prepareContentParts(targetProvider, targetModel, req)
+	if err != nil {
+		ms.abortIdleWriteOp()
 		return err
 	}
-	return m.Send(ctx, sessionID, req)
+
+	var opts []agent.SwitchLeafOption
+	if withSummary {
+		opts = append(opts, agent.WithBranchSummary())
+	}
+	if opErr := ms.sess.SwitchLeaf(ctx, targetParent, opts...); opErr != nil {
+		ms.abortIdleWriteOp()
+		return opErr
+	}
+
+	sessLeaf := ms.sess.LeafID()
+	explicitRoot := targetParent == "" && sessLeaf == ""
+	newModel := ms.sess.Model()
+	newProvider := ms.sess.Provider()
+	newThinking := ms.sess.ThinkingLevel()
+
+	replayed, postStamp, err := m.replayAtLeaf(sessionID, sessLeaf, explicitRoot, newProvider, newModel)
+	if err != nil {
+		ms.abortIdleWriteOp()
+		return err
+	}
+
+	runCtx, runCancel := context.WithCancel(m.baseCtx)
+	runDone := make(chan struct{})
+
+	// Acquire m.mu before ms.mu so bgWG.Add is strictly serialized with Close.
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		ms.abortIdleWriteOp()
+		runCancel()
+		close(runDone)
+		return agent.ErrSessionClosed
+	}
+	ms.mu.Lock()
+	if ms.closed {
+		ms.opInFlight = false
+		ms.mu.Unlock()
+		m.mu.Unlock()
+		runCancel()
+		close(runDone)
+		return agent.ErrSessionClosed
+	}
+
+	ms.opInFlight = false
+	ms.model = newModel
+	ms.provider = newProvider
+	ms.thinkingLevel = newThinking
+	ms.leafID = sessLeaf
+	ms.explicitRoot = explicitRoot
+	ms.stamp = postStamp
+	ms.reducer.Reset(replayed)
+
+	var sessEvents []SessionEvent
+	detectedConflict := false
+	if conflictsAfterSwitchBranch(preStamp, sessLeaf, withSummary, postStamp) && !ms.hasConflict {
+		ms.hasConflict = true
+		detectedConflict = true
+		p := ms.reducer.AppendNotice(timeline.NoticeWarning, timeline.NoticeConflict, "检测到外部修改冲突", externalConflictMessage)
+		sessEvents = append(sessEvents, SessionEvent{SessionID: sessionID, Kind: SessionEventPatch, Patch: &p})
+	}
+	if detectedConflict {
+		// Conflict detected after switching; return conflict without launching run.
+		ms.state = StateIdle
+		snap := ms.snapshotLocked()
+		st := snap.Status
+		sessEvents = append(sessEvents,
+			SessionEvent{SessionID: sessionID, Kind: SessionEventConflict, Message: externalConflictMessage},
+			SessionEvent{SessionID: sessionID, Kind: SessionEventReloaded, Snapshot: snap},
+			SessionEvent{SessionID: sessionID, Kind: SessionEventStatus, Status: &st},
+		)
+		shouldDispatch := ms.enqueueLocked(sessEvents, []GlobalEvent{{SessionID: sessionID, Status: &st, ListDirty: true}})
+		ms.mu.Unlock()
+		m.mu.Unlock()
+		runCancel()
+		close(runDone)
+		if shouldDispatch {
+			ms.flushEvents()
+		}
+		return ErrExternalConflict
+	}
+
+	// Atomically transition from op reservation into active run.
+	ms.runInFlight = true
+	ms.state = StateRunning
+	ms.lastActiveAt = m.clock()
+	ms.lastError = ""
+	ms.preRunStamp = postStamp
+	ms.settledSeen = false
+	ms.runCancel = runCancel
+	ms.runDone = runDone
+
+	reloadedSnap := ms.snapshotLocked()
+	userPatch := ms.reducer.AppendUserMessage(req.Text, imgRefs, "")
+	ms.hasSentMsg = true
+	st := ms.statusLocked()
+	sessEvents = append(sessEvents,
+		SessionEvent{SessionID: sessionID, Kind: SessionEventReloaded, Snapshot: reloadedSnap},
+		SessionEvent{SessionID: sessionID, Kind: SessionEventPatch, Patch: &userPatch},
+		SessionEvent{SessionID: sessionID, Kind: SessionEventStatus, Status: &st},
+	)
+	shouldDispatch := ms.enqueueLocked(sessEvents, []GlobalEvent{{SessionID: sessionID, Status: &st}})
+	m.bgWG.Add(1)
+	ms.mu.Unlock()
+	m.mu.Unlock()
+
+	// Start the run goroutine BEFORE flushing callbacks so subscribers cannot deadlock Close().
+	go func() {
+		defer m.bgWG.Done()
+		defer close(runDone)
+		defer runCancel()
+
+		if err := runCtx.Err(); err != nil {
+			ms.finishRun(err)
+			return
+		}
+		_, runErr := ms.sess.StreamContent(runCtx, parts, nil)
+		ms.finishRun(runErr)
+	}()
+
+	if shouldDispatch {
+		ms.flushEvents()
+	}
+	return nil
+}
+
+func (m *SessionManager) replayAtLeaf(sessionID, sessLeaf string, explicitRoot bool, provider, model string) (timeline.Snapshot, storeStamp, error) {
+	tr, getErr := m.store.Get(sessionID)
+	if getErr != nil {
+		return timeline.Snapshot{}, storeStamp{}, getErr
+	}
+	var res *session.BranchResolution
+	if !(explicitRoot && sessLeaf == "") {
+		var resErr error
+		res, resErr = m.store.ResolveBranch(sessionID, sessLeaf)
+		if resErr != nil {
+			return timeline.Snapshot{}, storeStamp{}, resErr
+		}
+	}
+	replayed, repErr := timeline.FromTranscriptAtLeaf(tr, res, sessLeaf, explicitRoot)
+	if repErr != nil {
+		return timeline.Snapshot{}, storeStamp{}, repErr
+	}
+	if win := m.lookupContextWindow(provider, model); win > 0 {
+		timeline.ApplyContextWindow(&replayed.Usage, win)
+	}
+	postStamp := stampFromTranscriptAt(tr, sessLeaf, explicitRoot)
+	return replayed, postStamp, nil
 }
 
 // ForkSession forks sessionID at fromEntryID into a new independent session.
@@ -294,14 +458,18 @@ func (m *SessionManager) SessionTree(ctx context.Context, sessionID string) (tim
 		return timeline.TreeSnapshot{}, err
 	}
 	activeLeaf := tr.LeafID
+	useLatest := true
 	if ms := m.getSession(sessionID); ms != nil {
 		ms.mu.Lock()
-		if ms.leafID != "" {
+		if ms.explicitRoot && ms.leafID == "" {
+			activeLeaf = ""
+			useLatest = false
+		} else if ms.leafID != "" {
 			activeLeaf = ms.leafID
 		}
 		ms.mu.Unlock()
 	}
-	return timeline.BuildTree(tr, activeLeaf), nil
+	return timeline.BuildTreeAtLeaf(tr, activeLeaf, useLatest), nil
 }
 
 func (ms *managedSession) abortIdleWriteOp() {

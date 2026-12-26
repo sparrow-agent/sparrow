@@ -218,3 +218,158 @@ checkPreserved:
 		t.Fatalf("unexpected export opts: %+v", gotExport)
 	}
 }
+
+func TestStaleTreeUpdatedClearedByNewerReloaded(t *testing.T) {
+	fr := newFakeChatRunner()
+	cs := NewChatState(fr, ChatStateOptions{})
+	defer cs.Dispose()
+
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+	}, 400, 300)
+
+	bindFake(cs, fr, &runner.SessionSnapshot{
+		SessionID: "s-ord",
+		Epoch:     1,
+		Seq:       1,
+		LeafID:    "leaf-0",
+		Status:    runner.SessionStatus{SessionID: "s-ord", State: runner.StateIdle},
+		Timeline: timeline.Snapshot{
+			Items: []timeline.Item{{ID: "u0", Kind: timeline.ItemUser, User: &timeline.UserItem{Text: "init"}}},
+		},
+	})
+	tt.Frame()
+
+	// Enqueue stale TreeUpdated followed by newer Reloaded in the same UI flush batch.
+	fr.emit("s-ord", runner.SessionEvent{
+		SessionID: "s-ord",
+		Epoch:     1,
+		Seq:       2,
+		Kind:      runner.SessionEventTreeUpdated,
+		Tree: &runner.TreeUpdate{
+			LeafID: "leaf-stale",
+			Tree:   timeline.TreeSnapshot{CurrentLeafID: "leaf-stale", LeafCount: 99},
+		},
+	})
+	fr.emit("s-ord", runner.SessionEvent{
+		SessionID: "s-ord",
+		Epoch:     1,
+		Seq:       3,
+		Kind:      runner.SessionEventReloaded,
+		Snapshot: &runner.SessionSnapshot{
+			SessionID: "s-ord",
+			Epoch:     1,
+			Seq:       3,
+			LeafID:    "leaf-new",
+			Tree:      timeline.TreeSnapshot{CurrentLeafID: "leaf-new", LeafCount: 2},
+			Status:    runner.SessionStatus{SessionID: "s-ord", State: runner.StateIdle},
+			Timeline: timeline.Snapshot{
+				Items: []timeline.Item{{ID: "u-new", EntryID: "leaf-new", Kind: timeline.ItemUser, User: &timeline.UserItem{Text: "new"}}},
+			},
+		},
+	})
+	tt.Frame()
+
+	if cs.CurrentLeafID.Peek() != "leaf-new" || cs.Tree.Peek().LeafCount != 2 {
+		t.Fatalf("stale TreeUpdated overwrote Reloaded: leaf=%q count=%d", cs.CurrentLeafID.Peek(), cs.Tree.Peek().LeafCount)
+	}
+}
+
+type blockingEditAppRunner struct {
+	stubFullAppRunner
+	editStarted chan struct{}
+	editRelease chan error
+}
+
+func (r *blockingEditAppRunner) EditFromEntry(_ context.Context, _, _ string, _ runner.SendRequest, _ bool) error {
+	r.editStarted <- struct{}{}
+	return <-r.editRelease
+}
+
+func TestBranchEditAtoBtoAClearsSubmittingAndPreservesStash(t *testing.T) {
+	fr := &blockingEditAppRunner{
+		editStarted: make(chan struct{}, 2),
+		editRelease: make(chan error, 2),
+	}
+	fp := &fakeSidebarProjects{}
+	cat := config.NewCatalog([]config.ModelEntry{{ID: "gpt-5", Provider: "openai"}})
+	app := NewAppStore(fr, fp, cat)
+	defer app.Dispose()
+
+	tt := ui.NewTester(func() {
+		app.Bind(ui.Current())
+	}, 400, 300)
+
+	snapA := &runner.SessionSnapshot{
+		SessionID: "A",
+		LeafID:    "a-u1",
+		Status:    runner.SessionStatus{SessionID: "A", State: runner.StateIdle},
+		Timeline:  timeline.Snapshot{Items: []timeline.Item{{ID: "user:a-u1", EntryID: "a-u1", Kind: timeline.ItemUser, User: &timeline.UserItem{Text: "hist A"}}}},
+	}
+	snapB := &runner.SessionSnapshot{
+		SessionID: "B",
+		LeafID:    "b-u1",
+		Status:    runner.SessionStatus{SessionID: "B", State: runner.StateIdle},
+		Timeline:  timeline.Snapshot{Items: []timeline.Item{{ID: "user:b-u1", EntryID: "b-u1", Kind: timeline.ItemUser, User: &timeline.UserItem{Text: "hist B"}}}},
+	}
+
+	// Verify A draft stash survives A -> B -> A.
+	app.Chat.ApplySnapshot(snapA)
+	app.Composer.Draft.Set("real unsent draft A")
+	app.Chat.StartEditFrom(app.Chat.Items.Peek()[0])
+	app.Chat.ApplySnapshot(snapB)
+	tt.Frame()
+	app.Chat.ApplySnapshot(snapA)
+	tt.Frame()
+	if app.Composer.Draft.Peek() != "real unsent draft A" {
+		t.Fatalf("expected original draft A restored after A->B->A, got %q", app.Composer.Draft.Peek())
+	}
+
+	// Verify same-session Reloaded during SubmitEditFrom does not clear EditingBranch if Send later fails.
+	app.Chat.StartEditFrom(app.Chat.Items.Peek()[0])
+	app.Composer.Draft.Set("edited A")
+	app.Composer.SubmitSend()
+	<-fr.editStarted
+	app.Chat.ApplySnapshot(&runner.SessionSnapshot{
+		SessionID: "A",
+		LeafID:    "",
+		Status:    runner.SessionStatus{SessionID: "A", State: runner.StateIdle},
+	})
+	tt.Frame()
+	fr.editRelease <- errors.New("send failed after switch")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if !app.Composer.Submitting.Peek() {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if app.Chat.EditingBranch.Peek() == nil {
+		t.Fatal("same-session Reloaded during EditFromEntry must preserve EditingBranch on failure")
+	}
+	app.Chat.CancelEditFrom()
+
+	// Verify submittingBySession["A"] is cleaned up even if completed while viewing B.
+	app.Chat.ApplySnapshot(snapA)
+	tt.Frame()
+	app.Chat.StartEditFrom(app.Chat.Items.Peek()[0])
+	app.Composer.Draft.Set("edited A2")
+	app.Composer.SubmitSend()
+	<-fr.editStarted
+	app.Chat.ApplySnapshot(snapB)
+	tt.Frame()
+	fr.editRelease <- errors.New("edit failed")
+
+	// Pump frames while on B so postUIAnySession executes onDone while viewing B.
+	for i := 0; i < 20; i++ {
+		tt.Frame()
+		time.Sleep(5 * time.Millisecond)
+	}
+	app.Chat.ApplySnapshot(snapA)
+	tt.Frame()
+	if app.Composer.Submitting.Peek() {
+		t.Fatal("Submitting remained stuck true after cross-session EditFromEntry completion")
+	}
+}

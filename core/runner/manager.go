@@ -83,6 +83,7 @@ type managedSession struct {
 	provider      string
 	thinkingLevel string
 	leafID        string
+	explicitRoot  bool
 	state         RunState
 	runInFlight   bool
 	opInFlight    bool
@@ -485,6 +486,7 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	}
 	ms.runInFlight = true
 	baseStamp := ms.stamp
+	explicitRoot := ms.explicitRoot
 	provider := ms.provider
 	model := ms.model
 	ms.mu.Unlock()
@@ -498,7 +500,7 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	}
 
 	// Optimistic concurrency check before sending.
-	currentStamp, err := readStoreStamp(m.store, sessionID, sessLeaf)
+	currentStamp, err := readStoreStamp(m.store, sessionID, sessLeaf, explicitRoot && sessLeaf == "")
 	if err != nil {
 		releaseBusy()
 		return err
@@ -642,34 +644,18 @@ func (ms *managedSession) finishRun(runErr error) {
 	}
 
 	sessLeaf := ms.sess.LeafID()
+	ms.mu.Lock()
+	explicitRoot := ms.explicitRoot && sessLeaf == ""
+	ms.mu.Unlock()
 
 	// Post-run optimistic conflict check and lightweight tree/EntryID sync.
-	var (
-		postStamp storeStamp
-		stampErr  error
-		treeSync  *TreeUpdate
-		replayed  timeline.Snapshot
-	)
-	tr, getErr := ms.mgr.store.Get(ms.id)
-	if getErr != nil {
-		stampErr = getErr
-	} else {
-		postStamp = stampFromTranscript(tr, sessLeaf)
-		if res, resErr := ms.mgr.store.ResolveBranch(ms.id, sessLeaf); resErr == nil {
-			if snap, repErr := timeline.FromTranscript(tr, res); repErr == nil {
-				replayed = snap
-				treeSync = &TreeUpdate{
-					LeafID: sessLeaf,
-					Tree:   snap.Tree,
-				}
-			}
-		}
-	}
+	postStamp, stampErr, treeSync, replayed := ms.readTreeSync(sessLeaf, explicitRoot)
 	var sessEvents []SessionEvent
 	detectedConflict := false
 
 	ms.mu.Lock()
 	ms.leafID = sessLeaf
+	ms.explicitRoot = explicitRoot
 	if treeSync != nil {
 		bindings := ms.reducer.SyncEntryIDs(replayed.Items, sessLeaf, treeSync.Tree)
 		treeSync.EntryByID = bindings
@@ -831,9 +817,12 @@ func (m *SessionManager) SetModel(ctx context.Context, sessionID, model string, 
 
 	opErr := ms.sess.SetModel(model, opts...)
 	sessLeaf := ms.sess.LeafID()
-	postStamp, stampErr := readStoreStamp(m.store, sessionID, sessLeaf)
+	ms.mu.Lock()
+	explicitRoot := ms.explicitRoot && sessLeaf == ""
+	ms.mu.Unlock()
+	postStamp, stampErr, treeSync, replayed := ms.readTreeSync(sessLeaf, explicitRoot)
 
-	ms.finishIdleWriteOp(preStamp, sessLeaf, postStamp, stampErr, opErr, func() {
+	ms.finishIdleWriteOp(preStamp, sessLeaf, explicitRoot, postStamp, stampErr, opErr, treeSync, replayed, func() {
 		ms.model = ms.sess.Model()
 		ms.provider = ms.sess.Provider()
 		ms.thinkingLevel = ms.sess.ThinkingLevel()
@@ -861,9 +850,12 @@ func (m *SessionManager) SetThinkingLevel(ctx context.Context, sessionID, level 
 
 	opErr := ms.sess.SetThinkingLevel(level)
 	sessLeaf := ms.sess.LeafID()
-	postStamp, stampErr := readStoreStamp(m.store, sessionID, sessLeaf)
+	ms.mu.Lock()
+	explicitRoot := ms.explicitRoot && sessLeaf == ""
+	ms.mu.Unlock()
+	postStamp, stampErr, treeSync, replayed := ms.readTreeSync(sessLeaf, explicitRoot)
 
-	ms.finishIdleWriteOp(preStamp, sessLeaf, postStamp, stampErr, opErr, func() {
+	ms.finishIdleWriteOp(preStamp, sessLeaf, explicitRoot, postStamp, stampErr, opErr, treeSync, replayed, func() {
 		ms.thinkingLevel = ms.sess.ThinkingLevel()
 	}, false)
 	return opErr
@@ -904,9 +896,12 @@ func (m *SessionManager) Compact(ctx context.Context, sessionID, instructions st
 	}
 	res, opErr := ms.sess.Compact(ctx, cOpts...)
 	sessLeaf := ms.sess.LeafID()
-	postStamp, stampErr := readStoreStamp(m.store, sessionID, sessLeaf)
+	ms.mu.Lock()
+	explicitRoot := ms.explicitRoot && sessLeaf == ""
+	ms.mu.Unlock()
+	postStamp, stampErr, treeSync, replayed := ms.readTreeSync(sessLeaf, explicitRoot)
 
-	ms.finishIdleWriteOp(preStamp, sessLeaf, postStamp, stampErr, opErr, nil, true)
+	ms.finishIdleWriteOp(preStamp, sessLeaf, explicitRoot, postStamp, stampErr, opErr, treeSync, replayed, nil, true)
 	return res, opErr
 }
 
@@ -1303,13 +1298,14 @@ func (ms *managedSession) beginIdleWriteOp(compacting bool) (storeStamp, error) 
 	}
 	ms.opInFlight = true
 	baseStamp := ms.stamp
+	explicitRoot := ms.explicitRoot
 	if compacting {
 		ms.state = StateCompacting
 	}
 	ms.mu.Unlock()
 
 	sessLeaf := ms.sess.LeafID()
-	currentStamp, err := readStoreStamp(ms.mgr.store, ms.id, sessLeaf)
+	currentStamp, err := readStoreStamp(ms.mgr.store, ms.id, sessLeaf, explicitRoot && sessLeaf == "")
 	if err != nil {
 		ms.mu.Lock()
 		ms.opInFlight = false
@@ -1326,12 +1322,47 @@ func (ms *managedSession) beginIdleWriteOp(compacting bool) (storeStamp, error) 
 	return currentStamp, nil
 }
 
+func (ms *managedSession) readTreeSync(sessLeaf string, explicitRoot bool) (storeStamp, error, *TreeUpdate, timeline.Snapshot) {
+	tr, getErr := ms.mgr.store.Get(ms.id)
+	if getErr != nil {
+		return storeStamp{}, getErr, nil, timeline.Snapshot{}
+	}
+	postStamp := stampFromTranscriptAt(tr, sessLeaf, explicitRoot)
+	var (
+		treeSync *TreeUpdate
+		replayed timeline.Snapshot
+	)
+	if explicitRoot && sessLeaf == "" {
+		if snap, repErr := timeline.FromTranscriptAtLeaf(tr, nil, "", true); repErr == nil {
+			replayed = snap
+			treeSync = &TreeUpdate{
+				LeafID: "",
+				Tree:   snap.Tree,
+			}
+		}
+		return postStamp, nil, treeSync, replayed
+	}
+	if res, resErr := ms.mgr.store.ResolveBranch(ms.id, sessLeaf); resErr == nil {
+		if snap, repErr := timeline.FromTranscriptAtLeaf(tr, res, sessLeaf, false); repErr == nil {
+			replayed = snap
+			treeSync = &TreeUpdate{
+				LeafID: sessLeaf,
+				Tree:   snap.Tree,
+			}
+		}
+	}
+	return postStamp, nil, treeSync, replayed
+}
+
 func (ms *managedSession) finishIdleWriteOp(
 	preStamp storeStamp,
 	sessLeaf string,
+	explicitRoot bool,
 	postStamp storeStamp,
 	stampErr error,
 	opErr error,
+	treeSync *TreeUpdate,
+	replayed timeline.Snapshot,
 	onSuccess func(),
 	alwaysEmitStatus bool,
 ) {
@@ -1346,7 +1377,17 @@ func (ms *managedSession) finishIdleWriteOp(
 	}
 	if stampErr == nil {
 		ms.leafID = sessLeaf
+		ms.explicitRoot = explicitRoot
 		ms.stamp = postStamp
+		if opErr == nil && treeSync != nil {
+			bindings := ms.reducer.SyncEntryIDs(replayed.Items, sessLeaf, treeSync.Tree)
+			treeSync.EntryByID = bindings
+			sessEvents = append(sessEvents, SessionEvent{
+				SessionID: ms.id,
+				Kind:      SessionEventTreeUpdated,
+				Tree:      treeSync,
+			})
+		}
 		if conflictsAfterRun(preStamp, sessLeaf, postStamp) && !ms.hasConflict {
 			ms.hasConflict = true
 			detectedConflict = true

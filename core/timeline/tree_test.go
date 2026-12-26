@@ -213,3 +213,103 @@ func TestBuildTreeNestedAndClone(t *testing.T) {
 		t.Fatal("CloneTreeSnapshot failed to isolate mutations")
 	}
 }
+
+func TestBuildTreeAtEmptyRoot(t *testing.T) {
+	base := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	tr := &session.Transcript{
+		LeafID: "a1",
+		Entries: []session.Entry{
+			mkMsgEntry("u1", "", base, session.RoleUser, "q1"),
+			mkMsgEntry("a1", "u1", base.Add(time.Second), session.RoleAssistant, "a1"),
+		},
+	}
+	snap, err := FromTranscriptAtLeaf(tr, nil, "", true)
+	if err != nil {
+		t.Fatalf("FromTranscriptAtLeaf: %v", err)
+	}
+	if snap.LeafID != "" || len(snap.Items) != 0 {
+		t.Fatalf("expected empty root replay, got leaf=%q items=%d", snap.LeafID, len(snap.Items))
+	}
+	if len(snap.Tree.Nodes) != 2 {
+		t.Fatalf("expected full tree preserved at empty root, got %d nodes", len(snap.Tree.Nodes))
+	}
+	for _, n := range snap.Tree.Nodes {
+		if n.OnActivePath {
+			t.Fatalf("no node should be on active path at empty root: %+v", n)
+		}
+	}
+}
+
+func TestSyncEntryIDsSkipsUnpersistedLeadingMessages(t *testing.T) {
+	base := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
+
+	// Case 1: distinct text [unpersisted "aborted", persisted "ok"] vs replay ["ok"].
+	r1 := NewReducer(func() time.Time { return base })
+	r1.AppendUserMessage("aborted", nil, "")
+	r1.AppendUserMessage("ok", nil, "")
+	r1.SyncEntryIDs([]Item{
+		{ID: "user:e-ok", EntryID: "e-ok", Kind: ItemUser, User: &UserItem{Text: "ok"}},
+	}, "e-ok", TreeSnapshot{CurrentLeafID: "e-ok"})
+	snap1 := r1.Snapshot()
+	if snap1.Items[0].EntryID != "" {
+		t.Fatalf("unpersisted row must remain unbound, got %q", snap1.Items[0].EntryID)
+	}
+	if snap1.Items[1].EntryID != "e-ok" {
+		t.Fatalf("persisted row should bind e-ok, got %q", snap1.Items[1].EntryID)
+	}
+
+	// Case 2: duplicate text [unpersisted "hi", persisted "hi"] vs replay ["hi"].
+	r2 := NewReducer(func() time.Time { return base })
+	r2.AppendUserMessage("hi", nil, "")
+	r2.AppendUserMessage("hi", nil, "")
+	r2.SyncEntryIDs([]Item{
+		{ID: "user:e-hi2", EntryID: "e-hi2", Kind: ItemUser, User: &UserItem{Text: "hi"}},
+	}, "e-hi2", TreeSnapshot{CurrentLeafID: "e-hi2"})
+	snap2 := r2.Snapshot()
+	if snap2.Items[0].EntryID != "" || snap2.Items[1].EntryID != "e-hi2" {
+		t.Fatalf("backward match failed on duplicate text: items=%+v", snap2.Items)
+	}
+}
+
+func TestBuildTreeMetadataNestedForkDeterministic(t *testing.T) {
+	base := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+	tr := &session.Transcript{
+		Entries: []session.Entry{
+			{
+				ID:        "meta-m",
+				ParentID:  "",
+				Timestamp: base,
+				Type:      session.EntryTypeModelChange,
+				ModelChange: &session.ModelChangeData{
+					Provider: "openai",
+					Model:    "gpt-5",
+				},
+			},
+			mkMsgEntry("u1", "meta-m", base.Add(time.Second), session.RoleUser, "u1"),
+			mkMsgEntry("u2", "meta-m", base.Add(2*time.Second), session.RoleUser, "u2"),
+			mkMsgEntry("u3", "", base.Add(3*time.Second), session.RoleUser, "u3"),
+		},
+	}
+
+	for _, active := range []string{"u1", "u2"} {
+		for iter := 0; iter < 20; iter++ {
+			tree := BuildTreeAtLeaf(tr, active, false)
+			all := tree.BranchPointsFor(active)
+			if len(all) != 2 {
+				t.Fatalf("active=%s iter=%d: expected 2 branch points (outer + inner), got %d: %+v", active, iter, len(all), all)
+			}
+			// Outer fork at root ("") must come first, inner fork at meta-m second.
+			if all[0].ParentEntryID != "" || all[1].ParentEntryID != "meta-m" {
+				t.Fatalf("active=%s iter=%d: wrong fork ordering: %+v", active, iter, all)
+			}
+			// Inner fork must point directly to active sibling.
+			if all[1].Siblings[all[1].ActiveIndex].EntryID != active {
+				t.Fatalf("active=%s iter=%d: inner fork active mismatch: %+v", active, iter, all[1])
+			}
+			// Outer fork must anchor directly at active row (u2 when u2 is active).
+			if all[0].ActiveEntryID != active {
+				t.Fatalf("active=%s iter=%d: outer fork must anchor at %s, got %s", active, iter, active, all[0].ActiveEntryID)
+			}
+		}
+	}
+}

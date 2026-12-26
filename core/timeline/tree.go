@@ -44,10 +44,27 @@ type TreeNode struct {
 
 // TreeSnapshot captures the full navigable tree topology for a session.
 type TreeSnapshot struct {
-	CurrentLeafID string                 `json:"currentLeafId,omitempty"`
-	BranchPoints  map[string]BranchPoint `json:"branchPoints,omitempty"`
-	Nodes         []TreeNode             `json:"nodes,omitempty"`
-	LeafCount     int                    `json:"leafCount"`
+	CurrentLeafID     string                   `json:"currentLeafId,omitempty"`
+	BranchPoints      map[string]BranchPoint   `json:"branchPoints,omitempty"`
+	ExtraBranchPoints map[string][]BranchPoint `json:"extraBranchPoints,omitempty"`
+	Nodes             []TreeNode               `json:"nodes,omitempty"`
+	LeafCount         int                      `json:"leafCount"`
+}
+
+// BranchPointsFor returns all navigable branch points anchored at entryID in
+// deterministic outermost-to-innermost order.
+func (ts TreeSnapshot) BranchPointsFor(entryID string) []BranchPoint {
+	if entryID == "" {
+		return nil
+	}
+	var out []BranchPoint
+	if extras := ts.ExtraBranchPoints[entryID]; len(extras) > 0 {
+		out = append(out, extras...)
+	}
+	if bp, ok := ts.BranchPoints[entryID]; ok && len(bp.Siblings) > 1 {
+		out = append(out, bp)
+	}
+	return out
 }
 
 // EntryBinding maps a live timeline item back to its persisted JSONL entry IDs.
@@ -72,6 +89,20 @@ func CloneTreeSnapshot(ts TreeSnapshot) TreeSnapshot {
 			out.BranchPoints[k] = cp
 		}
 	}
+	if len(ts.ExtraBranchPoints) > 0 {
+		out.ExtraBranchPoints = make(map[string][]BranchPoint, len(ts.ExtraBranchPoints))
+		for k, list := range ts.ExtraBranchPoints {
+			cpList := make([]BranchPoint, len(list))
+			for i, bp := range list {
+				cp := bp
+				if len(bp.Siblings) > 0 {
+					cp.Siblings = append([]BranchSibling(nil), bp.Siblings...)
+				}
+				cpList[i] = cp
+			}
+			out.ExtraBranchPoints[k] = cpList
+		}
+	}
 	if len(ts.Nodes) > 0 {
 		out.Nodes = append([]TreeNode(nil), ts.Nodes...)
 	}
@@ -81,16 +112,23 @@ func CloneTreeSnapshot(ts TreeSnapshot) TreeSnapshot {
 // BuildTree builds a deterministic navigable tree snapshot from tr relative to
 // activeLeafID. When activeLeafID is empty, tr.LeafID (or the last entry) is used.
 func BuildTree(tr *session.Transcript, activeLeafID string) TreeSnapshot {
+	return BuildTreeAtLeaf(tr, activeLeafID, true)
+}
+
+// BuildTreeAtLeaf builds a deterministic navigable tree snapshot from tr.
+// When useLatestIfEmpty is false and activeLeafID == "", the session is treated
+// as positioned at the empty root (no active path) while preserving all nodes.
+func BuildTreeAtLeaf(tr *session.Transcript, activeLeafID string, useLatestIfEmpty bool) TreeSnapshot {
 	if tr == nil || len(tr.Entries) == 0 {
 		return TreeSnapshot{CurrentLeafID: activeLeafID}
 	}
 
 	leafID := activeLeafID
-	if leafID == "" {
+	if leafID == "" && useLatestIfEmpty {
 		leafID = tr.LeafID
-	}
-	if leafID == "" {
-		leafID = tr.Entries[len(tr.Entries)-1].ID
+		if leafID == "" {
+			leafID = tr.Entries[len(tr.Entries)-1].ID
+		}
 	}
 
 	byID := make(map[string]session.Entry, len(tr.Entries))
@@ -110,11 +148,31 @@ func BuildTree(tr *session.Transcript, activeLeafID string) TreeSnapshot {
 		children[pid] = list
 	}
 
-	activePath := session.PathToLeaf(tr.Entries, leafID)
+	var activePath []session.Entry
+	if leafID != "" {
+		activePath = session.PathToLeaf(tr.Entries, leafID)
+	}
 	onActive := make(map[string]bool, len(activePath))
 	for _, e := range activePath {
 		onActive[e.ID] = true
 	}
+
+	// Precompute node depth over the real entry graph for deterministic fork ordering.
+	depthOf := make(map[string]int, len(tr.Entries))
+	depthOf[""] = 0
+	var assignDepth func(pid string, d int)
+	depthSeen := make(map[string]bool, len(tr.Entries))
+	assignDepth = func(pid string, d int) {
+		for _, k := range children[pid] {
+			if depthSeen[k.ID] {
+				continue
+			}
+			depthSeen[k.ID] = true
+			depthOf[k.ID] = d + 1
+			assignDepth(k.ID, d+1)
+		}
+	}
+	assignDepth("", 0)
 
 	// Precompute real leaf count and latest descendant leaf per entry.
 	leafCount := 0
@@ -161,9 +219,11 @@ func BuildTree(tr *session.Transcript, activeLeafID string) TreeSnapshot {
 	}
 
 	// Resolve first visible entry descending from an entry (piercing metadata nodes).
-	var firstVisibleInSubtree func(id string) (session.Entry, bool)
+	// When preferActive is true, descend along the active path first so the
+	// branch point is always anchored to a row mounted on the active timeline.
+	var firstVisibleInSubtree func(id string, preferActive bool) (session.Entry, bool)
 	vis := make(map[string]bool)
-	firstVisibleInSubtree = func(id string) (session.Entry, bool) {
+	firstVisibleInSubtree = func(id string, preferActive bool) (session.Entry, bool) {
 		if vis[id] {
 			return session.Entry{}, false
 		}
@@ -177,20 +237,45 @@ func BuildTree(tr *session.Transcript, activeLeafID string) TreeSnapshot {
 		if isVisibleTreeEntry(e) {
 			return e, true
 		}
-		for _, k := range children[id] {
-			if found, ok := firstVisibleInSubtree(k.ID); ok {
+		kids := children[id]
+		if preferActive {
+			for _, k := range kids {
+				if onActive[k.ID] || subtreeHasActive(k.ID, children, onActive) {
+					if found, ok := firstVisibleInSubtree(k.ID, true); ok {
+						return found, true
+					}
+				}
+			}
+		}
+		for _, k := range kids {
+			if found, ok := firstVisibleInSubtree(k.ID, false); ok {
 				return found, true
 			}
 		}
 		return session.Entry{}, false
 	}
 
+	// Sort fork parent keys deterministically by (depth ASC, parentID ASC) so
+	// nested metadata forks always resolve in outermost-to-innermost order.
+	parentIDs := make([]string, 0, len(children))
+	for pid, kids := range children {
+		if len(kids) >= 2 {
+			parentIDs = append(parentIDs, pid)
+		}
+	}
+	sort.Slice(parentIDs, func(i, j int) bool {
+		di, dj := depthOf[parentIDs[i]], depthOf[parentIDs[j]]
+		if di != dj {
+			return di < dj
+		}
+		return parentIDs[i] < parentIDs[j]
+	})
+
 	// Build branch points at any real parentID with >= 2 visible child subtrees.
 	var branchPoints map[string]BranchPoint
-	for pid, kids := range children {
-		if len(kids) < 2 {
-			continue
-		}
+	var extraBranchPoints map[string][]BranchPoint
+	for _, pid := range parentIDs {
+		kids := children[pid]
 		type candBranch struct {
 			rawID   string
 			visible session.Entry
@@ -199,15 +284,14 @@ func BuildTree(tr *session.Transcript, activeLeafID string) TreeSnapshot {
 		}
 		var cands []candBranch
 		for _, k := range kids {
-			visEntry, ok := firstVisibleInSubtree(k.ID)
+			// Check whether subtree contains the active path first.
+			isAct := onActive[k.ID] || subtreeHasActive(k.ID, children, onActive)
+			visEntry, ok := firstVisibleInSubtree(k.ID, isAct)
 			if !ok {
 				continue
 			}
-			// Mark branch active if either the raw child or its resolved visible entry is on the active path.
-			isAct := onActive[k.ID] || onActive[visEntry.ID]
-			if !isAct {
-				// Also check if any descendant of k is on the active path (e.g. metadata chain).
-				isAct = subtreeHasActive(k.ID, children, onActive)
+			if !isAct && onActive[visEntry.ID] {
+				isAct = true
 			}
 			lf := latestLeaf(k.ID)
 			cands = append(cands, candBranch{
@@ -244,12 +328,19 @@ func BuildTree(tr *session.Transcript, activeLeafID string) TreeSnapshot {
 			branchPoints = make(map[string]BranchPoint)
 		}
 		activeEntryID := cands[activeIdx].visible.ID
-		branchPoints[activeEntryID] = BranchPoint{
+		bp := BranchPoint{
 			ParentEntryID: pid,
 			ActiveEntryID: activeEntryID,
 			ActiveIndex:   activeIdx,
 			Siblings:      siblings,
 		}
+		if prev, exists := branchPoints[activeEntryID]; exists {
+			if extraBranchPoints == nil {
+				extraBranchPoints = make(map[string][]BranchPoint)
+			}
+			extraBranchPoints[activeEntryID] = append(extraBranchPoints[activeEntryID], prev)
+		}
+		branchPoints[activeEntryID] = bp
 	}
 
 	// Build flattened DFS Nodes list over visible entries.
@@ -314,10 +405,11 @@ func BuildTree(tr *session.Transcript, activeLeafID string) TreeSnapshot {
 	}
 
 	return TreeSnapshot{
-		CurrentLeafID: leafID,
-		BranchPoints:  branchPoints,
-		Nodes:         nodes,
-		LeafCount:     leafCount,
+		CurrentLeafID:     leafID,
+		BranchPoints:      branchPoints,
+		ExtraBranchPoints: extraBranchPoints,
+		Nodes:             nodes,
+		LeafCount:         leafCount,
 	}
 }
 

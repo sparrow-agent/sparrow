@@ -10,8 +10,28 @@ import (
 // FromTranscript replays a persisted session transcript along res.Path (or
 // tr.Entries when res is nil) into a timeline Snapshot.
 func FromTranscript(tr *session.Transcript, res *session.BranchResolution) (Snapshot, error) {
+	leafID := ""
+	if tr != nil {
+		leafID = tr.LeafID
+	}
+	if res != nil && res.LeafID != "" {
+		leafID = res.LeafID
+	}
+	return FromTranscriptAtLeaf(tr, res, leafID, false)
+}
+
+// FromTranscriptAtLeaf replays tr at activeLeafID. When explicitRoot is true
+// and activeLeafID is empty, it returns an empty message timeline (preserving
+// the full navigable tree with no active path).
+func FromTranscriptAtLeaf(tr *session.Transcript, res *session.BranchResolution, activeLeafID string, explicitRoot bool) (Snapshot, error) {
 	if tr == nil {
 		return Snapshot{}, fmt.Errorf("timeline: transcript must not be nil")
+	}
+	if explicitRoot && activeLeafID == "" {
+		return Snapshot{
+			LeafID: "",
+			Tree:   BuildTreeAtLeaf(tr, "", false),
+		}, nil
 	}
 
 	entries := tr.Entries
@@ -280,15 +300,20 @@ func FromTranscript(tr *session.Transcript, res *session.BranchResolution) (Snap
 	}
 
 	ComputeUsageRatios(&usage, lastProvider, lastAPI)
-	leafID := tr.LeafID
-	if res != nil && res.LeafID != "" {
-		leafID = res.LeafID
+	leafID := activeLeafID
+	if !explicitRoot {
+		if leafID == "" {
+			leafID = tr.LeafID
+		}
+		if res != nil && res.LeafID != "" {
+			leafID = res.LeafID
+		}
 	}
 	return Snapshot{
 		Items:  items,
 		Usage:  usage,
 		LeafID: leafID,
-		Tree:   BuildTree(tr, leafID),
+		Tree:   BuildTreeAtLeaf(tr, leafID, !explicitRoot),
 	}, nil
 }
 

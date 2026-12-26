@@ -425,6 +425,172 @@ func TestFinishRunEmitsTreeUpdatedWithEntryIDs(t *testing.T) {
 	}
 }
 
+func TestSwitchToEmptyRootAndEditFirstMessageNoFalseConflict(t *testing.T) {
+	store := session.NewMemoryStore()
+	cwd := t.TempDir()
+	seedBranchingSession(t, store, "s-root", cwd)
+
+	var fs *fakeSession
+	runDone := make(chan struct{}, 4)
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
+	m.resumeHandleFunc = func(_ context.Context, s session.Store, id string, _ ...agent.Option) (sessionHandle, error) {
+		tr, _ := s.Get(id)
+		fs = newFakeSession(id, tr.Header.Cwd, tr.Header.Model, tr.Header.Provider, tr.Header.ThinkingLevel, s, trust.NewMemoryManager(), nil)
+		fs.leafID = "a2-b"
+		fs.streamHook = func(_ context.Context, f *fakeSession, parts []agent.ContentPart) (string, error) {
+			txt := parts[0].Text
+			_ = f.appendEntry(session.Entry{
+				ID:        "u-" + txt,
+				Timestamp: time.Now().UTC(),
+				Type:      session.EntryTypeMessage,
+				Message:   &session.Message{Role: session.RoleUser, Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: txt}}},
+			})
+			_ = f.appendEntry(session.Entry{
+				ID:        "a-" + txt,
+				Timestamp: time.Now().UTC(),
+				Type:      session.EntryTypeMessage,
+				Message:   &session.Message{Role: session.RoleAssistant, Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "ok-" + txt}}},
+			})
+			runDone <- struct{}{}
+			return "ok-" + txt, nil
+		}
+		return fs, nil
+	}
+
+	if _, err := m.OpenSession(context.Background(), "s-root", OpenOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch to explicit empty root: timeline must be empty (not replaying old branch).
+	rootSnap, err := m.SwitchBranch(context.Background(), "s-root", "", false)
+	if err != nil {
+		t.Fatalf("SwitchBranch empty root: %v", err)
+	}
+	if rootSnap.LeafID != "" || len(rootSnap.Timeline.Items) != 0 {
+		t.Fatalf("expected empty root timeline, got leaf=%q items=%d", rootSnap.LeafID, len(rootSnap.Timeline.Items))
+	}
+	if rootSnap.Status.HasConflict {
+		t.Fatal("empty root switch must not trigger conflict")
+	}
+
+	// First message on empty root must NOT trigger false external conflict.
+	if err := m.Send(context.Background(), "s-root", SendRequest{Text: "fresh1"}); err != nil {
+		t.Fatalf("Send on empty root: %v", err)
+	}
+	<-runDone
+	waitIdle(t, m, "s-root")
+	snapAfter, _ := m.Snapshot("s-root")
+	if snapAfter.Status.HasConflict {
+		t.Fatal("first message on empty root must not trigger false conflict")
+	}
+	// Follow-up send must succeed.
+	if err := m.Send(context.Background(), "s-root", SendRequest{Text: "fresh2"}); err != nil {
+		t.Fatalf("second Send after empty root failed: %v", err)
+	}
+	<-runDone
+	waitIdle(t, m, "s-root")
+}
+
+func TestEditFromEntryAtomicBlocksConcurrentSwitch(t *testing.T) {
+	store := session.NewMemoryStore()
+	cwd := t.TempDir()
+	seedBranchingSession(t, store, "s-atom", cwd)
+
+	runDone := make(chan struct{}, 1)
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
+	m.resumeHandleFunc = func(_ context.Context, s session.Store, id string, _ ...agent.Option) (sessionHandle, error) {
+		tr, _ := s.Get(id)
+		fs := newFakeSession(id, tr.Header.Cwd, tr.Header.Model, tr.Header.Provider, tr.Header.ThinkingLevel, s, trust.NewMemoryManager(), nil)
+		fs.leafID = "a2-b"
+		fs.streamHook = func(_ context.Context, f *fakeSession, parts []agent.ContentPart) (string, error) {
+			runDone <- struct{}{}
+			return "ok", nil
+		}
+		return fs, nil
+	}
+	if _, err := m.OpenSession(context.Background(), "s-atom", OpenOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	hijackErrCh := make(chan error, 1)
+	var once sync.Once
+	unsub := m.Subscribe("s-atom", func(ev SessionEvent) {
+		if ev.Kind == SessionEventReloaded {
+			once.Do(func() {
+				_, err := m.SwitchBranch(context.Background(), "s-atom", "a2-a", false)
+				hijackErrCh <- err
+			})
+		}
+	})
+	defer unsub()
+
+	if err := m.EditFromEntry(context.Background(), "s-atom", "u2-b", SendRequest{Text: "edited"}, false); err != nil {
+		t.Fatalf("EditFromEntry: %v", err)
+	}
+	if err := <-hijackErrCh; !errors.Is(err, agent.ErrSessionBusy) {
+		t.Fatalf("expected concurrent SwitchBranch during EditFromEntry Reloaded to fail with ErrSessionBusy, got %v", err)
+	}
+	<-runDone
+	waitIdle(t, m, "s-atom")
+}
+
+func TestIdleWriteOpsUpdateTreeAndLeaf(t *testing.T) {
+	store := session.NewMemoryStore()
+	cwd := t.TempDir()
+	seedBranchingSession(t, store, "s-idle", cwd)
+
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, nil)
+	m.resumeHandleFunc = func(_ context.Context, s session.Store, id string, _ ...agent.Option) (sessionHandle, error) {
+		tr, _ := s.Get(id)
+		fs := newFakeSession(id, tr.Header.Cwd, tr.Header.Model, tr.Header.Provider, tr.Header.ThinkingLevel, s, trust.NewMemoryManager(), nil)
+		fs.leafID = "a2-b"
+		fs.compactHook = func(_ context.Context, f *fakeSession) (*agent.CompactionResult, error) {
+			_ = f.appendEntry(session.Entry{
+				ID:        "cmp-1",
+				Timestamp: time.Now().UTC(),
+				Type:      session.EntryTypeCompaction,
+				Compaction: &session.CompactionData{
+					Summary:      "compact summary",
+					TokensBefore: 123,
+				},
+			})
+			return &agent.CompactionResult{Summary: "compact summary"}, nil
+		}
+		return fs, nil
+	}
+	if _, err := m.OpenSession(context.Background(), "s-idle", OpenOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var treeEvents []SessionEvent
+	unsub := m.Subscribe("s-idle", func(ev SessionEvent) {
+		if ev.Kind == SessionEventTreeUpdated {
+			mu.Lock()
+			treeEvents = append(treeEvents, ev)
+			mu.Unlock()
+		}
+	})
+	defer unsub()
+
+	if _, err := m.Compact(context.Background(), "s-idle", ""); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	snap, err := m.Snapshot("s-idle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.LeafID != "cmp-1" || snap.Tree.CurrentLeafID != "cmp-1" {
+		t.Fatalf("expected Snapshot.LeafID and Tree.CurrentLeafID updated to cmp-1, got leaf=%q tree=%q", snap.LeafID, snap.Tree.CurrentLeafID)
+	}
+	mu.Lock()
+	count := len(treeEvents)
+	mu.Unlock()
+	if count == 0 {
+		t.Fatal("expected SessionEventTreeUpdated after Compact")
+	}
+}
+
 func waitIdle(t *testing.T, m *SessionManager, sessionID string) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)

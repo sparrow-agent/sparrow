@@ -89,8 +89,9 @@ type TimelineRow struct {
 	ID   string
 	Kind timeline.ItemKind
 
-	EntryID *ui.Signal[string]
-	Branch  *ui.Signal[*timeline.BranchPoint]
+	EntryID       *ui.Signal[string]
+	Branch        *ui.Signal[*timeline.BranchPoint]
+	ExtraBranches *ui.Signal[[]timeline.BranchPoint]
 
 	Text     *ui.Signal[string]
 	Done     *ui.Signal[bool]
@@ -201,8 +202,9 @@ type ChatState struct {
 	baseCancel context.CancelFunc
 
 	// UI-thread only state.
-	rowIndex      map[string]*TimelineRow
-	expandedCache map[string]bool
+	rowIndex       map[string]*TimelineRow
+	expandedCache  map[string]bool
+	submittingEdit bool
 
 	disposed atomic.Bool
 
@@ -783,6 +785,7 @@ func (s *ChatState) mergeEventLocked(ev runner.SessionEvent) bool {
 		s.pendingDeleted = true
 		s.pendingReset = nil
 		s.pendingResetPatch = nil
+		s.pendingTreeUpdate = nil
 		s.pendingOrder = nil
 		clear(s.pendingItems)
 		s.hasUsage = false
@@ -826,6 +829,7 @@ func (s *ChatState) mergeEventLocked(ev runner.SessionEvent) bool {
 		s.baselineSeq = ev.Snapshot.Seq
 		s.pendingReset = ev.Snapshot
 		s.pendingResetPatch = nil
+		s.pendingTreeUpdate = nil
 		s.pendingOrder = nil
 		clear(s.pendingItems)
 		s.hasUsage = false
@@ -890,6 +894,7 @@ func (s *ChatState) mergeEventLocked(ev runner.SessionEvent) bool {
 			s.latestQueue = ev.Patch.Queue
 			if ev.Patch.Op == timeline.OpReset {
 				s.pendingResetPatch = ev.Patch
+				s.pendingTreeUpdate = nil
 				s.pendingOrder = nil
 				clear(s.pendingItems)
 				return true
@@ -1120,6 +1125,7 @@ func (s *ChatState) clearSessionUI() {
 	s.CurrentLeafID.Set("")
 	s.Tree.Set(timeline.TreeSnapshot{})
 	s.BranchSwitching.Set(false)
+	s.submittingEdit = false
 	if s.EditingBranch.Peek() != nil {
 		s.EditingBranch.Set(nil)
 		if s.opts.OnCancelBranchEdit != nil {
@@ -1131,6 +1137,7 @@ func (s *ChatState) clearSessionUI() {
 }
 
 func (s *ChatState) applySnapshotUI(gen uint64, snap *runner.SessionSnapshot) {
+	isSameSession := s.SessionID.Peek() == snap.SessionID
 	s.bufMu.Lock()
 	if s.sessionGen == gen {
 		s.displayedSessionID = snap.SessionID
@@ -1158,7 +1165,13 @@ func (s *ChatState) applySnapshotUI(gen uint64, snap *runner.SessionSnapshot) {
 	s.CurrentLeafID.Set(leafID)
 	s.Tree.Set(timeline.CloneTreeSnapshot(tree))
 	s.BranchSwitching.Set(false)
-	if s.EditingBranch.Peek() != nil {
+	if !isSameSession {
+		// Clear EditingBranch silently so OnSessionSynced -> Composer.OnSessionSwitching
+		// can preserve the previous session's stashed original draft and attachments.
+		s.submittingEdit = false
+		s.EditingBranch.Set(nil)
+	} else if s.EditingBranch.Peek() != nil && !s.submittingEdit {
+		// Preserve EditingBranch during an in-flight EditFromEntry's own Reloaded event.
 		s.EditingBranch.Set(nil)
 		if s.opts.OnCancelBranchEdit != nil {
 			s.opts.OnCancelBranchEdit(false)
@@ -1191,19 +1204,20 @@ func (s *ChatState) resetTimelineUI(gen uint64, items []timeline.Item) {
 
 func (s *ChatState) newRow(gen uint64, item timeline.Item) *TimelineRow {
 	row := &TimelineRow{
-		ID:       item.ID,
-		Kind:     item.Kind,
-		EntryID:  ui.NewSignal(item.EntryID),
-		Branch:   ui.NewSignal[*timeline.BranchPoint](nil),
-		Text:     ui.NewSignal(""),
-		Done:     ui.NewSignal(true),
-		Expanded: ui.NewSignal(s.expandedCache[item.ID]),
-		ShowFull: ui.NewSignal(false),
-		Meta:     ui.NewSignal(""),
-		Notice:   ui.NewSignal(timeline.NoticeItem{}),
-		Tool:     ui.NewSignal(ToolRowState{}),
-		Approval: ui.NewSignal(ApprovalRowState{}),
-		Images:   ui.NewSignalFunc([]*DecodedImage(nil), nil),
+		ID:            item.ID,
+		Kind:          item.Kind,
+		EntryID:       ui.NewSignal(item.EntryID),
+		Branch:        ui.NewSignal[*timeline.BranchPoint](nil),
+		ExtraBranches: ui.NewSignalFunc([]timeline.BranchPoint(nil), nil),
+		Text:          ui.NewSignal(""),
+		Done:          ui.NewSignal(true),
+		Expanded:      ui.NewSignal(s.expandedCache[item.ID]),
+		ShowFull:      ui.NewSignal(false),
+		Meta:          ui.NewSignal(""),
+		Notice:        ui.NewSignal(timeline.NoticeItem{}),
+		Tool:          ui.NewSignal(ToolRowState{}),
+		Approval:      ui.NewSignal(ApprovalRowState{}),
+		Images:        ui.NewSignalFunc([]*DecodedImage(nil), nil),
 	}
 	s.populateRow(gen, row, item, false)
 	return row

@@ -61,9 +61,14 @@ func ExportDialog(open *ui.Signal[bool], chat *state.ChatState, saveFile func(my
 		if saveFile == nil || !saving.CompareAndSwap(false, true) {
 			return
 		}
+		target, ok := chat.CaptureExportTarget()
+		if !ok {
+			saving.Store(false)
+			return
+		}
 		fmtStr := format.Peek()
 		filterName, ext := exportFormatExt(fmtStr)
-		title := strings.TrimSpace(chat.Title.Peek())
+		title := strings.TrimSpace(target.Title)
 		if title == "" {
 			title = "sparrow-session"
 		}
@@ -74,7 +79,7 @@ func ExportDialog(open *ui.Signal[bool], chat *state.ChatState, saveFile func(my
 			IncludeSystemPrompt: includeSystem.Peek(),
 		}
 		if currentBranchOnly.Peek() {
-			opts.LeafID = chat.CurrentLeafID.Peek()
+			opts.LeafID = target.LeafID
 		}
 
 		go func() {
@@ -102,7 +107,7 @@ func ExportDialog(open *ui.Signal[bool], chat *state.ChatState, saveFile func(my
 					return
 				}
 				open.Set(false)
-				chat.Export(outPath, opts)
+				chat.ExportToTarget(target, outPath, opts)
 			})
 		}()
 	}

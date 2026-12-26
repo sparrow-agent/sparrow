@@ -30,6 +30,7 @@ type fakeRunner struct {
 	subs         map[string][]func(runner.SessionEvent)
 	resolveFn    func(sessionID, approvalID string, dec agent.ApprovalDecision) error
 	reloadFn     func(ctx context.Context, sessionID string) (*runner.SessionSnapshot, error)
+	exportFn     func(ctx context.Context, sessionID, outPath string, opts session.ExportOptions) error
 	resolveCalls []struct {
 		sid, aid string
 		dec      agent.ApprovalDecision
@@ -71,7 +72,10 @@ func (f *fakeRunner) ForkSession(_ context.Context, sid, _ string, opts session.
 	return &session.Summary{ID: "forked-" + sid, Cwd: opts.Cwd, Title: opts.Title}, nil
 }
 
-func (f *fakeRunner) ExportSessionToFile(context.Context, string, string, session.ExportOptions) error {
+func (f *fakeRunner) ExportSessionToFile(ctx context.Context, sid, outPath string, opts session.ExportOptions) error {
+	if f.exportFn != nil {
+		return f.exportFn(ctx, sid, outPath, opts)
+	}
 	return nil
 }
 
