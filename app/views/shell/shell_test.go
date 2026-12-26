@@ -9,10 +9,12 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/agent"
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
+	"github.com/sparrow-agent/sparrow-agent/trust"
 	"github.com/sparrow-agent/sparrow/app/theme"
 	"github.com/sparrow-agent/sparrow/app/views/sidebar"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	coresettings "github.com/sparrow-agent/sparrow/core/settings"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 )
 
@@ -93,7 +95,7 @@ func TestShellViewIntegrationDiagnosticsAndTheme(t *testing.T) {
 		{ID: "claude-sonnet-4", Label: "Sonnet 4", Provider: "anthropic"},
 	})
 
-	tt := ui.NewTester(viewWithOptions(nil, stubAppRunner{}, stubProjects{}, config.Config{}, catalog, envRes, sidebar.Options{
+	tt := ui.NewTester(viewWithOptions(nil, stubAppRunner{}, stubProjects{}, config.Config{}, catalog, nil, envRes, sidebar.Options{
 		ApplyTheme: func(_ theme.Mode, sig *ui.Signal[theme.Mode]) { sig.Set(theme.ModeDark) },
 	}), 1280, 800)
 	defer tt.Close()
@@ -126,6 +128,81 @@ func TestShellViewIntegrationDiagnosticsAndTheme(t *testing.T) {
 	for _, dark := range []bool{false, true, false} {
 		tt.SetDark(dark)
 		tt.Frame()
+	}
+
+	if owns := tt.OwnedWrites(); len(owns) != 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", owns)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}
+
+func TestShellViewSwitchChatSettingsLossless(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	envRes := shellenv.ProbeResult{Shell: "/bin/zsh", Applied: true}
+	cfgStore := config.NewMemoryStore(config.Config{
+		Model:    "claude-sonnet-4",
+		Provider: "anthropic",
+		Models: []config.ModelEntry{
+			{ID: "claude-sonnet-4", Label: "Sonnet 4", Provider: "anthropic"},
+		},
+	})
+	settingsSvc, err := coresettings.NewService(coresettings.Options{
+		ConfigStore: cfgStore,
+		Credentials: config.NewMemoryCredentialManager(),
+		TrustMgr:    trust.NewMemoryManager(),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	tt := ui.NewTester(viewWithOptions(nil, stubAppRunner{}, stubProjects{}, config.Config{}, settingsSvc.Catalog(), settingsSvc, envRes, sidebar.Options{
+		ApplyTheme: func(_ theme.Mode, sig *ui.Signal[theme.Mode]) { sig.Set(theme.ModeLight) },
+	}), 1280, 800)
+	defer tt.Close()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("Hello Sparrow") {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Open settings pane.
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("click settings: %v", err)
+	}
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("模型与 Provider") && tt.HasText("模型目录 ([[models]])") {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !tt.HasText("模型目录 ([[models]])") {
+		t.Fatalf("expected settings view visible, texts=%v", tt.Texts())
+	}
+
+	// Return to chat pane and verify conversation view is still alive.
+	if err := tt.Click("← 返回对话"); err != nil {
+		t.Fatalf("click back to chat: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("开始新对话") && !tt.HasText("开始对话") {
+		t.Fatalf("expected chat view restored, texts=%v", tt.Texts())
+	}
+
+	// Open settings again and verify round-trip works cleanly.
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("re-open settings: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("凭证管理") {
+		t.Fatalf("expected settings view on second open, texts=%v", tt.Texts())
 	}
 
 	if owns := tt.OwnedWrites(); len(owns) != 0 {

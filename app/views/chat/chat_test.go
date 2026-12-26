@@ -205,7 +205,7 @@ func TestChatViewStreamingDoesNotRebuildRow(t *testing.T) {
 	var mountedRow *state.TimelineRow
 
 	tt := ui.NewTester(func() {
-		viewWithOptions(cs, nil, NewMarkdownOptions(), nil, func(r *state.TimelineRow) {
+		viewWithOptions(cs, nil, NewMarkdownOptions(), nil, false, func(r *state.TimelineRow) {
 			if r.ID == "a1" {
 				mounts.Add(1)
 				mountedRow = r

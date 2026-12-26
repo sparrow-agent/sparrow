@@ -169,6 +169,21 @@ func (m *SessionManager) SetPinnedSession(sessionID string) {
 	m.mu.Unlock()
 }
 
+// UpdateCatalog atomically replaces the catalog used for new sessions, context
+// window lookups, and per-model image scaling limits.
+func (m *SessionManager) UpdateCatalog(cat *config.Catalog) {
+	m.mu.Lock()
+	m.catalog = cat
+	m.mu.Unlock()
+}
+
+func (m *SessionManager) currentCatalog() *config.Catalog {
+	m.mu.RLock()
+	cat := m.catalog
+	m.mu.RUnlock()
+	return cat
+}
+
 // CreateSession validates opts.Cwd, creates a new persisted agent session,
 // attaches event/approval plumbing, and returns its initial SessionSnapshot.
 func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) (*SessionSnapshot, error) {
@@ -193,15 +208,16 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 	if model != "" {
 		aOpts = append(aOpts, agent.WithModel(model))
 	}
+	cat := m.currentCatalog()
 	if provider != "" {
 		aOpts = append(aOpts, agent.WithProvider(provider))
-		if m.catalog != nil {
-			if entry, ok := m.catalog.Lookup(provider, model); ok {
+		if cat != nil {
+			if entry, ok := cat.Lookup(provider, model); ok {
 				aOpts = append(aOpts, agent.WithModelConfig(entry))
 			}
 		}
-	} else if model != "" && m.catalog != nil {
-		if entry, ok := m.catalog.Lookup("", model); ok {
+	} else if model != "" && cat != nil {
+		if entry, ok := cat.Lookup("", model); ok {
 			aOpts = append(aOpts, agent.WithModelConfig(entry))
 		}
 	}
@@ -1585,8 +1601,9 @@ func (m *SessionManager) buildAgentOptions() []agent.Option {
 			hasCfg = true
 		}
 	}
-	if hasCfg || m.catalog != nil {
-		opts = append(opts, agent.WithConfig(appCfg, m.catalog))
+	cat := m.currentCatalog()
+	if hasCfg || cat != nil {
+		opts = append(opts, agent.WithConfig(appCfg, cat))
 	}
 	if m.trustMgr != nil {
 		opts = append(opts, agent.WithTrustManager(m.trustMgr))
@@ -1595,20 +1612,22 @@ func (m *SessionManager) buildAgentOptions() []agent.Option {
 }
 
 func (m *SessionManager) lookupImageLimits(provider, model string) config.ImageInputLimits {
-	if m.catalog == nil {
+	cat := m.currentCatalog()
+	if cat == nil {
 		return config.ImageInputLimits{}
 	}
-	if entry, ok := m.catalog.Lookup(provider, model); ok && entry.ImageLimits != nil {
+	if entry, ok := cat.Lookup(provider, model); ok && entry.ImageLimits != nil {
 		return *entry.ImageLimits
 	}
 	return config.ImageInputLimits{}
 }
 
 func (m *SessionManager) lookupContextWindow(provider, model string) int {
-	if m.catalog == nil {
+	cat := m.currentCatalog()
+	if cat == nil {
 		return 0
 	}
-	entry, ok := m.catalog.Lookup(provider, model)
+	entry, ok := cat.Lookup(provider, model)
 	if !ok {
 		return 0
 	}

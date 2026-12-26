@@ -17,6 +17,7 @@ import (
 	"github.com/sparrow-agent/sparrow/app/theme"
 	"github.com/sparrow-agent/sparrow/app/views/chat"
 	"github.com/sparrow-agent/sparrow/app/views/composer"
+	settingsview "github.com/sparrow-agent/sparrow/app/views/settings"
 	"github.com/sparrow-agent/sparrow/app/views/sidebar"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 )
@@ -34,16 +35,17 @@ var diagCommands = []cmdCheck{
 }
 
 // View builds the split-pane desktop AppShell wiring sidebar, chat stream,
-// composer, and the environment diagnostics modal.
+// composer, settings center, and the environment diagnostics modal.
 func View(
 	getWin func() *mygo.Window,
 	mgr state.AppRunner,
 	proj state.SidebarProjects,
 	appCfg config.Config,
 	catalog *config.Catalog,
+	settingsSvc state.SettingsService,
 	envRes shellenv.ProbeResult,
 ) func() {
-	return viewWithOptions(getWin, mgr, proj, appCfg, catalog, envRes, sidebar.Options{})
+	return viewWithOptions(getWin, mgr, proj, appCfg, catalog, settingsSvc, envRes, sidebar.Options{})
 }
 
 func viewWithOptions(
@@ -52,12 +54,13 @@ func viewWithOptions(
 	proj state.SidebarProjects,
 	appCfg config.Config,
 	catalog *config.Catalog,
+	settingsSvc state.SettingsService,
 	envRes shellenv.ProbeResult,
 	sidebarOpts sidebar.Options,
 ) func() {
 	return func() {
 		c := ui.Current()
-		appStore := state.NewAppStoreWithConfig(mgr, proj, appCfg, catalog)
+		appStore := state.NewAppStoreWithSettings(mgr, proj, appCfg, catalog, settingsSvc)
 		appStore.Bind(c)
 		ui.OnCleanup(appStore.Dispose)
 
@@ -87,6 +90,10 @@ func viewWithOptions(
 		sidebarOpts.OnOpenDiagnostics = func() {
 			diagOpen.Set(true)
 		}
+		sidebarOpts.OnOpenSettings = appStore.OpenSettings
+		sidebarOpts.SettingsActive = func() bool {
+			return appStore.ActivePane.Get() == "settings"
+		}
 
 		ui.Dialog(diagOpen, func(panel ui.Element) {
 			panel.Style(s.Width(640), s.MaxWidth(760), s.Gap(12))
@@ -113,12 +120,23 @@ func viewWithOptions(
 		ui.Split(sidebarW, func() {
 			sidebar.View(appStore.Sidebar, getWin, sidebarOpts)
 		}, func() {
-			chat.ViewWithOptions(appStore.Chat, func() {
-				composer.ViewWithOptions(appStore.Composer, appStore.Chat, composer.Options{
-					PickDirectory: pickDir,
+			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+				ui.Show(func() bool { return appStore.ActivePane.Get() != "settings" }, func() {
+					chat.ViewWithOptions(appStore.Chat, func() {
+						composer.ViewWithOptions(appStore.Composer, appStore.Chat, composer.Options{
+							PickDirectory: pickDir,
+						})
+					}, chat.Options{
+						SaveFile:           saveFile,
+						KeepAliveOnUnmount: true,
+					})
 				})
-			}, chat.Options{
-				SaveFile: saveFile,
+				ui.Show(func() bool { return appStore.ActivePane.Get() == "settings" }, func() {
+					settingsview.View(appStore.Settings, settingsview.Options{
+						OnBack:        appStore.ShowChat,
+						PickDirectory: pickDir,
+					})
+				})
 			})
 		}).Limits(ui.SplitLimits{
 			FirstMin:  220,

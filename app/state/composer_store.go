@@ -600,6 +600,57 @@ func (s *ComposerState) SyncSessionModel(model, provider, thinking string) {
 	s.SelectedThinking.Set(th)
 }
 
+// ReloadConfig refreshes AvailableModels and default selections after a live
+// configuration change. When an active session is open, it preserves that
+// session's active model/thinking selection and only refreshes its display label.
+func (s *ComposerState) ReloadConfig(appCfg config.Config, catalog *config.Catalog) {
+	s.mu.Lock()
+	prevDefaultLabel := ""
+	if s.hasDefault {
+		prevEntries := s.AvailableModels.Peek()
+		_, prevLabels := buildModelLabelIndex(prevEntries)
+		prevDefaultLabel = findLabelForEntry(prevEntries, prevLabels, s.defaultEntry.Provider, s.defaultEntry.ID)
+	}
+	prevDefaultThinking := s.defaultThinking
+	s.mu.Unlock()
+
+	entries, defaultEntry, hasDefault, defaultThinking := ResolveConfiguredModels(appCfg, catalog)
+	labelMap, labels := buildModelLabelIndex(entries)
+
+	newDefaultLabel := ""
+	if hasDefault {
+		newDefaultLabel = findLabelForEntry(entries, labels, defaultEntry.Provider, defaultEntry.ID)
+	} else if len(labels) > 0 {
+		newDefaultLabel = labels[0]
+	}
+
+	s.mu.Lock()
+	s.catalog = catalog
+	s.labelMap = labelMap
+	s.defaultEntry = defaultEntry
+	s.hasDefault = hasDefault
+	s.defaultThinking = defaultThinking
+	s.mu.Unlock()
+
+	s.AvailableModels.Set(entries)
+
+	if s.currentSessionID != "" {
+		if s.chat != nil && strings.TrimSpace(s.chat.Model.Peek()) != "" {
+			s.SelectedModel.Set(findLabelForEntry(entries, labels, s.chat.Provider.Peek(), s.chat.Model.Peek()))
+		}
+		return
+	}
+
+	prevSel := strings.TrimSpace(s.SelectedModel.Peek())
+	if _, ok := labelMap[prevSel]; prevSel == "" || !ok || prevSel == prevDefaultLabel {
+		s.SelectedModel.Set(newDefaultLabel)
+	}
+	prevThink := strings.TrimSpace(s.SelectedThinking.Peek())
+	if prevThink == "" || prevThink == prevDefaultThinking {
+		s.SelectedThinking.Set(defaultThinking)
+	}
+}
+
 // SubmitSend sends the current draft and attachments on an idle session.
 func (s *ComposerState) SubmitSend() {
 	s.submit(submitKindSend)
