@@ -13,14 +13,47 @@ type noticeVariant struct {
 	level timeline.NoticeLevel
 }
 
-// NoticeBanner renders compaction, conflict, abort, error, and informational
-// timeline notice rows.
-func NoticeBanner(row *state.TimelineRow, onReload func()) {
+// NoticeBanner renders compaction, branch summary, conflict, abort, error, and
+// informational timeline notice rows.
+func NoticeBanner(row *state.TimelineRow, onReload func(), onToggle ...func(*state.TimelineRow)) {
+	var toggleFn func(*state.TimelineRow)
+	if len(onToggle) > 0 {
+		toggleFn = onToggle[0]
+	}
 	ui.DynamicOn(func() noticeVariant {
 		n := row.Notice.Get()
 		return noticeVariant{kind: n.Kind, level: n.Level}
 	}, func(v noticeVariant) {
 		switch v.kind {
+		case timeline.NoticeBranchSummary:
+			ui.Column().Style(theme.NoticeCard).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+					ui.Text(func() string {
+						if t := row.Notice.Get().Title; t != "" {
+							return t + "（已切换分支）"
+						}
+						return "分支切换摘要"
+					}).Style(theme.Muted)
+					ui.Button(func() string {
+						if row.Expanded.Get() {
+							return "收起"
+						}
+						return "展开"
+					}).OnClick(func() {
+						if toggleFn != nil {
+							toggleFn(row)
+							return
+						}
+						row.Expanded.Set(!row.Expanded.Peek())
+					})
+				})
+				ui.Show(row.Expanded.Get, func() {
+					ui.Text(func() string { return row.Notice.Get().Body }).
+						Selectable().
+						Style(theme.Body)
+				})
+			})
+
 		case timeline.NoticeCompaction:
 			ui.Row().Style(s.Width(s.Fill), s.MaxWidth(820), s.Align(s.Center), s.Gap(8), s.Padding(4, 0)).Children(func() {
 				ui.Box().Style(s.Height(1), s.Grow(1), s.Background(s.Palette.Border))

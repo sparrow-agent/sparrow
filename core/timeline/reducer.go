@@ -1,6 +1,8 @@
 package timeline
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -17,6 +19,8 @@ type Reducer struct {
 	idIndex map[string]int
 	usage   UsageSnapshot
 	queue   QueueState
+	leafID  string
+	tree    TreeSnapshot
 
 	lastProvider             string
 	seq                      uint64
@@ -47,6 +51,8 @@ func (r *Reducer) Reset(s Snapshot) []Patch {
 	}
 	r.usage = cloned.Usage
 	r.queue = cloned.Queue
+	r.leafID = cloned.LeafID
+	r.tree = cloned.Tree
 	r.activeThinkingFallbackID = ""
 	r.activeAssistFallbackID = ""
 	r.activeCompactionNoticeID = ""
@@ -102,9 +108,181 @@ func (r *Reducer) Snapshot() Snapshot {
 
 func (r *Reducer) snapshotLocked() Snapshot {
 	return Snapshot{
-		Items: r.items,
-		Usage: r.usage,
-		Queue: r.queue,
+		Items:  r.items,
+		Usage:  r.usage,
+		Queue:  r.queue,
+		LeafID: r.leafID,
+		Tree:   r.tree,
+	}
+}
+
+// SyncEntryIDs binds persisted JSONL EntryID/ParentEntryID values from replayed
+// items onto the reducer's unbound live items without replacing or reordering
+// items. Existing confirmed bindings are preserved. Unbound items are matched
+// backwards from the tail with content verification so unpersisted local rows
+// (e.g. from an aborted Send) can never steal IDs from subsequent persisted entries.
+// It returns a map of timeline Item.ID -> EntryBinding for bound items.
+func (r *Reducer) SyncEntryIDs(replayed []Item, leafID string, tree TreeSnapshot) map[string]EntryBinding {
+	r.leafID = leafID
+	r.tree = CloneTreeSnapshot(tree)
+
+	bindings := make(map[string]EntryBinding, len(replayed))
+	toolByCallID := make(map[string]EntryBinding)
+	boundIDs := make(map[string]bool)
+	// Track already-bound (EntryID, contentKey) occurrences so confirmed blocks
+	// (including individual blocks of a multi-block assistant entry) are
+	// consumed before building candidate pools for unbound live items.
+	boundBlockCounts := make(map[string]int)
+
+	for i := range r.items {
+		it := r.items[i]
+		if it.EntryID == "" {
+			continue
+		}
+		boundIDs[it.EntryID] = true
+		bindings[it.ID] = EntryBinding{
+			EntryID:       it.EntryID,
+			ParentEntryID: it.ParentEntryID,
+		}
+		if it.Kind != ItemToolCall {
+			if k, ok := itemMatchKey(it); ok {
+				boundBlockCounts[it.EntryID+"\x00"+k]++
+			}
+		}
+	}
+
+	type candEntry struct {
+		binding EntryBinding
+		key     string
+	}
+	buckets := make(map[ItemKind][]candEntry)
+	for _, it := range replayed {
+		if it.EntryID == "" {
+			continue
+		}
+		b := EntryBinding{EntryID: it.EntryID, ParentEntryID: it.ParentEntryID}
+		if it.Kind == ItemToolCall {
+			if it.ToolCall != nil && it.ToolCall.ToolCallID != "" {
+				toolByCallID[it.ToolCall.ToolCallID] = b
+			}
+			continue
+		}
+		k, ok := itemMatchKey(it)
+		if !ok {
+			continue
+		}
+		bk := it.EntryID + "\x00" + k
+		if n := boundBlockCounts[bk]; n > 0 {
+			boundBlockCounts[bk] = n - 1
+			continue
+		}
+		if it.Kind == ItemUser && boundIDs[it.EntryID] {
+			continue
+		}
+		buckets[it.Kind] = append(buckets[it.Kind], candEntry{binding: b, key: k})
+	}
+
+	// First pass: bind all tool calls by unique ToolCallID.
+	for i := range r.items {
+		it := &r.items[i]
+		if it.Kind != ItemToolCall || it.EntryID != "" || it.ToolCall == nil || it.ToolCall.ToolCallID == "" {
+			continue
+		}
+		if b, ok := toolByCallID[it.ToolCall.ToolCallID]; ok {
+			it.EntryID = b.EntryID
+			it.ParentEntryID = b.ParentEntryID
+			bindings[it.ID] = b
+			boundIDs[b.EntryID] = true
+		}
+	}
+
+	// Second pass: bind remaining unbound items ONLY when the full content key
+	// (including SHA-256 digests of attached images) appears uniquely in both
+	// unbound live items and unbound replayed entries. Ambiguous duplicates stay
+	// unbound so Fork/Edit actions never target the wrong entry.
+	liveCounts := make(map[string]int)
+	for i := range r.items {
+		it := &r.items[i]
+		if it.EntryID != "" || it.Kind == ItemToolCall {
+			continue
+		}
+		if k, ok := itemMatchKey(*it); ok {
+			liveCounts[k]++
+		}
+	}
+	replayCounts := make(map[string]int)
+	replayByKey := make(map[string]EntryBinding)
+	for kind, list := range buckets {
+		for _, cand := range list {
+			if kind == ItemUser && boundIDs[cand.binding.EntryID] {
+				continue
+			}
+			replayCounts[cand.key]++
+			replayByKey[cand.key] = cand.binding
+		}
+	}
+
+	for i := range r.items {
+		it := &r.items[i]
+		if it.EntryID != "" || it.Kind == ItemToolCall {
+			continue
+		}
+		k, ok := itemMatchKey(*it)
+		if !ok {
+			continue
+		}
+		if liveCounts[k] != 1 || replayCounts[k] != 1 {
+			continue
+		}
+		b, found := replayByKey[k]
+		if !found || (it.Kind == ItemUser && boundIDs[b.EntryID]) {
+			continue
+		}
+		it.EntryID = b.EntryID
+		it.ParentEntryID = b.ParentEntryID
+		bindings[it.ID] = b
+		boundIDs[b.EntryID] = true
+	}
+	return bindings
+}
+
+func itemMatchKey(it Item) (string, bool) {
+	switch it.Kind {
+	case ItemUser:
+		if it.User == nil {
+			return "", false
+		}
+		h := sha256.New()
+		for _, img := range it.User.Images {
+			_, _ = h.Write([]byte(img.MIMEType))
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write([]byte(img.Data))
+			_, _ = h.Write([]byte{0})
+		}
+		imgDigest := hex.EncodeToString(h.Sum(nil))
+		return fmt.Sprintf("u:%d:%s:%s", len(it.User.Images), imgDigest, strings.TrimSpace(it.User.Text)), true
+	case ItemAssistant:
+		if it.Assistant == nil {
+			return "", false
+		}
+		return "a:" + strings.TrimSpace(it.Assistant.Text), true
+	case ItemThinking:
+		if it.Thinking == nil {
+			return "", false
+		}
+		return "t:" + strings.TrimSpace(it.Thinking.Text), true
+	case ItemNotice:
+		if it.Notice == nil {
+			return "", false
+		}
+		switch it.Notice.Kind {
+		case NoticeCompaction, NoticeBranchSummary:
+			return fmt.Sprintf("n:%s:%s", it.Notice.Kind, strings.TrimSpace(it.Notice.Body)), true
+		default:
+			return "", false
+		}
+	default:
+		return "", false
 	}
 }
 

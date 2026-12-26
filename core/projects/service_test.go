@@ -294,4 +294,42 @@ func TestForkToNewCwdPreservesHistory(t *testing.T) {
 	if len(tr.Entries) != 2 {
 		t.Fatalf("expected all 2 history entries copied to fork, got %d", len(tr.Entries))
 	}
+
+	forkedFromFirst, err := svc.ForkFromEntry(hdr.ID, "e1", dstDir, "ForkedFromE1")
+	if err != nil {
+		t.Fatalf("ForkFromEntry: %v", err)
+	}
+	tr1, err := store.Get(forkedFromFirst.ID)
+	if err != nil {
+		t.Fatalf("store.Get forkedFromFirst: %v", err)
+	}
+	if len(tr1.Entries) != 1 || tr1.Entries[0].ID != "e1" {
+		t.Fatalf("expected only entry e1 copied, got %+v", tr1.Entries)
+	}
+	if _, err := svc.ForkFromEntry(hdr.ID, "", dstDir, "Bad"); err == nil {
+		t.Fatal("expected error for empty fromEntryID")
+	}
+
+	// Empty session (header only, zero entries) must still fork cleanly via ForkToNewCwd.
+	emptyHdr, err := store.Create(session.Header{
+		Version: session.SchemaVersion,
+		ID:      "empty-orig",
+		Title:   "Empty",
+		Cwd:     srcDir,
+		Model:   "gpt-5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyFork, err := svc.ForkToNewCwd(emptyHdr.ID, dstDir, "Empty Fork")
+	if err != nil {
+		t.Fatalf("ForkToNewCwd on empty session failed: %v", err)
+	}
+	emptyTr, err := store.Get(emptyFork.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyTr.Entries) != 0 || emptyFork.Cwd != dstDir {
+		t.Fatalf("unexpected empty fork: %+v entries=%d", emptyFork, len(emptyTr.Entries))
+	}
 }

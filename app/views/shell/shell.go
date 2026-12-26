@@ -103,13 +103,22 @@ func viewWithOptions(
 			})
 		})
 
+		saveFile := func(opts mygo.SaveDialogOptions) (string, error) {
+			if getWin != nil {
+				opts.Parent = getWin()
+			}
+			return mygo.Dialog.Save(opts)
+		}
+
 		ui.Split(sidebarW, func() {
 			sidebar.View(appStore.Sidebar, getWin, sidebarOpts)
 		}, func() {
-			chat.View(appStore.Chat, func() {
+			chat.ViewWithOptions(appStore.Chat, func() {
 				composer.ViewWithOptions(appStore.Composer, appStore.Chat, composer.Options{
 					PickDirectory: pickDir,
 				})
+			}, chat.Options{
+				SaveFile: saveFile,
 			})
 		}).Limits(ui.SplitLimits{
 			FirstMin:  220,

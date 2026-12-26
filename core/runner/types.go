@@ -101,6 +101,8 @@ type SessionSnapshot struct {
 	Epoch uint64
 	// Seq is the monotonic per-handle event sequence included in this snapshot.
 	Seq      uint64
+	LeafID   string
+	Tree     timeline.TreeSnapshot
 	Status   SessionStatus
 	Timeline timeline.Snapshot
 }
@@ -117,9 +119,20 @@ const (
 	SessionEventConflict SessionEventKind = "conflict"
 	// SessionEventReloaded carries a freshly reloaded SessionSnapshot.
 	SessionEventReloaded SessionEventKind = "reloaded"
+	// SessionEventTreeUpdated carries updated EntryID bindings and tree topology
+	// after persistence settles, without replacing rendered TimelineRow objects.
+	SessionEventTreeUpdated SessionEventKind = "tree_updated"
 	// SessionEventDeleted notifies listeners that the session was deleted.
 	SessionEventDeleted SessionEventKind = "deleted"
 )
+
+// TreeUpdate carries updated persisted entry bindings and tree topology for a
+// session after a run settles.
+type TreeUpdate struct {
+	LeafID    string
+	Tree      timeline.TreeSnapshot
+	EntryByID map[string]timeline.EntryBinding
+}
 
 // SessionEvent is delivered to subscribers registered via Subscribe.
 type SessionEvent struct {
@@ -133,6 +146,7 @@ type SessionEvent struct {
 	Patch    *timeline.Patch
 	Status   *SessionStatus
 	Snapshot *SessionSnapshot // populated when Kind == SessionEventReloaded
+	Tree     *TreeUpdate      // populated when Kind == SessionEventTreeUpdated
 	Message  string           // populated when Kind == SessionEventConflict
 }
 
@@ -173,6 +187,7 @@ type sessionHandle interface {
 	Abort()
 	SetModel(model string, opts ...agent.SetModelOption) error
 	SetThinkingLevel(level string) error
+	SwitchLeaf(ctx context.Context, entryID string, opts ...agent.SwitchLeafOption) error
 	Compact(ctx context.Context, opts ...agent.CompactOption) (*agent.CompactionResult, error)
 	Subscribe(fn func(agent.Event)) (unsubscribe func())
 	Close() error

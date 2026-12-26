@@ -30,6 +30,18 @@ func (stubAppRunner) Snapshot(string) (*runner.SessionSnapshot, error) {
 func (stubAppRunner) ReloadSession(context.Context, string) (*runner.SessionSnapshot, error) {
 	return nil, runner.ErrSessionNotOpen
 }
+func (stubAppRunner) SwitchBranch(context.Context, string, string, bool) (*runner.SessionSnapshot, error) {
+	return nil, runner.ErrSessionNotOpen
+}
+func (stubAppRunner) EditFromEntry(context.Context, string, string, runner.SendRequest, bool) error {
+	return nil
+}
+func (stubAppRunner) ForkSession(_ context.Context, sid, _ string, opts session.ForkOptions) (*session.Summary, error) {
+	return &session.Summary{ID: "forked-" + sid, Cwd: opts.Cwd, Title: opts.Title}, nil
+}
+func (stubAppRunner) ExportSessionToFile(context.Context, string, string, session.ExportOptions) error {
+	return nil
+}
 func (stubAppRunner) ResolveApproval(string, string, agent.ApprovalDecision) error { return nil }
 func (stubAppRunner) Subscribe(string, func(runner.SessionEvent)) func()           { return func() {} }
 func (stubAppRunner) SubscribeSnapshot(string, func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {

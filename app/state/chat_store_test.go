@@ -33,6 +33,10 @@ type fakeChatRunner struct {
 	snapshotFn          func(sessionID string) (*runner.SessionSnapshot, error)
 	subscribeSnapshotFn func(sessionID string, fn func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error)
 	reloadFn            func(ctx context.Context, sessionID string) (*runner.SessionSnapshot, error)
+	switchBranchFn      func(ctx context.Context, sessionID, targetLeafID string, withSummary bool) (*runner.SessionSnapshot, error)
+	editFromFn          func(ctx context.Context, sessionID, userEntryID string, req runner.SendRequest, withSummary bool) error
+	forkFn              func(ctx context.Context, sessionID, fromEntryID string, opts session.ForkOptions) (*session.Summary, error)
+	exportFn            func(ctx context.Context, sessionID, outPath string, opts session.ExportOptions) error
 	resolveFn           func(sessionID, approvalID string, dec agent.ApprovalDecision) error
 	pinFn               func(sessionID string)
 	pinnedID            string
@@ -79,6 +83,38 @@ func (f *fakeChatRunner) OpenSession(ctx context.Context, sessionID string, opts
 		Title:     "Test Session",
 		Status:    runner.SessionStatus{SessionID: sessionID, State: runner.StateIdle},
 	}, nil
+}
+
+func (f *fakeChatRunner) SwitchBranch(ctx context.Context, sessionID, targetLeafID string, withSummary bool) (*runner.SessionSnapshot, error) {
+	if f.switchBranchFn != nil {
+		return f.switchBranchFn(ctx, sessionID, targetLeafID, withSummary)
+	}
+	return &runner.SessionSnapshot{
+		SessionID: sessionID,
+		LeafID:    targetLeafID,
+		Status:    runner.SessionStatus{SessionID: sessionID, State: runner.StateIdle},
+	}, nil
+}
+
+func (f *fakeChatRunner) EditFromEntry(ctx context.Context, sessionID, userEntryID string, req runner.SendRequest, withSummary bool) error {
+	if f.editFromFn != nil {
+		return f.editFromFn(ctx, sessionID, userEntryID, req, withSummary)
+	}
+	return nil
+}
+
+func (f *fakeChatRunner) ForkSession(ctx context.Context, sessionID, fromEntryID string, opts session.ForkOptions) (*session.Summary, error) {
+	if f.forkFn != nil {
+		return f.forkFn(ctx, sessionID, fromEntryID, opts)
+	}
+	return &session.Summary{ID: "forked-" + sessionID, Cwd: opts.Cwd, Title: opts.Title}, nil
+}
+
+func (f *fakeChatRunner) ExportSessionToFile(ctx context.Context, sessionID, outPath string, opts session.ExportOptions) error {
+	if f.exportFn != nil {
+		return f.exportFn(ctx, sessionID, outPath, opts)
+	}
+	return nil
 }
 
 func (f *fakeChatRunner) Snapshot(sessionID string) (*runner.SessionSnapshot, error) {

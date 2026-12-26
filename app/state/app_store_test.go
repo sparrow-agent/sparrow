@@ -32,6 +32,18 @@ func (r *stubFullAppRunner) Snapshot(string) (*runner.SessionSnapshot, error) {
 func (r *stubFullAppRunner) ReloadSession(_ context.Context, sid string) (*runner.SessionSnapshot, error) {
 	return &runner.SessionSnapshot{SessionID: sid, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, nil
 }
+func (r *stubFullAppRunner) SwitchBranch(_ context.Context, sid, targetLeafID string, _ bool) (*runner.SessionSnapshot, error) {
+	return &runner.SessionSnapshot{SessionID: sid, LeafID: targetLeafID, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, nil
+}
+func (r *stubFullAppRunner) EditFromEntry(context.Context, string, string, runner.SendRequest, bool) error {
+	return nil
+}
+func (r *stubFullAppRunner) ForkSession(_ context.Context, sid, _ string, opts session.ForkOptions) (*session.Summary, error) {
+	return &session.Summary{ID: "forked-" + sid, Cwd: opts.Cwd, Title: opts.Title}, nil
+}
+func (r *stubFullAppRunner) ExportSessionToFile(context.Context, string, string, session.ExportOptions) error {
+	return nil
+}
 func (r *stubFullAppRunner) ResolveApproval(string, string, agent.ApprovalDecision) error { return nil }
 func (r *stubFullAppRunner) Subscribe(string, func(runner.SessionEvent)) func()           { return func() {} }
 func (r *stubFullAppRunner) SubscribeSnapshot(sid string, _ func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {

@@ -17,15 +17,20 @@ type storeStamp struct {
 	UpdatedAt      time.Time
 }
 
-func readStoreStamp(store session.Store, sessionID, activeLeafID string) (storeStamp, error) {
+func readStoreStamp(store session.Store, sessionID, activeLeafID string, explicitRoot ...bool) (storeStamp, error) {
 	tr, err := store.Get(sessionID)
 	if err != nil {
 		return storeStamp{}, err
 	}
-	return stampFromTranscript(tr, activeLeafID), nil
+	root := len(explicitRoot) > 0 && explicitRoot[0]
+	return stampFromTranscriptAt(tr, activeLeafID, root), nil
 }
 
 func stampFromTranscript(tr *session.Transcript, activeLeafID string) storeStamp {
+	return stampFromTranscriptAt(tr, activeLeafID, false)
+}
+
+func stampFromTranscriptAt(tr *session.Transcript, activeLeafID string, explicitRoot bool) storeStamp {
 	leafID := tr.LeafID
 	if leafID == "" && len(tr.Entries) > 0 {
 		leafID = tr.Entries[len(tr.Entries)-1].ID
@@ -40,13 +45,15 @@ func stampFromTranscript(tr *session.Transcript, activeLeafID string) storeStamp
 		}
 	}
 
-	targetLeaf := activeLeafID
-	if targetLeaf == "" {
-		targetLeaf = leafID
-	}
 	onBranch := 0
-	if targetLeaf != "" {
-		onBranch = len(session.PathToLeaf(tr.Entries, targetLeaf))
+	if !(explicitRoot && activeLeafID == "") {
+		targetLeaf := activeLeafID
+		if targetLeaf == "" {
+			targetLeaf = leafID
+		}
+		if targetLeaf != "" {
+			onBranch = len(session.PathToLeaf(tr.Entries, targetLeaf))
+		}
 	}
 	offBranch := len(tr.Entries) - onBranch
 	if offBranch < 0 {
@@ -80,4 +87,19 @@ func conflictsAfterRun(preRun storeStamp, sessLeafID string, current storeStamp)
 		return true
 	}
 	return false
+}
+
+// conflictsAfterSwitchBranch reports whether an external process mutated the
+// session while SwitchBranch was executing.
+func conflictsAfterSwitchBranch(preStamp storeStamp, sessLeafID string, withSummary bool, postStamp storeStamp) bool {
+	if withSummary {
+		if postStamp.EntryCount > preStamp.EntryCount && postStamp.LeafID != sessLeafID {
+			return true
+		}
+		if postStamp.EntryCount == preStamp.EntryCount && postStamp.LeafID != preStamp.LeafID {
+			return true
+		}
+		return false
+	}
+	return postStamp.LeafID != preStamp.LeafID || postStamp.EntryCount != preStamp.EntryCount
 }
