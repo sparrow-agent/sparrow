@@ -109,19 +109,22 @@ func (s *Service) BindProviderCredential(provider, credName string) (ConfigSnaps
 			}
 		}
 		topProv := strings.TrimSpace(cur.Provider)
-		hasModel := strings.TrimSpace(cur.Model) != ""
+		topModel := strings.TrimSpace(cur.Model)
+		hasModels := len(cur.Models) > 0
 		hasCustomEndpoint := strings.TrimSpace(cur.BaseURL) != "" || strings.TrimSpace(cur.Protocol) != ""
 		if strings.EqualFold(topProv, prov) {
 			cur.Credential = cred
 			bound = true
 		} else if topProv == "" && !bound {
 			switch {
-			case !hasModel && !hasCustomEndpoint:
+			case topModel == "" && !hasModels && !hasCustomEndpoint:
+				// Truly empty default config with no implicit first [[models]] entry.
 				cur.Provider = prov
 				cur.Credential = cred
 				bound = true
-			case hasModel && !hasCustomEndpoint:
-				if inferred := inferModelProvider(*cur, cur.Model); inferred != "" && strings.EqualFold(inferred, prov) {
+			case topModel != "" && !hasCustomEndpoint:
+				// Only infer Provider when cur.Model resolves unambiguously to prov.
+				if inferred := inferModelProvider(*cur, topModel); inferred != "" && strings.EqualFold(inferred, prov) {
 					cur.Provider = prov
 					cur.Credential = cred
 					bound = true
@@ -145,10 +148,22 @@ func inferModelProvider(cfg config.Config, modelID string) string {
 	if trimmed == "" {
 		return ""
 	}
+	matchedProv := ""
 	for _, m := range cfg.Models {
-		if strings.TrimSpace(m.ID) == trimmed && strings.TrimSpace(m.Provider) != "" {
-			return strings.TrimSpace(m.Provider)
+		if strings.TrimSpace(m.ID) != trimmed {
+			continue
 		}
+		p := strings.TrimSpace(m.Provider)
+		if p == "" {
+			return ""
+		}
+		if matchedProv != "" && !strings.EqualFold(matchedProv, p) {
+			return ""
+		}
+		matchedProv = p
+	}
+	if matchedProv != "" {
+		return matchedProv
 	}
 	cat := config.NewCatalog(cfg.Models)
 	if entry, ok := cat.Lookup("", trimmed); ok {

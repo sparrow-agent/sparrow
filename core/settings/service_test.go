@@ -678,4 +678,23 @@ func TestBindProviderCredential(t *testing.T) {
 	if !infBound || infSnap.Config.Provider != "openai" || infSnap.Config.Credential != "openai_key" {
 		t.Fatalf("expected inferred openai model bound, got bound=%v cfg=%+v", infBound, infSnap.Config)
 	}
+
+	// Implicit first [[models]] entry with duplicate IDs across providers must NOT overwrite top-level provider.
+	dupStore := config.NewMemoryStore(config.Config{
+		Models: []config.ModelEntry{
+			{ID: "shared", Provider: "openai", Credential: "credA"},
+			{ID: "shared", Provider: "anthropic", Credential: "credB"},
+		},
+	})
+	dupSvc, err := NewService(Options{ConfigStore: dupStore, Credentials: creds})
+	if err != nil {
+		t.Fatalf("NewService dup: %v", err)
+	}
+	dupSnap, dupBound, err := dupSvc.BindProviderCredential("anthropic", "credB_new")
+	if err != nil {
+		t.Fatalf("BindProviderCredential dup: %v", err)
+	}
+	if dupBound || dupSnap.Config.Provider != "" || dupSnap.Config.Credential != "" {
+		t.Fatalf("implicit first [[models]] route was altered: bound=%v cfg=%+v", dupBound, dupSnap.Config)
+	}
 }

@@ -77,12 +77,22 @@ func (m *SessionManager) SwitchBranch(ctx context.Context, sessionID, targetLeaf
 	newModel := sess.Model()
 	newProvider := sess.Provider()
 	newThinking := sess.ThinkingLevel()
+	newAlias := ""
+	if bProv, bAlias, bModel, idErr := m.resolveBranchModelIdentity(sessionID, sessLeaf, explicitRoot); idErr == nil {
+		if bProv != "" {
+			newProvider = bProv
+		}
+		if bModel != "" {
+			newModel = bModel
+		}
+		newAlias = bAlias
+	}
 	detectedConflict := false
 
 	needCredRefresh := false
 	if m.creds != nil {
 		appCfg, _, cat := m.loadConfigAndCatalog()
-		newCredRef := m.lookupCredentialRef(appCfg, cat, newProvider, newModel)
+		newCredRef := m.lookupCredentialRef(appCfg, cat, newProvider, newAlias, newModel)
 		ms.mu.Lock()
 		prevCredRef := ms.activeCredRef
 		ms.mu.Unlock()
@@ -95,6 +105,7 @@ func (m *SessionManager) SwitchBranch(ctx context.Context, sessionID, targetLeaf
 	ms.opInFlight = false
 	ms.state = StateIdle
 	ms.model = newModel
+	ms.modelAlias = newAlias
 	ms.provider = newProvider
 	ms.thinkingLevel = newThinking
 	if needCredRefresh {
@@ -186,6 +197,7 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 
 	targetParent := target.ParentID
 	targetProvider := tr.Header.Provider
+	targetAlias := tr.Header.ModelAlias
 	targetModel := tr.Header.Model
 	if targetParent != "" {
 		if res, resErr := m.store.ResolveBranch(sessionID, targetParent); resErr == nil {
@@ -194,15 +206,23 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 			}
 			if res.ActiveModel != "" {
 				targetModel = res.ActiveModel
+				targetAlias = res.ActiveModelAlias
 			}
 		}
 	}
 
-	// Prepare and validate payload BEFORE mutating the active branch.
+	// Prepare and validate payload AND target credential BEFORE mutating the active branch.
 	parts, imgRefs, err := m.prepareContentParts(targetProvider, targetModel, req)
 	if err != nil {
 		ms.abortIdleWriteOp()
 		return err
+	}
+	if m.creds != nil {
+		appCfg, _, cat := m.loadConfigAndCatalog()
+		if _, _, credErr := m.resolveNamedCredential(ctx, appCfg, cat, targetProvider, targetAlias, targetModel); credErr != nil {
+			ms.abortIdleWriteOp()
+			return credErr
+		}
 	}
 
 	if refreshErr := ms.refreshHandleIfStale(ctx); refreshErr != nil {
@@ -225,16 +245,39 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 	newModel := sess.Model()
 	newProvider := sess.Provider()
 	newThinking := sess.ThinkingLevel()
+	newAlias := targetAlias
+	if bProv, bAlias, bModel, idErr := m.resolveBranchModelIdentity(sessionID, sessLeaf, explicitRoot); idErr == nil {
+		if bProv != "" {
+			newProvider = bProv
+		}
+		if bModel != "" {
+			newModel = bModel
+		}
+		newAlias = bAlias
+	}
 
 	if m.creds != nil {
 		appCfg, _, cat := m.loadConfigAndCatalog()
-		newCredRef := m.lookupCredentialRef(appCfg, cat, newProvider, newModel)
+		newCredRef := m.lookupCredentialRef(appCfg, cat, newProvider, newAlias, newModel)
 		ms.mu.Lock()
 		prevCredRef := ms.activeCredRef
 		ms.mu.Unlock()
-		if newCredRef != prevCredRef {
-			if rbErr := ms.rebuildHandle(ctx, m.currentConfigRev(), newProvider, newModel); rbErr != nil {
+		if newCredRef != prevCredRef || newCredRef != "" {
+			if rbErr := ms.rebuildHandleForIdentity(ctx, m.currentConfigRev(), newProvider, newAlias, newModel, false); rbErr != nil {
+				// Keep cached branch/model identity and stamp aligned with persisted
+				// state so a retry never injects the old branch's credential or trips
+				// a false external conflict.
+				postStamp, stampErr := readStoreStamp(m.store, sessionID, sessLeaf, explicitRoot && sessLeaf == "")
 				ms.mu.Lock()
+				ms.leafID = sessLeaf
+				ms.explicitRoot = explicitRoot
+				if stampErr == nil {
+					ms.stamp = postStamp
+				}
+				ms.model = newModel
+				ms.modelAlias = newAlias
+				ms.provider = newProvider
+				ms.thinkingLevel = newThinking
 				ms.forceRefresh = true
 				ms.mu.Unlock()
 				ms.abortIdleWriteOp()
@@ -277,6 +320,7 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 
 	ms.opInFlight = false
 	ms.model = newModel
+	ms.modelAlias = newAlias
 	ms.provider = newProvider
 	ms.thinkingLevel = newThinking
 	ms.leafID = sessLeaf

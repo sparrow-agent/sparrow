@@ -620,3 +620,323 @@ base_url = %q
 		}
 	}
 }
+
+func TestSetModelFailedCredentialRebuildNeverSendsOldKeyToNewEndpoint(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+
+	type reqRecord struct {
+		tag  string
+		auth string
+	}
+	var (
+		mu   sync.Mutex
+		reqs []reqRecord
+	)
+	makeServer := func(tag string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			reqs = append(reqs, reqRecord{tag: tag, auth: r.Header.Get("Authorization")})
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+	}
+	srvA := makeServer("A")
+	defer srvA.Close()
+	srvB := makeServer("B")
+	defer srvB.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfgTOML := fmt.Sprintf(`
+protocol = "openai"
+model = "model-a"
+provider = "openai"
+
+[[models]]
+id = "model-a"
+provider = "openai"
+base_url = %q
+credential = "cred_a"
+
+[[models]]
+id = "model-b"
+provider = "openai"
+base_url = %q
+credential = "cred_missing"
+`, srvA.URL+"/v1", srvB.URL+"/v1")
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := config.NewStore(cfgPath)
+	creds := config.NewMemoryCredentialManager()
+	if err := creds.Set("cred_a", "sk-key-A"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := cfgStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(Options{
+		SessionStore: store,
+		ConfigStore:  cfgStore,
+		Catalog:      config.NewCatalog(loaded.Config.Models),
+		Credentials:  creds,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	waitReqs := func(sid string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(reqs)
+			mu.Unlock()
+			snap, err := mgr.Snapshot(sid)
+			if err == nil && snap.Status.State == StateIdle && n >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d requests; reqs=%+v", want, reqs)
+	}
+
+	ctx := context.Background()
+	snap, err := mgr.CreateSession(ctx, CreateOptions{Cwd: t.TempDir(), Model: "model-a", Provider: "openai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "turn A"}); err != nil {
+		t.Fatal(err)
+	}
+	waitReqs(snap.SessionID, 1)
+
+	// Switching to model-b with missing credential must fail cleanly without moving to B.
+	if err := mgr.SetModel(ctx, snap.SessionID, "model-b", agent.WithModelProvider("openai")); err == nil {
+		t.Fatalf("expected SetModel to model-b with missing credential to fail")
+	}
+
+	// Retrying Send must NOT touch srvB (and certainly never send sk-key-A to srvB).
+	_ = mgr.Send(ctx, snap.SessionID, SendRequest{Text: "after failed switch"})
+	waitReqs(snap.SessionID, 2)
+	mu.Lock()
+	for _, r := range reqs {
+		if r.tag == "B" {
+			mu.Unlock()
+			t.Fatalf("request leaked to srvB after failed SetModel: %+v", reqs)
+		}
+	}
+	mu.Unlock()
+
+	// Deleting cred_a must NOT trap the user from switching to valid model-b once cred_missing is created.
+	if err := creds.Delete("cred_a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := creds.Set("cred_missing", "sk-key-B"); err != nil {
+		t.Fatal(err)
+	}
+	mgr.UpdateCatalogAtRevision(config.NewCatalog(loaded.Config.Models), 1)
+	if err := mgr.SetModel(ctx, snap.SessionID, "model-b", agent.WithModelProvider("openai")); err != nil {
+		t.Fatalf("SetModel to valid model-b after deleting old cred_a failed: %v", err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "turn B"}); err != nil {
+		t.Fatal(err)
+	}
+	waitReqs(snap.SessionID, 3)
+
+	mu.Lock()
+	last := reqs[len(reqs)-1]
+	mu.Unlock()
+	if last.tag != "B" || last.auth != "Bearer sk-key-B" {
+		t.Fatalf("expected final request {B Bearer sk-key-B}, got %+v (all=%+v)", last, reqs)
+	}
+}
+
+func TestSessionManagerModelAliasCredentialRoutingAcrossLifecycle(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	type reqRecord struct {
+		tag string
+		key string
+	}
+	var (
+		mu   sync.Mutex
+		reqs []reqRecord
+	)
+	makeAnthropicServer := func(tag string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := r.Header.Get("X-Api-Key")
+			if key == "" {
+				key = r.Header.Get("Authorization")
+			}
+			mu.Lock()
+			reqs = append(reqs, reqRecord{tag: tag, key: key})
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-fable-5-2\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n")
+			_, _ = fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+			_, _ = fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n")
+			_, _ = fmt.Fprint(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+			_, _ = fmt.Fprint(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n")
+			_, _ = fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		}))
+	}
+	srvAlias := makeAnthropicServer("ALIAS")
+	defer srvAlias.Close()
+	srvCanon := makeAnthropicServer("CANON")
+	defer srvCanon.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfgTOML := fmt.Sprintf(`
+model = "anthropic"
+
+[[models]]
+id = "anthropic"
+base_url = %q
+credential = "key_alias"
+
+[[models]]
+id = "claude-fable-5-2"
+provider = "anthropic"
+base_url = %q
+credential = "key_canon"
+`, srvAlias.URL, srvCanon.URL)
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := config.NewStore(cfgPath)
+	creds := config.NewMemoryCredentialManager()
+	if err := creds.Set("key_alias", "sk-alias-111"); err != nil {
+		t.Fatal(err)
+	}
+	if err := creds.Set("key_canon", "sk-canon-222"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := cfgStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(Options{
+		SessionStore: store,
+		ConfigStore:  cfgStore,
+		Catalog:      config.NewCatalog(loaded.Config.Models),
+		Credentials:  creds,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitReqs := func(m *SessionManager, sid string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(reqs)
+			mu.Unlock()
+			snap, err := m.Snapshot(sid)
+			if err == nil && snap.Status.State == StateIdle && n >= want {
+				if snap.Status.LastError != "" {
+					t.Fatalf("unexpected run error: %s", snap.Status.LastError)
+				}
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d requests; reqs=%+v", want, reqs)
+	}
+
+	// 1. Create with bare alias "anthropic" -> ALIAS endpoint with sk-alias-111.
+	ctx := context.Background()
+	snap, err := mgr.CreateSession(ctx, CreateOptions{Cwd: t.TempDir(), Model: "anthropic"})
+	if err != nil {
+		t.Fatalf("CreateSession alias: %v", err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "alias turn 1"}); err != nil {
+		t.Fatal(err)
+	}
+	waitReqs(mgr, snap.SessionID, 1)
+
+	tr, _ := store.Get(snap.SessionID)
+	aliasLeaf := tr.Entries[len(tr.Entries)-1].ID
+
+	// 2. Revision refresh while open -> still ALIAS endpoint with sk-alias-111.
+	mgr.UpdateCatalogAtRevision(config.NewCatalog(loaded.Config.Models), 1)
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "alias turn 2 after refresh"}); err != nil {
+		t.Fatal(err)
+	}
+	waitReqs(mgr, snap.SessionID, 2)
+
+	// 3. Switch to canonical "claude-fable-5-2" -> CANON endpoint with sk-canon-222.
+	if err := mgr.SetModel(ctx, snap.SessionID, "claude-fable-5-2", agent.WithModelProvider("anthropic")); err != nil {
+		t.Fatalf("SetModel canonical: %v", err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "canon turn 3"}); err != nil {
+		t.Fatal(err)
+	}
+	waitReqs(mgr, snap.SessionID, 3)
+
+	// 4. SwitchBranch back to aliasLeaf -> ALIAS endpoint with sk-alias-111.
+	if _, err := mgr.SwitchBranch(ctx, snap.SessionID, aliasLeaf, false); err != nil {
+		t.Fatalf("SwitchBranch back to alias: %v", err)
+	}
+	if err := mgr.Send(ctx, snap.SessionID, SendRequest{Text: "alias turn 4 after switch branch"}); err != nil {
+		t.Fatal(err)
+	}
+	waitReqs(mgr, snap.SessionID, 4)
+
+	// 5. Close & Resume in fresh manager -> still ALIAS endpoint with sk-alias-111.
+	if err := mgr.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mgr2, err := NewManager(Options{
+		SessionStore: store,
+		ConfigStore:  cfgStore,
+		Catalog:      config.NewCatalog(loaded.Config.Models),
+		Credentials:  creds,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr2.Close(ctx) }()
+	if _, err := mgr2.OpenSession(ctx, snap.SessionID, OpenOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr2.Send(ctx, snap.SessionID, SendRequest{Text: "alias turn 5 after resume"}); err != nil {
+		t.Fatal(err)
+	}
+	waitReqs(mgr2, snap.SessionID, 5)
+
+	mu.Lock()
+	got := append([]reqRecord(nil), reqs...)
+	mu.Unlock()
+	want := []reqRecord{
+		{tag: "ALIAS", key: "sk-alias-111"},
+		{tag: "ALIAS", key: "sk-alias-111"},
+		{tag: "CANON", key: "sk-canon-222"},
+		{tag: "ALIAS", key: "sk-alias-111"},
+		{tag: "ALIAS", key: "sk-alias-111"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d reqs (%+v), want %d (%+v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("req[%d] = %+v, want %+v (all=%+v)", i, got[i], want[i], got)
+		}
+	}
+}
