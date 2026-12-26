@@ -200,3 +200,101 @@ func TestProbeScriptPropagatesErrors(t *testing.T) {
 		t.Fatalf("failed env should stop before the end marker, output=%q err=%v", out, err)
 	}
 }
+
+func TestProbeLoadsZshrcExports(t *testing.T) {
+	if _, err := os.Stat("/bin/zsh"); err != nil {
+		t.Skip("/bin/zsh not available")
+	}
+	zdotdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(zdotdir, ".zprofile"), []byte("export SPARROW_TEST_PROFILE_KEY=from-zprofile\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(zdotdir, ".zshrc"), []byte("export SPARROW_TEST_RC_KEY=from-zshrc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res := Probe(context.Background(), ProbeOptions{
+		Shell: "/bin/zsh",
+		BaseEnv: []string{
+			"HOME=" + zdotdir,
+			"ZDOTDIR=" + zdotdir,
+			"PATH=/usr/bin:/bin",
+		},
+	})
+	if !res.Applied {
+		t.Fatalf("expected Applied=true, warning=%q", res.Warning)
+	}
+	if got := res.Env["SPARROW_TEST_PROFILE_KEY"]; got != "from-zprofile" {
+		t.Fatalf("SPARROW_TEST_PROFILE_KEY = %q, want from-zprofile", got)
+	}
+	if got := res.Env["SPARROW_TEST_RC_KEY"]; got != "from-zshrc" {
+		t.Fatalf("SPARROW_TEST_RC_KEY = %q, want from-zshrc", got)
+	}
+	for _, guard := range []string{"DISABLE_AUTO_UPDATE", "ZSH_DISABLE_COMPFIX"} {
+		if got, exists := res.Env[guard]; exists {
+			t.Fatalf("expected probe guard %s not to leak into Env, got %q", guard, got)
+		}
+	}
+}
+
+func TestProbeAcceptsWaitDelayWithBackgroundSubshell(t *testing.T) {
+	if _, err := os.Stat("/bin/zsh"); err != nil {
+		t.Skip("/bin/zsh not available")
+	}
+	zdotdir := t.TempDir()
+	zshrc := "export SPARROW_BG_KEY=from-zshrc-with-bg\n() { sleep 0.5 } &|\n"
+	if err := os.WriteFile(filepath.Join(zdotdir, ".zshrc"), []byte(zshrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	res := Probe(context.Background(), ProbeOptions{
+		Shell: "/bin/zsh",
+		BaseEnv: []string{
+			"HOME=" + zdotdir,
+			"ZDOTDIR=" + zdotdir,
+			"PATH=/usr/bin:/bin",
+		},
+	})
+	elapsed := time.Since(start)
+
+	if !res.Applied {
+		t.Fatalf("expected Applied=true, warning=%q", res.Warning)
+	}
+	if res.Warning != "" {
+		t.Fatalf("expected empty warning, got %q", res.Warning)
+	}
+	if got := res.Env["SPARROW_BG_KEY"]; got != "from-zshrc-with-bg" {
+		t.Fatalf("SPARROW_BG_KEY = %q, want from-zshrc-with-bg", got)
+	}
+	if elapsed >= 450*time.Millisecond {
+		t.Fatalf("expected WaitDelay to cut off lingering background subshell (<450ms), took %s", elapsed)
+	}
+}
+
+func TestProbeInteractiveFallbackToLogin(t *testing.T) {
+	dir := t.TempDir()
+	mockZsh := filepath.Join(dir, "zsh")
+	script := `#!/bin/sh
+if [ "$1" = "-i" ]; then
+  exit 1
+fi
+printf '\n__SPARROW_ENV_BEGIN__\0PATH=/opt/homebrew/bin:/usr/bin\0FALLBACK_KEY=ok\0__SPARROW_ENV_END__\n'
+`
+	if err := os.WriteFile(mockZsh, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res := Probe(context.Background(), ProbeOptions{
+		Shell:   mockZsh,
+		BaseEnv: []string{"PATH=/usr/bin:/bin"},
+	})
+	if !res.Applied {
+		t.Fatalf("expected fallback Applied=true, warning=%q", res.Warning)
+	}
+	if got := res.Env["FALLBACK_KEY"]; got != "ok" {
+		t.Fatalf("FALLBACK_KEY = %q, want ok", got)
+	}
+	if !strings.Contains(res.Warning, "fell back to login shell") {
+		t.Fatalf("expected fallback warning, got %q", res.Warning)
+	}
+}

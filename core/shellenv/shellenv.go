@@ -7,13 +7,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
 const (
 	// DefaultTimeout bounds login shell execution when ctx has no deadline.
-	DefaultTimeout = 3 * time.Second
+	DefaultTimeout = 5 * time.Second
 
 	beginMarker = "__SPARROW_ENV_BEGIN__\x00"
 	endMarker   = "\x00__SPARROW_ENV_END__"
@@ -36,7 +37,7 @@ var skippedVars = map[string]struct{}{
 type ProbeOptions struct {
 	// Shell overrides the shell executable; defaults to $SHELL, then /bin/zsh, then /bin/sh.
 	Shell string
-	// Timeout limits login shell execution; defaults to DefaultTimeout (3s).
+	// Timeout limits login shell execution; defaults to DefaultTimeout (5s).
 	Timeout time.Duration
 	// BaseEnv supplies the starting environment slice (defaults to os.Environ()).
 	BaseEnv []string
@@ -78,37 +79,30 @@ func Probe(ctx context.Context, opts ProbeOptions) ProbeResult {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, shell, "-l", "-c", probeScript)
-	cmd.WaitDelay = 100 * time.Millisecond
-	if opts.BaseEnv != nil {
-		cmd.Env = opts.BaseEnv
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	probeEnv, injected := buildProbeEnv(opts.BaseEnv, baseMap)
 
-	if err := cmd.Run(); err != nil {
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			res.Warning = fmt.Sprintf("login shell %q timed out after %s", shell, timeout)
-		} else if errors.Is(runCtx.Err(), context.Canceled) {
-			res.Warning = fmt.Sprintf("login shell %q canceled", shell)
-		} else {
-			errText := strings.TrimSpace(stderr.String())
-			if errText != "" {
-				res.Warning = fmt.Sprintf("login shell %q failed: %v (%s)", shell, err, errText)
-			} else {
-				res.Warning = fmt.Sprintf("login shell %q failed: %v", shell, err)
+	var (
+		probed map[string]string
+		warn   string
+	)
+	if supportsInteractiveLogin(shell) {
+		probed, warn = execProbe(ctx, shell, []string{"-i", "-l", "-c", probeScript}, probeEnv, timeout)
+		if probed == nil && ctx.Err() == nil {
+			interactiveWarn := warn
+			fallbackTimeout := min(timeout, 2*time.Second)
+			probed, warn = execProbe(ctx, shell, []string{"-l", "-c", probeScript}, probeEnv, fallbackTimeout)
+			if probed != nil && interactiveWarn != "" {
+				warn = fmt.Sprintf("interactive shell probe failed (%s); fell back to login shell", interactiveWarn)
+			} else if probed == nil && interactiveWarn != "" && warn != "" {
+				warn = fmt.Sprintf("interactive probe failed (%s); login fallback failed (%s)", interactiveWarn, warn)
 			}
 		}
-		return res
+	} else {
+		probed, warn = execProbe(ctx, shell, []string{"-l", "-c", probeScript}, probeEnv, timeout)
 	}
-
-	probed, err := parseMarkedEnv(stdout.Bytes())
-	if err != nil {
-		res.Warning = fmt.Sprintf("login shell %q output parse failed: %v", shell, err)
+	if probed == nil {
+		res.Warning = warn
 		return res
 	}
 
@@ -127,6 +121,9 @@ func Probe(ctx context.Context, opts ProbeOptions) ProbeResult {
 			continue
 		}
 		if k == "PATH" {
+			continue
+		}
+		if injVal, ok := injected[k]; ok && v == injVal {
 			continue
 		}
 		if _, keep := preserve[k]; keep {
@@ -149,6 +146,7 @@ func Probe(ctx context.Context, opts ProbeOptions) ProbeResult {
 
 	res.Env = merged
 	res.Applied = true
+	res.Warning = warn
 	return res
 }
 
@@ -192,6 +190,75 @@ func buildBaseEnv(opts ProbeOptions) (map[string]string, func(string) (string, b
 		}
 	}
 	return m, os.LookupEnv
+}
+
+func buildProbeEnv(baseEnv []string, baseMap map[string]string) ([]string, map[string]string) {
+	src := baseEnv
+	if src == nil {
+		src = os.Environ()
+	}
+	env := make([]string, len(src), len(src)+2)
+	copy(env, src)
+	injected := make(map[string]string, 2)
+	for _, kv := range [][2]string{
+		{"DISABLE_AUTO_UPDATE", "true"},
+		{"ZSH_DISABLE_COMPFIX", "true"},
+	} {
+		if _, exists := baseMap[kv[0]]; !exists {
+			env = append(env, kv[0]+"="+kv[1])
+			injected[kv[0]] = kv[1]
+		}
+	}
+	return env, injected
+}
+
+func supportsInteractiveLogin(shell string) bool {
+	switch filepath.Base(shell) {
+	case "zsh", "bash":
+		return true
+	default:
+		return false
+	}
+}
+
+func execProbe(ctx context.Context, shell string, args []string, baseEnv []string, timeout time.Duration) (map[string]string, string) {
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, shell, args...)
+	cmd.Stdin = nil
+	cmd.WaitDelay = 100 * time.Millisecond
+	if baseEnv != nil {
+		cmd.Env = baseEnv
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Sprintf("login shell %q timed out after %s", shell, timeout)
+		}
+		if errors.Is(runCtx.Err(), context.Canceled) {
+			return nil, fmt.Sprintf("login shell %q canceled", shell)
+		}
+		// Disowned background subshells spawned by shell plugins (e.g. oh-my-zsh
+		// kubectl/docker/k9s completion generators) can inherit stdout/stderr pipe
+		// FDs and hold them open past WaitDelay even after the shell exited 0.
+		if !(errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()) {
+			errText := strings.TrimSpace(stderr.String())
+			if errText != "" {
+				return nil, fmt.Sprintf("login shell %q failed: %v (%s)", shell, err, errText)
+			}
+			return nil, fmt.Sprintf("login shell %q failed: %v", shell, err)
+		}
+	}
+
+	probed, err := parseMarkedEnv(stdout.Bytes())
+	if err != nil {
+		return nil, fmt.Sprintf("login shell %q output parse failed: %v", shell, err)
+	}
+	return probed, ""
 }
 
 func resolveShell(override string, lookup func(string) (string, bool)) string {

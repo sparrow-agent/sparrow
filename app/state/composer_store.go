@@ -20,6 +20,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/agent"
 	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
 )
 
@@ -85,10 +86,21 @@ type ImageAttachment struct {
 	Preview   ui.ImageSource
 }
 
+// DraftSessionLauncher bridges cold-launch draft-mode submission to
+// session creation and navigation generation tracking.
+type DraftSessionLauncher struct {
+	BeginNavigation    func() uint64
+	IsLatestNavigation func(gen uint64) bool
+	CreateSession      func(ctx context.Context, cwd string, sel ModelSelection) (*runner.SessionSnapshot, error)
+	OnSessionReady     func(snap *runner.SessionSnapshot, navGen uint64)
+	RefreshList        func()
+}
+
 // ComposerState manages draft text, image attachments, per-session draft
 // persistence, serialized model/thinking hot-switching, compact, abort, and send actions.
 type ComposerState struct {
 	Draft             *ui.Signal[string]
+	DraftCwd          *ui.Signal[string]
 	Attachments       *ui.Signal[[]*ImageAttachment]
 	AvailableModels   *ui.Signal[[]config.ModelEntry]
 	ModelOptionLabels ui.Reader[[]string]
@@ -98,9 +110,13 @@ type ComposerState struct {
 	ConfigPending     *ui.Signal[bool]
 	ErrorMsg          *ui.Signal[string]
 
-	runner  ComposerRunner
-	chat    *ChatState
-	catalog *config.Catalog
+	runner          ComposerRunner
+	chat            *ChatState
+	catalog         *config.Catalog
+	draftLauncher   *DraftSessionLauncher
+	defaultEntry    config.ModelEntry
+	hasDefault      bool
+	defaultThinking string
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -124,26 +140,157 @@ type ComposerState struct {
 	deletedSessions        map[string]bool
 }
 
+// ResolveConfiguredModels returns the curated model list matching CLI /model:
+// when appCfg.Models is non-empty, only user-configured entries are returned
+// (enriched with unset metadata from catalog), plus appCfg.Model if missing;
+// otherwise it falls back to the full catalog.
+func ResolveConfiguredModels(appCfg config.Config, catalog *config.Catalog) (entries []config.ModelEntry, defaultEntry config.ModelEntry, hasDefault bool, defaultThinking string) {
+	defID := strings.TrimSpace(appCfg.DefaultModelID())
+	defProv := strings.TrimSpace(appCfg.Provider)
+
+	enrich := func(e config.ModelEntry) config.ModelEntry {
+		e.ID = strings.TrimSpace(e.ID)
+		e.Label = strings.TrimSpace(e.Label)
+		e.Provider = strings.TrimSpace(e.Provider)
+		e.BaseURL = strings.TrimSpace(e.BaseURL)
+		e.Protocol = strings.TrimSpace(e.Protocol)
+		e.Credential = strings.TrimSpace(e.Credential)
+		e.ThinkingLevel = strings.TrimSpace(e.ThinkingLevel)
+		if catalog == nil {
+			return e
+		}
+		lookupProv := e.Provider
+		if lookupProv == "" && e.BaseURL != "" {
+			return e
+		}
+		meta, ok := catalog.Lookup(lookupProv, e.ID)
+		if !ok {
+			return e
+		}
+		if e.Provider == "" && e.BaseURL == "" {
+			e.Provider = meta.Provider
+		}
+		if !e.ContextWindow.Set && meta.ContextWindow.Set {
+			e.ContextWindow = meta.ContextWindow
+		}
+		if e.ImageLimits == nil && meta.ImageLimits != nil {
+			cp := *meta.ImageLimits
+			e.ImageLimits = &cp
+		}
+		if e.Compaction == nil && meta.Compaction != nil {
+			cp := *meta.Compaction
+			e.Compaction = &cp
+		}
+		if len(e.SamplingParamsByThinkingLevel) == 0 && len(meta.SamplingParamsByThinkingLevel) > 0 {
+			e.SamplingParamsByThinkingLevel = make(map[string]config.SamplingParams, len(meta.SamplingParamsByThinkingLevel))
+			for k, v := range meta.SamplingParamsByThinkingLevel {
+				e.SamplingParamsByThinkingLevel[k] = v
+			}
+		}
+		return e
+	}
+
+	containsEntry := func(list []config.ModelEntry, provider, id string) bool {
+		for _, e := range list {
+			if e.ID == id && (provider == "" || e.Provider == provider) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if len(appCfg.Models) > 0 {
+		entries = make([]config.ModelEntry, 0, len(appCfg.Models))
+		for _, m := range appCfg.Models {
+			if strings.TrimSpace(m.ID) == "" {
+				continue
+			}
+			entries = append(entries, enrich(m))
+		}
+		if topModel := strings.TrimSpace(appCfg.Model); topModel != "" && !containsEntry(entries, defProv, topModel) {
+			var extra config.ModelEntry
+			if catalog != nil {
+				if meta, ok := catalog.Lookup(defProv, topModel); ok {
+					extra = meta
+				}
+			}
+			if extra.ID == "" {
+				extra = config.ModelEntry{ID: topModel, Provider: defProv}
+			}
+			entries = append([]config.ModelEntry{extra}, entries...)
+		}
+	} else if catalog != nil {
+		entries = catalog.List(config.ModelFilter{})
+		if topModel := strings.TrimSpace(appCfg.Model); topModel != "" && !containsEntry(entries, defProv, topModel) {
+			extra := config.ModelEntry{ID: topModel, Provider: defProv}
+			entries = append([]config.ModelEntry{extra}, entries...)
+		}
+	} else if topModel := strings.TrimSpace(appCfg.Model); topModel != "" {
+		entries = []config.ModelEntry{{ID: topModel, Provider: defProv}}
+	}
+
+	if defID != "" {
+		if defProv != "" {
+			for _, e := range entries {
+				if e.ID == defID && e.Provider == defProv {
+					defaultEntry = e
+					hasDefault = true
+					break
+				}
+			}
+		}
+		if !hasDefault {
+			for _, e := range entries {
+				if e.ID == defID {
+					defaultEntry = e
+					hasDefault = true
+					break
+				}
+			}
+		}
+	}
+	if !hasDefault && len(appCfg.Models) == 0 && catalog != nil {
+		if def, ok := catalog.Default(); ok {
+			defaultEntry = def
+			hasDefault = true
+		}
+	}
+	if !hasDefault && len(entries) > 0 {
+		defaultEntry = entries[0]
+		hasDefault = true
+	}
+
+	defaultThinking = strings.TrimSpace(defaultEntry.ThinkingLevel)
+	if defaultThinking == "" {
+		defaultThinking = strings.TrimSpace(appCfg.ThinkingLevel)
+	}
+	if defaultThinking == "" {
+		defaultThinking = "off"
+	}
+	return entries, defaultEntry, hasDefault, defaultThinking
+}
+
 // NewComposerState creates a ComposerState bound to r, chat, and catalog.
 func NewComposerState(r ComposerRunner, chat *ChatState, catalog *config.Catalog) *ComposerState {
-	var entries []config.ModelEntry
-	if catalog != nil {
-		entries = catalog.List(config.ModelFilter{})
-	}
+	return NewComposerStateWithConfig(r, chat, config.Config{}, catalog)
+}
+
+// NewComposerStateWithConfig creates a ComposerState whose available model list
+// and defaults follow appCfg (matching CLI /model when appCfg.Models is set).
+func NewComposerStateWithConfig(r ComposerRunner, chat *ChatState, appCfg config.Config, catalog *config.Catalog) *ComposerState {
+	entries, defaultEntry, hasDefault, defaultThinking := ResolveConfiguredModels(appCfg, catalog)
 	labelMap, labels := buildModelLabelIndex(entries)
 
 	avail := ui.NewSignalFunc(entries, nil)
 	initialModel := ""
-	if catalog != nil {
-		if def, ok := catalog.Default(); ok {
-			initialModel = findLabelForEntry(entries, labels, def.Provider, def.ID)
-		}
+	if hasDefault {
+		initialModel = findLabelForEntry(entries, labels, defaultEntry.Provider, defaultEntry.ID)
 	} else if len(labels) > 0 {
 		initialModel = labels[0]
 	}
 	selectedModel := ui.NewSignal(initialModel)
 
-	selectedThinking := ui.NewSignal("off")
+	selectedThinking := ui.NewSignal(defaultThinking)
 	modelOptionLabels := ui.NewMemoFunc(func() []string {
 		curEntries := avail.Get()
 		_, opts := buildModelLabelIndex(curEntries)
@@ -159,6 +306,7 @@ func NewComposerState(r ComposerRunner, chat *ChatState, catalog *config.Catalog
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &ComposerState{
 		Draft:                  ui.NewSignal(""),
+		DraftCwd:               ui.NewSignal(""),
 		Attachments:            ui.NewSignalFunc([]*ImageAttachment(nil), nil),
 		AvailableModels:        avail,
 		ModelOptionLabels:      modelOptionLabels,
@@ -170,6 +318,9 @@ func NewComposerState(r ComposerRunner, chat *ChatState, catalog *config.Catalog
 		runner:                 r,
 		chat:                   chat,
 		catalog:                catalog,
+		defaultEntry:           defaultEntry,
+		hasDefault:             hasDefault,
+		defaultThinking:        defaultThinking,
 		baseCtx:                baseCtx,
 		baseCancel:             baseCancel,
 		decodeSem:              make(chan struct{}, maxConcurrentDecodes),
@@ -265,6 +416,36 @@ func (s *ComposerState) FocusInput() {
 	}
 }
 
+// SetDraftLauncher installs the cold-launch session creation bridge used when
+// the user submits a message with no active session open.
+func (s *ComposerState) SetDraftLauncher(l *DraftSessionLauncher) {
+	s.mu.Lock()
+	s.draftLauncher = l
+	s.mu.Unlock()
+}
+
+// SetDraftCwd updates the target working directory for cold-launch draft mode.
+func (s *ComposerState) SetDraftCwd(cwd string) {
+	s.DraftCwd.Set(strings.TrimSpace(cwd))
+}
+
+// SeedDefaultDraftCwd selects the first existing project directory from groups
+// (or the user's home directory) if no draft directory has been picked yet.
+func (s *ComposerState) SeedDefaultDraftCwd(groups []projects.ProjectView) {
+	if strings.TrimSpace(s.DraftCwd.Peek()) != "" {
+		return
+	}
+	for _, g := range groups {
+		if strings.TrimSpace(g.Cwd) != "" && g.Exists {
+			s.DraftCwd.Set(g.Cwd)
+			return
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		s.DraftCwd.Set(home)
+	}
+}
+
 // DefaultNewSessionSelection returns the preferred provider-qualified model
 // selection and thinking level for newly created sessions.
 func (s *ComposerState) DefaultNewSessionSelection() (ModelSelection, bool) {
@@ -276,6 +457,10 @@ func (s *ComposerState) DefaultNewSessionSelection() (ModelSelection, bool) {
 		entry, found = s.labelMap[sel]
 		s.mu.Unlock()
 	}
+	if !found && s.hasDefault {
+		entry = s.defaultEntry
+		found = true
+	}
 	if !found && s.catalog != nil {
 		entry, found = s.catalog.Default()
 	}
@@ -283,9 +468,11 @@ func (s *ComposerState) DefaultNewSessionSelection() (ModelSelection, bool) {
 		return ModelSelection{}, false
 	}
 	thinking := strings.TrimSpace(s.SelectedThinking.Peek())
-	if thinking == "" || thinking == "off" {
+	if thinking == "" {
 		if entry.ThinkingLevel != "" {
 			thinking = entry.ThinkingLevel
+		} else if s.defaultThinking != "" {
+			thinking = s.defaultThinking
 		}
 	}
 	return ModelSelection{
@@ -301,10 +488,8 @@ func (s *ComposerState) OnSessionSwitching(prevID, nextID string) {
 	if prevID == nextID {
 		return
 	}
-	if prevID != "" {
-		s.draftsBySession[prevID] = s.Draft.Peek()
-		s.attachmentsBySession[prevID] = slices.Clone(s.Attachments.Peek())
-	}
+	s.draftsBySession[prevID] = s.Draft.Peek()
+	s.attachmentsBySession[prevID] = slices.Clone(s.Attachments.Peek())
 	s.currentSessionID = nextID
 	s.Draft.Set(s.draftsBySession[nextID])
 	s.Attachments.Set(slices.Clone(s.attachmentsBySession[nextID]))
@@ -379,6 +564,11 @@ func (s *ComposerState) submit(kind submitKind) {
 	}
 	sid, ok := s.chat.DisplayedSessionID()
 	if !ok {
+		// Allow cold-launch draft mode only when no session is displayed and
+		// the user initiated a normal Send.
+		if kind == submitKindSend && s.chat.SessionID.Peek() == "" {
+			s.submitDraft()
+		}
 		return
 	}
 	if s.submittingBySession[sid] || s.Submitting.Peek() || s.configPendingBySession[sid] {
@@ -486,6 +676,167 @@ func (s *ComposerState) submit(kind submitKind) {
 				} else {
 					s.attachmentsBySession[sid] = kept
 				}
+			}
+		})
+	}()
+}
+
+func (s *ComposerState) submitDraft() {
+	s.mu.Lock()
+	launcher := s.draftLauncher
+	s.mu.Unlock()
+	if launcher == nil || launcher.CreateSession == nil {
+		return
+	}
+	if s.submittingBySession[""] || s.Submitting.Peek() || s.ConfigPending.Peek() {
+		return
+	}
+	text := s.Draft.Peek()
+	atts := s.Attachments.Peek()
+	if strings.TrimSpace(text) == "" && len(atts) == 0 {
+		return
+	}
+
+	cwd := strings.TrimSpace(s.DraftCwd.Peek())
+	if cwd == "" {
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			cwd = home
+			s.DraftCwd.Set(home)
+		}
+	}
+	if cwd == "" {
+		s.ErrorMsg.Set("请先选择项目目录后再发送")
+		return
+	}
+
+	sel, ok := s.DefaultNewSessionSelection()
+	if !ok || strings.TrimSpace(sel.ID) == "" {
+		msg := "请先配置默认模型后再发送"
+		s.ErrorMsg.Set(msg)
+		if c := s.uiContext(); c != nil {
+			c.Toast(msg)
+		}
+		return
+	}
+
+	submittedAttIDs := make(map[string]bool, len(atts))
+	imgs := make([]runner.ImageInput, len(atts))
+	for i, a := range atts {
+		submittedAttIDs[a.ID] = true
+		imgs[i] = runner.ImageInput{
+			Data:     slices.Clone(a.Bytes),
+			MIMEType: a.MIMEType,
+		}
+	}
+	req := runner.SendRequest{Text: text, Images: imgs}
+
+	var navGen uint64
+	if launcher.BeginNavigation != nil {
+		navGen = launcher.BeginNavigation()
+	}
+	s.submittingBySession[""] = true
+	s.Submitting.Set(true)
+	s.ErrorMsg.Set("")
+
+	go func() {
+		snap, err := launcher.CreateSession(s.baseCtx, cwd, sel)
+		if err != nil {
+			s.postUI(func() {
+				delete(s.submittingBySession, "")
+				s.Submitting.Set(s.submittingBySession[s.currentSessionID])
+				msg := "新建会话失败：" + err.Error()
+				if s.currentSessionID == "" {
+					s.ErrorMsg.Set(msg)
+				}
+				if c := s.uiContext(); c != nil {
+					c.Toast(msg)
+				}
+			})
+			return
+		}
+
+		sendErr := s.runner.Send(s.baseCtx, snap.SessionID, req)
+		s.postUI(func() {
+			delete(s.submittingBySession, "")
+			s.Submitting.Set(s.submittingBySession[s.currentSessionID])
+			if launcher.RefreshList != nil {
+				launcher.RefreshList()
+			}
+
+			isLatest := launcher.IsLatestNavigation == nil || launcher.IsLatestNavigation(navGen)
+			if sendErr == nil {
+				// Consume only the submitted text and attachment IDs from the draft.
+				var remDraft string
+				var remAtts []*ImageAttachment
+				if s.currentSessionID == "" {
+					if s.Draft.Peek() != text {
+						remDraft = s.Draft.Peek()
+					}
+					for _, a := range s.Attachments.Peek() {
+						if !submittedAttIDs[a.ID] {
+							remAtts = append(remAtts, a)
+						}
+					}
+					if isLatest {
+						if remDraft != "" {
+							s.draftsBySession[snap.SessionID] = remDraft
+						}
+						if len(remAtts) > 0 {
+							s.attachmentsBySession[snap.SessionID] = remAtts
+						}
+						s.Draft.Set("")
+						s.Attachments.Set(nil)
+						s.ErrorMsg.Set("")
+					} else {
+						s.Draft.Set(remDraft)
+						s.Attachments.Set(remAtts)
+					}
+				} else {
+					if s.draftsBySession[""] == text {
+						delete(s.draftsBySession, "")
+					}
+					if saved := s.attachmentsBySession[""]; len(saved) > 0 && len(submittedAttIDs) > 0 {
+						kept := make([]*ImageAttachment, 0, len(saved))
+						for _, a := range saved {
+							if !submittedAttIDs[a.ID] {
+								kept = append(kept, a)
+							}
+						}
+						if len(kept) == 0 {
+							delete(s.attachmentsBySession, "")
+						} else {
+							s.attachmentsBySession[""] = kept
+						}
+					}
+				}
+				if launcher.OnSessionReady != nil {
+					launcher.OnSessionReady(snap, navGen)
+				}
+				return
+			}
+
+			msg := "发送失败：" + sendErr.Error()
+			if errors.Is(sendErr, runner.ErrExternalConflict) {
+				msg = "会话在外部被修改，请先重新加载后再发送（草稿已保留）。"
+			}
+			if c := s.uiContext(); c != nil {
+				c.Toast(msg)
+			}
+			if isLatest && s.currentSessionID == "" {
+				// Move the unsent draft & attachments onto the newly created
+				// session so the user can retry with one click.
+				if curDraft := s.Draft.Peek(); curDraft != "" {
+					s.draftsBySession[snap.SessionID] = curDraft
+				}
+				if curAtts := s.Attachments.Peek(); len(curAtts) > 0 {
+					s.attachmentsBySession[snap.SessionID] = slices.Clone(curAtts)
+				}
+				s.Draft.Set("")
+				s.Attachments.Set(nil)
+				if launcher.OnSessionReady != nil {
+					launcher.OnSessionReady(snap, navGen)
+				}
+				s.ErrorMsg.Set(msg)
 			}
 		})
 	}()
@@ -738,6 +1089,9 @@ func (s *ComposerState) ApplySelectedModel() {
 		provider = entry.Provider
 		if provider != "" {
 			opts = append(opts, agent.WithModelProvider(provider))
+		}
+		if entry.BaseURL != "" {
+			opts = append(opts, agent.WithModelBaseURL(entry.BaseURL, entry.Protocol))
 		}
 	}
 

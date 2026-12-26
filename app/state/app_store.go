@@ -1,9 +1,12 @@
 package state
 
 import (
+	"context"
+
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
+	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
 )
 
@@ -29,8 +32,16 @@ type AppStore struct {
 	prevSessionID string
 }
 
-// NewAppStore constructs and cross-wires the application-level reactive stores.
+// NewAppStore constructs and cross-wires the application-level reactive stores
+// using catalog defaults.
 func NewAppStore(r AppRunner, proj SidebarProjects, catalog *config.Catalog) *AppStore {
+	return NewAppStoreWithConfig(r, proj, config.Config{}, catalog)
+}
+
+// NewAppStoreWithConfig constructs and cross-wires the application-level
+// reactive stores, restricting the model picker to appCfg.Models (matching
+// CLI /model) and seeding defaults from appCfg when configured.
+func NewAppStoreWithConfig(r AppRunner, proj SidebarProjects, appCfg config.Config, catalog *config.Catalog) *AppStore {
 	app := &AppStore{
 		Runner:   r,
 		Projects: proj,
@@ -69,7 +80,7 @@ func NewAppStore(r AppRunner, proj SidebarProjects, catalog *config.Catalog) *Ap
 		OnSessionDeleted: onSessionDeleted,
 	})
 
-	app.Composer = NewComposerState(r, app.Chat, catalog)
+	app.Composer = NewComposerStateWithConfig(r, app.Chat, appCfg, catalog)
 
 	app.Sidebar = NewSidebarState(r, proj, SidebarOptions{
 		OnNavigationStart: func() {
@@ -83,8 +94,37 @@ func NewAppStore(r AppRunner, proj SidebarProjects, catalog *config.Catalog) *Ap
 			app.Composer.FocusInput()
 		},
 		OnSessionDeleted: onSessionDeleted,
+		OnGroupsLoaded: func(groups []projects.ProjectView) {
+			app.Composer.SeedDefaultDraftCwd(groups)
+		},
 		ResolveNewSessionDefaults: func() (ModelSelection, bool) {
 			return app.Composer.DefaultNewSessionSelection()
+		},
+	})
+
+	app.Composer.SetDraftLauncher(&DraftSessionLauncher{
+		BeginNavigation:    app.Sidebar.NextNavigation,
+		IsLatestNavigation: app.Sidebar.IsLatestNavigation,
+		CreateSession: func(ctx context.Context, cwd string, sel ModelSelection) (*runner.SessionSnapshot, error) {
+			if proj != nil {
+				if err := proj.RegisterProject(cwd); err != nil {
+					return nil, err
+				}
+			}
+			return r.CreateSession(ctx, runner.CreateOptions{
+				Cwd:           cwd,
+				Model:         sel.ID,
+				Provider:      sel.Provider,
+				ThinkingLevel: sel.ThinkingLevel,
+			})
+		},
+		RefreshList: app.Sidebar.Refresh,
+		OnSessionReady: func(snap *runner.SessionSnapshot, navGen uint64) {
+			if !app.Sidebar.IsLatestNavigation(navGen) {
+				return
+			}
+			app.Chat.BindExisting(snap)
+			app.Composer.FocusInput()
 		},
 	})
 

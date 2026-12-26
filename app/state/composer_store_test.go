@@ -621,3 +621,93 @@ func TestComposerStateHugeImageDimensionRejectedAndSlotReservation(t *testing.T)
 		t.Fatalf("expected exactly %d attachments, got %d", MaxImageAttachments, got)
 	}
 }
+
+func TestComposerStateUsesConfiguredModelsAndDefaults(t *testing.T) {
+	fr := newFakeChatRunner()
+	cr := &fakeComposerRunner{}
+	chat := NewChatState(fr, ChatStateOptions{})
+
+	userModels := []config.ModelEntry{
+		{ID: "MiniMax-M4", Provider: "minimax-cn"},
+		{ID: "k3.2-flash", Label: "K3.2 Flash", Provider: "kimi-coding", ContextWindow: config.StringVal("500K")},
+	}
+	appCfg := config.Config{
+		Model:         "k3.2-flash",
+		ThinkingLevel: "high",
+		Models:        userModels,
+	}
+	catalog := config.NewCatalog(userModels)
+	if fullLen := len(catalog.List(config.ModelFilter{})); fullLen <= len(userModels) {
+		t.Fatalf("expected catalog to include built-in presets (>%d), got %d", len(userModels), fullLen)
+	}
+
+	cs := NewComposerStateWithConfig(cr, chat, appCfg, catalog)
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		cs.Bind(ui.Current())
+		ui.OnCleanup(func() {
+			cs.Dispose()
+			chat.Dispose()
+		})
+	}, 600, 400)
+	defer tt.Close()
+
+	// Only configured [[models]] should appear (no built-in presets without API keys).
+	avail := cs.AvailableModels.Peek()
+	if len(avail) != 2 {
+		t.Fatalf("expected only 2 configured models, got %d: %+v", len(avail), avail)
+	}
+	if cs.SelectedModel.Peek() != "K3.2 Flash" {
+		t.Fatalf("expected default SelectedModel = %q, got %q", "K3.2 Flash", cs.SelectedModel.Peek())
+	}
+	if cs.SelectedThinking.Peek() != "high" {
+		t.Fatalf("expected default SelectedThinking = %q, got %q", "high", cs.SelectedThinking.Peek())
+	}
+	sel, ok := cs.DefaultNewSessionSelection()
+	if !ok || sel.ID != "k3.2-flash" || sel.Provider != "kimi-coding" || sel.ThinkingLevel != "high" {
+		t.Fatalf("unexpected DefaultNewSessionSelection: %+v ok=%v", sel, ok)
+	}
+
+	// Empty appCfg.Models falls back to full catalog.
+	fallback := NewComposerStateWithConfig(cr, chat, config.Config{}, catalog)
+	if got := len(fallback.AvailableModels.Peek()); got <= len(userModels) {
+		t.Fatalf("expected fallback to full catalog (>%d), got %d", len(userModels), got)
+	}
+}
+
+func TestComposerPreservesColdLaunchDraftAcrossSessionSwitch(t *testing.T) {
+	fr := newFakeChatRunner()
+	cr := &fakeComposerRunner{}
+	chat := NewChatState(fr, ChatStateOptions{})
+	cs := NewComposerState(cr, chat, config.NewCatalog(nil))
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		cs.Bind(ui.Current())
+		ui.OnCleanup(func() {
+			cs.Dispose()
+			chat.Dispose()
+		})
+	}, 600, 400)
+	defer tt.Close()
+
+	// Enter draft and attachment on cold launch (currentSessionID == "").
+	cs.Draft.Set("cold launch prompt")
+	cs.AddImageBytes("draft.png", "image/png", testPNGBytes(t))
+	waitFor(t, tt, time.Second, func() bool { return len(cs.Attachments.Peek()) == 1 }, "cold launch attachment ready")
+
+	// Switch to an existing session s1.
+	cs.OnSessionSwitching("", "s1")
+	if cs.Draft.Peek() != "" || len(cs.Attachments.Peek()) != 0 {
+		t.Fatalf("expected empty draft/attachments for s1, got draft=%q atts=%d", cs.Draft.Peek(), len(cs.Attachments.Peek()))
+	}
+
+	// Switch back to cold-launch draft mode ("") -> draft & attachment must be preserved.
+	cs.OnSessionSwitching("s1", "")
+	if cs.Draft.Peek() != "cold launch prompt" {
+		t.Fatalf("expected cold launch draft preserved, got %q", cs.Draft.Peek())
+	}
+	atts := cs.Attachments.Peek()
+	if len(atts) != 1 || atts[0].Name != "draft.png" {
+		t.Fatalf("expected cold launch attachment draft.png preserved, got %+v", atts)
+	}
+}

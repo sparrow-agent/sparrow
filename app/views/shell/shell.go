@@ -39,29 +39,51 @@ func View(
 	getWin func() *mygo.Window,
 	mgr state.AppRunner,
 	proj state.SidebarProjects,
+	appCfg config.Config,
 	catalog *config.Catalog,
 	envRes shellenv.ProbeResult,
 ) func() {
-	return viewWithOptions(getWin, mgr, proj, catalog, envRes, sidebar.Options{})
+	return viewWithOptions(getWin, mgr, proj, appCfg, catalog, envRes, sidebar.Options{})
 }
 
 func viewWithOptions(
 	getWin func() *mygo.Window,
 	mgr state.AppRunner,
 	proj state.SidebarProjects,
+	appCfg config.Config,
 	catalog *config.Catalog,
 	envRes shellenv.ProbeResult,
 	sidebarOpts sidebar.Options,
 ) func() {
 	return func() {
 		c := ui.Current()
-		appStore := state.NewAppStore(mgr, proj, catalog)
+		appStore := state.NewAppStoreWithConfig(mgr, proj, appCfg, catalog)
 		appStore.Bind(c)
 		ui.OnCleanup(appStore.Dispose)
 
 		sidebarW := ui.NewSignal[float32](280)
 		diagOpen := ui.NewSignal(false)
 
+		pickDir := sidebarOpts.PickDirectory
+		if pickDir == nil {
+			pickDir = func(title string) (string, error) {
+				var parent *mygo.Window
+				if getWin != nil {
+					parent = getWin()
+				}
+				paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+					Parent:            parent,
+					Title:             title,
+					Directory:         true,
+					CreateDirectories: true,
+				})
+				if err != nil || len(paths) == 0 {
+					return "", err
+				}
+				return paths[0], nil
+			}
+		}
+		sidebarOpts.PickDirectory = pickDir
 		sidebarOpts.OnOpenDiagnostics = func() {
 			diagOpen.Set(true)
 		}
@@ -85,7 +107,9 @@ func viewWithOptions(
 			sidebar.View(appStore.Sidebar, getWin, sidebarOpts)
 		}, func() {
 			chat.View(appStore.Chat, func() {
-				composer.View(appStore.Composer, appStore.Chat)
+				composer.ViewWithOptions(appStore.Composer, appStore.Chat, composer.Options{
+					PickDirectory: pickDir,
+				})
 			})
 		}).Limits(ui.SplitLimits{
 			FirstMin:  220,
@@ -134,7 +158,7 @@ func EnvDiagnosticsSection(envRes shellenv.ProbeResult) {
 
 	ui.Column().Style(theme.Card).Children(func() {
 		ui.Text("Login Shell PATH Probe (core/shellenv)").Style(theme.Subtitle)
-		ui.Textf("Shell: %s  |  Applied: %v", envRes.Shell, envRes.Applied).Style(theme.Body)
+		ui.Textf("Shell: %s  |  Applied: %v  |  Env vars: %d", envRes.Shell, envRes.Applied, len(envRes.Env)).Style(theme.Body)
 		if envRes.Warning != "" {
 			ui.Text("Warning: "+envRes.Warning).Style(s.TextColor(s.Palette.Warning), s.FontSize(12))
 		}

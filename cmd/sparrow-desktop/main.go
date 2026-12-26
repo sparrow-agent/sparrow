@@ -69,7 +69,7 @@ func main() {
 			Title:   "Sparrow",
 			Width:   1280,
 			Height:  800,
-			Content: ui.View(shell.View(func() *mygo.Window { return win }, mgr, projSvc, catalog, envRes)),
+			Content: ui.View(shell.View(func() *mygo.Window { return win }, mgr, projSvc, loaded.Config, catalog, envRes)),
 		})
 	})
 

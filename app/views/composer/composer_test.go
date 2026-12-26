@@ -323,3 +323,102 @@ func TestComposerPasteDropFailureRetentionAndUsageBar(t *testing.T) {
 		t.Fatalf("unexpected Untracked reads: %v", untracked)
 	}
 }
+
+func TestComposerColdLaunchControlsEnabledAndDirectSend(t *testing.T) {
+	fr := &stubRunner{}
+	chat := state.NewChatState(fr, state.ChatStateOptions{})
+	models := []config.ModelEntry{
+		{ID: "k3.2-flash", Label: "K3.2 Flash", Provider: "kimi-coding"},
+		{ID: "MiniMax-M4", Provider: "minimax-cn"},
+	}
+	cs := state.NewComposerStateWithConfig(fr, chat, config.Config{
+		Model:         "k3.2-flash",
+		ThinkingLevel: "high",
+		Models:        models,
+	}, config.NewCatalog(models))
+
+	var createdCwd string
+	var createdSel state.ModelSelection
+	cs.SetDraftCwd("/work/alpha")
+	cs.SetDraftLauncher(&state.DraftSessionLauncher{
+		CreateSession: func(_ context.Context, cwd string, sel state.ModelSelection) (*runner.SessionSnapshot, error) {
+			createdCwd = cwd
+			createdSel = sel
+			return &runner.SessionSnapshot{
+				SessionID:     "cold-1",
+				Cwd:           cwd,
+				Model:         sel.ID,
+				Provider:      sel.Provider,
+				ThinkingLevel: sel.ThinkingLevel,
+				Status:        runner.SessionStatus{SessionID: "cold-1", State: runner.StateIdle},
+			}, nil
+		},
+		OnSessionReady: func(snap *runner.SessionSnapshot, _ uint64) {
+			chat.ApplySnapshot(snap)
+		},
+	})
+
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		ui.OnCleanup(func() {
+			cs.Dispose()
+			chat.Dispose()
+		})
+		ViewWithOptions(cs, chat, Options{
+			PickDirectory: func(string) (string, error) { return "/work/beta", nil },
+		})
+	}, 960, 320)
+	defer tt.Close()
+
+	// Directory bar is visible in cold-launch draft mode.
+	if !tt.HasText("目标目录：/work/alpha") {
+		t.Fatalf("expected draft directory bar, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("切换目录…"); err != nil {
+		t.Fatalf("click switch dir: %v", err)
+	}
+	waitFrame(t, tt, time.Second, func() bool {
+		return cs.DraftCwd.Peek() == "/work/beta" && tt.HasText("目标目录：/work/beta")
+	}, "draft directory updated")
+
+	// Model and thinking selectors are enabled; Compact is disabled while no session is open.
+	if info, ok := tt.AccessNamed("选择模型"); !ok || info.Disabled {
+		t.Fatalf("expected model selector enabled on cold launch, ok=%v info=%+v", ok, info)
+	}
+	if info, ok := tt.AccessNamed("思考等级"); !ok || info.Disabled {
+		t.Fatalf("expected thinking selector enabled on cold launch, ok=%v info=%+v", ok, info)
+	}
+	if info, ok := tt.AccessNamed("Compact"); !ok || !info.Disabled {
+		t.Fatalf("expected Compact disabled without open session, ok=%v info=%+v", ok, info)
+	}
+
+	// Typing enables Send and pressing Enter auto-creates session + sends.
+	if err := tt.Focus("Message composer"); err != nil {
+		t.Fatalf("focus composer: %v", err)
+	}
+	tt.Type("你好")
+	tt.Frame()
+	if info, ok := tt.AccessNamed("发送"); !ok || info.Disabled {
+		t.Fatalf("expected Send enabled after typing on cold launch, ok=%v info=%+v", ok, info)
+	}
+	tt.Key(0, ui.KeyEnter)
+
+	waitFrame(t, tt, time.Second, func() bool {
+		return chat.SessionID.Peek() == "cold-1"
+	}, "cold-launch Enter auto-created session")
+	if createdCwd != "/work/beta" || createdSel.ID != "k3.2-flash" || createdSel.Provider != "kimi-coding" || createdSel.ThinkingLevel != "high" {
+		t.Fatalf("unexpected draft session params: cwd=%q sel=%+v", createdCwd, createdSel)
+	}
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	if len(fr.sends) != 1 || fr.sends[0].Text != "你好" {
+		t.Fatalf("unexpected sends: %+v", fr.sends)
+	}
+
+	if owns := tt.OwnedWrites(); len(owns) != 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", owns)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}

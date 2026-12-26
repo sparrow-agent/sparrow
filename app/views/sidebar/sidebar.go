@@ -236,8 +236,8 @@ func View(sidebar *state.SidebarState, getWin func() *mygo.Window, opts Options)
 
 		// Footer
 		ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.NoShrink(true)).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-				ui.Row().Style(s.Gap(4)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Gap(4), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+				ui.Row().Style(s.Gap(4), s.NoShrink(true)).Children(func() {
 					ui.Button("Light").
 						Style(s.Dynamic(func() s.Attr {
 							if mode.Get() == theme.ModeLight {
@@ -298,15 +298,15 @@ func renderProjectGroup(sidebar *state.SidebarState, g projects.ProjectView, now
 						}
 						return "▾"
 					}).Style(theme.Muted, s.NoShrink(true))
-					ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Overflow(s.ClipX)).Children(func() {
 						ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-							ui.Text(displayName).Style(theme.Subtitle, s.FontSize(13), s.NoWrap(true), s.MaxLines(1))
+							ui.Text(displayName).Style(theme.Subtitle, s.FontSize(13), s.SingleLine(true), s.MinWidth(0))
 							if missing {
 								ui.Text("缺失").Style(s.FontSize(10), s.TextColor(s.Palette.Warning), s.NoShrink(true))
 							}
 						})
 						if g.Cwd != "" {
-							ui.Text(state.ShortenPath(g.Cwd)).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.MaxLines(1))
+							ui.Text(state.ShortenPath(g.Cwd)).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 						}
 					})
 				})
@@ -314,6 +314,7 @@ func renderProjectGroup(sidebar *state.SidebarState, g projects.ProjectView, now
 			if g.Cwd != "" {
 				ui.Button("+").
 					Label("在 " + displayName + " 新建会话").
+					Style(s.NoShrink(true)).
 					Tooltip(func() string {
 						if missing {
 							return "项目目录不存在"
@@ -373,13 +374,13 @@ func renderSessionRow(sidebar *state.SidebarState, sess session.Summary, nowFn f
 			ui.Column().
 				Role(ui.RoleButton).
 				Label(title).
-				Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).
+				Style(s.Grow(1), s.MinWidth(0), s.Overflow(s.ClipX), s.Gap(2)).
 				OnClick(func() {
 					sidebar.OpenSession(sessCopy.ID)
 				}).
 				Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-						ui.Text(title).Style(theme.Body, s.NoWrap(true), s.MaxLines(1), s.Grow(1), s.MinWidth(0))
+						ui.Text(title).Style(theme.Body, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 						ui.DynamicOn(func() sessionStatusKey {
 							st := sidebar.Statuses.Get()[sessCopy.ID]
 							return sessionStatusKey{state: st.State, hasConflict: st.HasConflict}
@@ -405,12 +406,13 @@ func renderSessionRow(sidebar *state.SidebarState, sess session.Summary, nowFn f
 						})
 					})
 					if meta != "" {
-						ui.Text(meta).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.MaxLines(1))
+						ui.Text(meta).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 					}
 				})
 
 			ui.Button("×").
 				Label("删除会话 " + sessCopy.ID).
+				Style(s.NoShrink(true)).
 				Tooltip(func() string {
 					if isBusy() {
 						return "请先中止当前运行"

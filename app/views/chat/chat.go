@@ -168,13 +168,13 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), mdOpts *markdow
 				).Children(func() {
 					ui.Text(func() string {
 						if chat.SessionID.Get() == "" {
-							return "选择或新建一个会话"
+							return "开始新对话"
 						}
 						return "开始对话"
 					}).Style(theme.Subtitle)
 					ui.Text(func() string {
 						if chat.SessionID.Get() == "" {
-							return "从左侧栏打开已有会话，或点击「新建会话」选择项目目录。"
+							return "直接在下方选择模型并输入任务指令即可发起新对话，或从左侧栏打开已有会话。"
 						}
 						return "在下方输入任务指令，支持多行输入、截图粘贴与文件拖拽。"
 					}).Style(theme.Muted)
