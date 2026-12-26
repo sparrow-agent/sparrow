@@ -81,17 +81,28 @@ func Probe(ctx context.Context, opts ProbeOptions) ProbeResult {
 	}
 
 	probeEnv, injected := buildProbeEnv(opts.BaseEnv, baseMap)
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	var (
 		probed map[string]string
 		warn   string
 	)
 	if supportsInteractiveLogin(shell) {
-		probed, warn = execProbe(ctx, shell, []string{"-i", "-l", "-c", probeScript}, probeEnv, timeout)
-		if probed == nil && ctx.Err() == nil {
+		// Share a single outer deadline across interactive and fallback probes so
+		// Probe never exceeds opts.Timeout by running two full timeouts sequentially.
+		fallbackBudget := min(timeout/3, 1500*time.Millisecond)
+		interactiveBudget := timeout - fallbackBudget
+		interactiveCtx, iCancel := context.WithTimeout(probeCtx, interactiveBudget)
+		probed, warn = execProbe(interactiveCtx, shell, []string{"-i", "-l", "-c", probeScript}, probeEnv, interactiveBudget)
+		iCancel()
+		if probed == nil && probeCtx.Err() == nil {
 			interactiveWarn := warn
-			fallbackTimeout := min(timeout, 2*time.Second)
-			probed, warn = execProbe(ctx, shell, []string{"-l", "-c", probeScript}, probeEnv, fallbackTimeout)
+			remaining := timeout
+			if dl, ok := probeCtx.Deadline(); ok {
+				remaining = max(time.Until(dl), 0)
+			}
+			probed, warn = execProbe(probeCtx, shell, []string{"-l", "-c", probeScript}, probeEnv, remaining)
 			if probed != nil && interactiveWarn != "" {
 				warn = fmt.Sprintf("interactive shell probe failed (%s); fell back to login shell", interactiveWarn)
 			} else if probed == nil && interactiveWarn != "" && warn != "" {
@@ -99,7 +110,7 @@ func Probe(ctx context.Context, opts ProbeOptions) ProbeResult {
 			}
 		}
 	} else {
-		probed, warn = execProbe(ctx, shell, []string{"-l", "-c", probeScript}, probeEnv, timeout)
+		probed, warn = execProbe(probeCtx, shell, []string{"-l", "-c", probeScript}, probeEnv, timeout)
 	}
 	if probed == nil {
 		res.Warning = warn
@@ -221,11 +232,8 @@ func supportsInteractiveLogin(shell string) bool {
 	}
 }
 
-func execProbe(ctx context.Context, shell string, args []string, baseEnv []string, timeout time.Duration) (map[string]string, string) {
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(runCtx, shell, args...)
+func execProbe(ctx context.Context, shell string, args []string, baseEnv []string, reportedTimeout time.Duration) (map[string]string, string) {
+	cmd := exec.CommandContext(ctx, shell, args...)
 	cmd.Stdin = nil
 	cmd.WaitDelay = 100 * time.Millisecond
 	if baseEnv != nil {
@@ -236,10 +244,10 @@ func execProbe(ctx context.Context, shell string, args []string, baseEnv []strin
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			return nil, fmt.Sprintf("login shell %q timed out after %s", shell, timeout)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Sprintf("login shell %q timed out after %s", shell, reportedTimeout)
 		}
-		if errors.Is(runCtx.Err(), context.Canceled) {
+		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil, fmt.Sprintf("login shell %q canceled", shell)
 		}
 		// Disowned background subshells spawned by shell plugins (e.g. oh-my-zsh

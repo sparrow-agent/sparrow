@@ -96,6 +96,13 @@ type DraftSessionLauncher struct {
 	RefreshList        func()
 }
 
+// decodeTarget identifies the draft/session slot that initiated an attachment
+// decode or slot reservation so callbacks can follow cold-launch migration.
+type decodeTarget struct {
+	sessionID string
+	coldEpoch uint64
+}
+
 // ComposerState manages draft text, image attachments, per-session draft
 // persistence, serialized model/thinking hot-switching, compact, abort, and send actions.
 type ComposerState struct {
@@ -124,13 +131,16 @@ type ComposerState struct {
 	nextAttID  atomic.Uint64
 	decodeSem  chan struct{}
 
-	mu       sync.Mutex
-	ctx      *ui.Context
-	focusFn  func()
-	labelMap map[string]config.ModelEntry
+	mu            sync.Mutex
+	ctx           *ui.Context
+	focusFn       func()
+	labelMap      map[string]config.ModelEntry
+	decodeThumbFn func(raw []byte, maxSide int) (ui.ImageSource, error)
 
 	// UI-thread only state.
 	currentSessionID       string
+	coldDraftEpoch         uint64
+	migratedDrafts         map[uint64]string
 	draftsBySession        map[string]string
 	attachmentsBySession   map[string][]*ImageAttachment
 	submittingBySession    map[string]bool
@@ -325,6 +335,7 @@ func NewComposerStateWithConfig(r ComposerRunner, chat *ChatState, appCfg config
 		baseCancel:             baseCancel,
 		decodeSem:              make(chan struct{}, maxConcurrentDecodes),
 		labelMap:               labelMap,
+		migratedDrafts:         make(map[uint64]string),
 		draftsBySession:        make(map[string]string),
 		attachmentsBySession:   make(map[string][]*ImageAttachment),
 		submittingBySession:    make(map[string]bool),
@@ -499,23 +510,25 @@ func (s *ComposerState) OnSessionSwitching(prevID, nextID string) {
 }
 
 // OnSessionDeleted clears persisted draft/attachment/config state for sessionID.
-// Safe to call idempotently for active or inactive sessions.
+// When deleting the currently active session, it restores the saved cold-launch
+// draft state (slot ""). Safe to call idempotently for active or inactive sessions.
 func (s *ComposerState) OnSessionDeleted(sessionID string) {
+	if sessionID == "" {
+		return
+	}
 	delete(s.draftsBySession, sessionID)
 	delete(s.attachmentsBySession, sessionID)
 	delete(s.submittingBySession, sessionID)
 	delete(s.configPendingBySession, sessionID)
 	delete(s.configGenBySession, sessionID)
 	delete(s.reservedSlotsBySession, sessionID)
-	if sessionID != "" {
-		s.deletedSessions[sessionID] = true
-	}
+	s.deletedSessions[sessionID] = true
 	if s.currentSessionID == sessionID {
 		s.currentSessionID = ""
-		s.Draft.Set("")
-		s.Attachments.Set(nil)
-		s.Submitting.Set(false)
-		s.ConfigPending.Set(false)
+		s.Draft.Set(s.draftsBySession[""])
+		s.Attachments.Set(slices.Clone(s.attachmentsBySession[""]))
+		s.Submitting.Set(s.submittingBySession[""])
+		s.ConfigPending.Set(s.configPendingBySession[""])
 		s.ErrorMsg.Set("")
 	}
 }
@@ -778,6 +791,7 @@ func (s *ComposerState) submitDraft() {
 						}
 					}
 					if isLatest {
+						s.migrateColdDraftTo(snap.SessionID)
 						if remDraft != "" {
 							s.draftsBySession[snap.SessionID] = remDraft
 						}
@@ -823,8 +837,9 @@ func (s *ComposerState) submitDraft() {
 				c.Toast(msg)
 			}
 			if isLatest && s.currentSessionID == "" {
-				// Move the unsent draft & attachments onto the newly created
-				// session so the user can retry with one click.
+				// Move the unsent draft, attachments, and in-flight decode target
+				// onto the newly created session so the user can retry with one click.
+				s.migrateColdDraftTo(snap.SessionID)
 				if curDraft := s.Draft.Peek(); curDraft != "" {
 					s.draftsBySession[snap.SessionID] = curDraft
 				}
@@ -842,6 +857,42 @@ func (s *ComposerState) submitDraft() {
 	}()
 }
 
+func (s *ComposerState) currentDecodeTarget() decodeTarget {
+	return decodeTarget{sessionID: s.currentSessionID, coldEpoch: s.coldDraftEpoch}
+}
+
+func (s *ComposerState) resolveTarget(t decodeTarget) string {
+	if t.sessionID != "" {
+		return t.sessionID
+	}
+	if sid, ok := s.migratedDrafts[t.coldEpoch]; ok {
+		return sid
+	}
+	return ""
+}
+
+func (s *ComposerState) migrateColdDraftTo(newSID string) {
+	if newSID == "" {
+		return
+	}
+	s.migratedDrafts[s.coldDraftEpoch] = newSID
+	s.coldDraftEpoch++
+	if pending := s.reservedSlotsBySession[""]; pending > 0 {
+		s.reservedSlotsBySession[newSID] += pending
+		delete(s.reservedSlotsBySession, "")
+	}
+}
+
+func (s *ComposerState) decodeThumbnail(raw []byte, maxSide int) (ui.ImageSource, error) {
+	s.mu.Lock()
+	fn := s.decodeThumbFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(raw, maxSide)
+	}
+	return ui.DecodeBitmapScaled(raw, maxSide)
+}
+
 // AddImageBytes validates, reserves an attachment slot, decodes a bounded
 // thumbnail off the UI thread, and appends the attachment.
 func (s *ComposerState) AddImageBytes(name, mimeType string, raw []byte) {
@@ -856,16 +907,16 @@ func (s *ComposerState) AddImageBytes(name, mimeType string, raw []byte) {
 		s.ErrorMsg.Set(fmt.Sprintf("图片 %s 超过大小上限（20 MB）", name))
 		return
 	}
-	targetSID := s.currentSessionID
-	if len(s.Attachments.Peek())+s.reservedSlotsBySession[targetSID] >= MaxImageAttachments {
+	target := s.currentDecodeTarget()
+	if len(s.Attachments.Peek())+s.reservedSlotsBySession[target.sessionID] >= MaxImageAttachments {
 		s.ErrorMsg.Set(fmt.Sprintf("最多支持 %d 张图片附件", MaxImageAttachments))
 		return
 	}
-	s.reservedSlotsBySession[targetSID]++
+	s.reservedSlotsBySession[target.sessionID]++
 	data := slices.Clone(raw)
 	go func() {
-		defer s.releaseSlot(targetSID)
-		s.decodeAndAppend(targetSID, name, mimeType, data)
+		defer s.releaseSlot(target)
+		s.decodeAndAppend(target, name, mimeType, data)
 	}()
 }
 
@@ -876,8 +927,8 @@ func (s *ComposerState) AddFiles(paths []string) {
 	if s.disposed.Load() || len(paths) == 0 {
 		return
 	}
-	targetSID := s.currentSessionID
-	remaining := MaxImageAttachments - len(s.Attachments.Peek()) - s.reservedSlotsBySession[targetSID]
+	target := s.currentDecodeTarget()
+	remaining := MaxImageAttachments - len(s.Attachments.Peek()) - s.reservedSlotsBySession[target.sessionID]
 	if remaining <= 0 {
 		s.ErrorMsg.Set(fmt.Sprintf("最多支持 %d 张图片附件", MaxImageAttachments))
 		return
@@ -911,51 +962,52 @@ func (s *ComposerState) AddFiles(paths []string) {
 		return
 	}
 
-	s.reservedSlotsBySession[targetSID] += len(validPaths)
+	s.reservedSlotsBySession[target.sessionID] += len(validPaths)
 	go func() {
 		for _, item := range validPaths {
 			if s.disposed.Load() {
-				s.releaseSlot(targetSID)
+				s.releaseSlot(target)
 				continue
 			}
-			s.processFileAndRelease(targetSID, item.path, item.name, item.mime)
+			s.processFileAndRelease(target, item.path, item.name, item.mime)
 		}
 	}()
 }
 
-func (s *ComposerState) processFileAndRelease(targetSID, path, name, fallbackMIME string) {
-	defer s.releaseSlot(targetSID)
+func (s *ComposerState) processFileAndRelease(target decodeTarget, path, name, fallbackMIME string) {
+	defer s.releaseSlot(target)
 
 	info, err := os.Stat(path)
 	if err != nil {
-		s.setTargetError(targetSID, fmt.Sprintf("读取图片 %s 失败：%v", name, err))
+		s.setTargetError(target, fmt.Sprintf("读取图片 %s 失败：%v", name, err))
 		return
 	}
 	if info.Size() > MaxImageBytes {
-		s.setTargetError(targetSID, fmt.Sprintf("图片 %s 超过大小上限（20 MB）", name))
+		s.setTargetError(target, fmt.Sprintf("图片 %s 超过大小上限（20 MB）", name))
 		return
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		s.setTargetError(targetSID, fmt.Sprintf("打开图片 %s 失败：%v", name, err))
+		s.setTargetError(target, fmt.Sprintf("打开图片 %s 失败：%v", name, err))
 		return
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(f, MaxImageBytes+1))
 	_ = f.Close()
 	if readErr != nil {
-		s.setTargetError(targetSID, fmt.Sprintf("读取图片 %s 失败：%v", name, readErr))
+		s.setTargetError(target, fmt.Sprintf("读取图片 %s 失败：%v", name, readErr))
 		return
 	}
 	if len(raw) > MaxImageBytes {
-		s.setTargetError(targetSID, fmt.Sprintf("图片 %s 超过大小上限（20 MB）", name))
+		s.setTargetError(target, fmt.Sprintf("图片 %s 超过大小上限（20 MB）", name))
 		return
 	}
-	s.decodeAndAppend(targetSID, name, fallbackMIME, raw)
+	s.decodeAndAppend(target, name, fallbackMIME, raw)
 }
 
-func (s *ComposerState) releaseSlot(targetSID string) {
+func (s *ComposerState) releaseSlot(target decodeTarget) {
 	s.postUI(func() {
-		if s.deletedSessions[targetSID] {
+		targetSID := s.resolveTarget(target)
+		if targetSID != "" && s.deletedSessions[targetSID] {
 			delete(s.reservedSlotsBySession, targetSID)
 			return
 		}
@@ -967,15 +1019,16 @@ func (s *ComposerState) releaseSlot(targetSID string) {
 	})
 }
 
-func (s *ComposerState) setTargetError(targetSID, msg string) {
+func (s *ComposerState) setTargetError(target decodeTarget, msg string) {
 	s.postUI(func() {
+		targetSID := s.resolveTarget(target)
 		if s.currentSessionID == targetSID {
 			s.ErrorMsg.Set(msg)
 		}
 	})
 }
 
-func (s *ComposerState) decodeAndAppend(targetSID, name, _ string, raw []byte) {
+func (s *ComposerState) decodeAndAppend(target decodeTarget, name, _ string, raw []byte) {
 	if s.disposed.Load() {
 		return
 	}
@@ -983,16 +1036,16 @@ func (s *ComposerState) decodeAndAppend(targetSID, name, _ string, raw []byte) {
 	// Validate format, dimensions, and total pixel budget BEFORE full raster decoding.
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
-		s.setTargetError(targetSID, fmt.Sprintf("图片 %s 格式无效或暂不支持预览", name))
+		s.setTargetError(target, fmt.Sprintf("图片 %s 格式无效或暂不支持预览", name))
 		return
 	}
 	realMIME, ok := decodedFormatMIME[format]
 	if !ok {
-		s.setTargetError(targetSID, fmt.Sprintf("不支持的图片格式：%s（%s）", format, name))
+		s.setTargetError(target, fmt.Sprintf("不支持的图片格式：%s（%s）", format, name))
 		return
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > MaxImageDimension || cfg.Height > MaxImageDimension || int64(cfg.Width)*int64(cfg.Height) > MaxImagePixels {
-		s.setTargetError(targetSID, fmt.Sprintf("图片 %s 分辨率超过安全上限（%dx%d）", name, cfg.Width, cfg.Height))
+		s.setTargetError(target, fmt.Sprintf("图片 %s 分辨率超过安全上限（%dx%d）", name, cfg.Width, cfg.Height))
 		return
 	}
 
@@ -1007,9 +1060,9 @@ func (s *ComposerState) decodeAndAppend(targetSID, name, _ string, raw []byte) {
 		return
 	}
 
-	preview, err := ui.DecodeBitmapScaled(raw, ThumbnailMaxSide)
+	preview, err := s.decodeThumbnail(raw, ThumbnailMaxSide)
 	if err != nil || preview == nil {
-		s.setTargetError(targetSID, fmt.Sprintf("图片 %s 解码失败", name))
+		s.setTargetError(target, fmt.Sprintf("图片 %s 解码失败", name))
 		return
 	}
 	att := &ImageAttachment{
@@ -1021,6 +1074,7 @@ func (s *ComposerState) decodeAndAppend(targetSID, name, _ string, raw []byte) {
 		Preview:   preview,
 	}
 	s.postUI(func() {
+		targetSID := s.resolveTarget(target)
 		if targetSID != "" && s.deletedSessions[targetSID] {
 			return
 		}
@@ -1089,9 +1143,6 @@ func (s *ComposerState) ApplySelectedModel() {
 		provider = entry.Provider
 		if provider != "" {
 			opts = append(opts, agent.WithModelProvider(provider))
-		}
-		if entry.BaseURL != "" {
-			opts = append(opts, agent.WithModelBaseURL(entry.BaseURL, entry.Protocol))
 		}
 	}
 

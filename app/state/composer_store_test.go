@@ -711,3 +711,58 @@ func TestComposerPreservesColdLaunchDraftAcrossSessionSwitch(t *testing.T) {
 		t.Fatalf("expected cold launch attachment draft.png preserved, got %+v", atts)
 	}
 }
+
+func TestComposerApplySelectedModelInheritsProtocolWithoutExplicitBaseURL(t *testing.T) {
+	fr := newFakeChatRunner()
+	cr := &fakeComposerRunner{}
+	var gotModel string
+	var gotOptCount int
+	doneCh := make(chan struct{}, 1)
+	cr.setModelFn = func(_ context.Context, _, model string, opts ...agent.SetModelOption) error {
+		gotModel = model
+		gotOptCount = len(opts)
+		doneCh <- struct{}{}
+		return nil
+	}
+
+	appCfg := config.Config{
+		Protocol: "openai/resp_api",
+		Model:    "my-gateway-model",
+		Models: []config.ModelEntry{
+			{ID: "my-gateway-model", BaseURL: "https://gateway.example/v1"},
+		},
+	}
+	catalog := config.NewCatalog(appCfg.Models)
+	chat := NewChatState(fr, ChatStateOptions{})
+	cs := NewComposerStateWithConfig(cr, chat, appCfg, catalog)
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		cs.Bind(ui.Current())
+		ui.OnCleanup(func() {
+			cs.Dispose()
+			chat.Dispose()
+		})
+	}, 600, 400)
+	defer tt.Close()
+
+	chat.ApplySnapshot(&runner.SessionSnapshot{
+		SessionID: "s1",
+		Model:     "other-model",
+		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
+	})
+	cs.OnSessionSwitching("", "s1")
+	cs.SelectedModel.Set("my-gateway-model")
+	cs.ApplySelectedModel()
+
+	select {
+	case <-doneCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SetModel")
+	}
+	if gotModel != "my-gateway-model" {
+		t.Fatalf("got model %q, want my-gateway-model", gotModel)
+	}
+	if gotOptCount != 0 {
+		t.Fatalf("expected 0 explicit SetModelOption (no WithModelBaseURL/WithModelProvider override), got %d", gotOptCount)
+	}
+}

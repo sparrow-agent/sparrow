@@ -298,3 +298,28 @@ printf '\n__SPARROW_ENV_BEGIN__\0PATH=/opt/homebrew/bin:/usr/bin\0FALLBACK_KEY=o
 		t.Fatalf("expected fallback warning, got %q", res.Warning)
 	}
 }
+
+func TestProbeInteractiveAndFallbackRespectTotalTimeout(t *testing.T) {
+	dir := t.TempDir()
+	mockZsh := filepath.Join(dir, "zsh")
+	script := "#!/bin/sh\nsleep 2\n"
+	if err := os.WriteFile(mockZsh, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	res := Probe(context.Background(), ProbeOptions{
+		Shell:   mockZsh,
+		Timeout: 250 * time.Millisecond,
+		BaseEnv: []string{"PATH=/usr/bin:/bin"},
+	})
+	elapsed := time.Since(start)
+	if res.Applied {
+		t.Fatalf("expected Applied=false on timeout")
+	}
+	if !strings.Contains(res.Warning, "timed out") {
+		t.Fatalf("expected timeout warning, got %q", res.Warning)
+	}
+	if elapsed >= 450*time.Millisecond {
+		t.Fatalf("expected total interactive+fallback duration within single 250ms budget (<450ms), took %s", elapsed)
+	}
+}

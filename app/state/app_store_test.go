@@ -463,3 +463,176 @@ func TestAppStoreDraftFirstAutoCreatesAndSends(t *testing.T) {
 		}
 	})
 }
+
+type deleteEmittingRunner struct {
+	draftFirstRunner
+}
+
+func (r *deleteEmittingRunner) DeleteSession(_ context.Context, sid string) error {
+	r.mu.Lock()
+	r.deleted = append(r.deleted, sid)
+	subs := slices.Clone(r.subs[sid])
+	delete(r.openSnap, sid)
+	ch := r.deleteDone
+	r.mu.Unlock()
+	for _, fn := range subs {
+		if fn != nil {
+			fn(runner.SessionEvent{SessionID: sid, Kind: runner.SessionEventDeleted})
+		}
+	}
+	if ch != nil {
+		ch <- sid
+	}
+	return nil
+}
+
+func TestAppStoreDeleteActiveSessionRestoresColdLaunchDraft(t *testing.T) {
+	fr := &deleteEmittingRunner{
+		draftFirstRunner: draftFirstRunner{
+			interleavedConfigRunner: *newInterleavedConfigRunner(),
+		},
+	}
+	fr.deleteDone = make(chan string, 2)
+	fr.openSnap["sB"] = &runner.SessionSnapshot{
+		SessionID: "sB",
+		Model:     "k3.2-flash",
+		Status:    runner.SessionStatus{SessionID: "sB", State: runner.StateIdle},
+	}
+	fr.openSnap["sC"] = &runner.SessionSnapshot{
+		SessionID: "sC",
+		Model:     "k3.2-flash",
+		Status:    runner.SessionStatus{SessionID: "sC", State: runner.StateIdle},
+	}
+
+	fp := &fakeSidebarProjects{}
+	app := NewAppStore(fr, fp, config.NewCatalog(nil))
+	tt := ui.NewTester(func() {
+		app.Bind(ui.Current())
+		ui.OnCleanup(app.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	// Enter draft and attachment on cold launch ("").
+	app.Composer.Draft.Set("cold prompt")
+	app.Composer.AddImageBytes("draft.png", "image/png", testPNGBytes(t))
+	waitFor(t, tt, time.Second, func() bool {
+		return len(app.Composer.Attachments.Peek()) == 1
+	}, "cold attachment ready")
+
+	// Open session sB.
+	app.Chat.OpenAndBind("sB", runner.OpenOptions{})
+	waitFor(t, tt, time.Second, func() bool {
+		return app.Chat.SessionID.Peek() == "sB"
+	}, "sB opened")
+	if app.Composer.Draft.Peek() != "" || len(app.Composer.Attachments.Peek()) != 0 {
+		t.Fatalf("expected empty draft/attachments for sB, got draft=%q atts=%d", app.Composer.Draft.Peek(), len(app.Composer.Attachments.Peek()))
+	}
+
+	// Delete active session sB via the real Sidebar delete flow.
+	app.Sidebar.ConfirmDelete(&session.Summary{ID: "sB"})
+	<-fr.deleteDone
+	waitFor(t, tt, time.Second, func() bool {
+		return app.Chat.SessionID.Peek() == ""
+	}, "returned to empty state after deleting sB")
+	if app.Composer.Draft.Peek() != "cold prompt" {
+		t.Fatalf("expected cold prompt restored after deleting sB, got %q", app.Composer.Draft.Peek())
+	}
+	if atts := app.Composer.Attachments.Peek(); len(atts) != 1 || atts[0].Name != "draft.png" {
+		t.Fatalf("expected draft.png restored after deleting sB, got %+v", atts)
+	}
+
+	// Open sC and delete sC -> cold draft must still survive (not overwritten with "").
+	app.Chat.OpenAndBind("sC", runner.OpenOptions{})
+	waitFor(t, tt, time.Second, func() bool {
+		return app.Chat.SessionID.Peek() == "sC"
+	}, "sC opened")
+	if app.Composer.Draft.Peek() != "" || len(app.Composer.Attachments.Peek()) != 0 {
+		t.Fatalf("expected empty draft/attachments for sC, got draft=%q atts=%d", app.Composer.Draft.Peek(), len(app.Composer.Attachments.Peek()))
+	}
+
+	app.Sidebar.ConfirmDelete(&session.Summary{ID: "sC"})
+	<-fr.deleteDone
+	waitFor(t, tt, time.Second, func() bool {
+		return app.Chat.SessionID.Peek() == ""
+	}, "returned to empty state after deleting sC")
+	if app.Composer.Draft.Peek() != "cold prompt" {
+		t.Fatalf("expected cold prompt preserved after sC cycle, got %q", app.Composer.Draft.Peek())
+	}
+	if atts := app.Composer.Attachments.Peek(); len(atts) != 1 || atts[0].Name != "draft.png" {
+		t.Fatalf("expected draft.png preserved after sC cycle, got %+v", atts)
+	}
+}
+
+func TestSubmitDraftMigratesInFlightAttachmentDecodes(t *testing.T) {
+	cases := []struct {
+		name    string
+		sendErr error
+	}{
+		{name: "send success migrates pending decode to new session", sendErr: nil},
+		{name: "send failure migrates pending decode to new session", sendErr: errors.New("boom")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			decodeEntered := make(chan struct{}, 1)
+			decodeRelease := make(chan struct{})
+
+			fr := &draftFirstRunner{
+				interleavedConfigRunner: *newInterleavedConfigRunner(),
+			}
+			if tc.sendErr != nil {
+				fr.sendFn = func(context.Context, string, runner.SendRequest) error {
+					return tc.sendErr
+				}
+			}
+			fp := &fakeSidebarProjects{
+				groups: []projects.ProjectView{{Cwd: "/work/recent", Name: "recent", Exists: true}},
+			}
+			models := []config.ModelEntry{{ID: "k3.2-flash", Provider: "kimi-coding"}}
+			app := NewAppStoreWithConfig(fr, fp, config.Config{Model: "k3.2-flash", Models: models}, config.NewCatalog(models))
+			app.Composer.decodeThumbFn = func(raw []byte, maxSide int) (ui.ImageSource, error) {
+				decodeEntered <- struct{}{}
+				<-decodeRelease
+				return ui.DecodeBitmapScaled(raw, maxSide)
+			}
+
+			tt := ui.NewTester(func() {
+				app.Bind(ui.Current())
+				ui.OnCleanup(app.Dispose)
+			}, 600, 400)
+			defer tt.Close()
+
+			waitFor(t, tt, time.Second, func() bool {
+				return app.Composer.DraftCwd.Peek() == "/work/recent"
+			}, "DraftCwd seeded")
+
+			app.Composer.Draft.Set("first message")
+			app.Composer.AddImageBytes("late.png", "image/png", testPNGBytes(t))
+			<-decodeEntered
+
+			app.Composer.SubmitSend()
+			waitFor(t, tt, time.Second, func() bool {
+				return app.Chat.SessionID.Peek() == "auto-1"
+			}, "auto-1 created and bound while decode is still blocked")
+
+			if app.Composer.reservedSlotsBySession[""] != 0 {
+				t.Fatalf("expected cold-draft reserved slot migrated away, got %d", app.Composer.reservedSlotsBySession[""])
+			}
+
+			close(decodeRelease)
+			waitFor(t, tt, time.Second, func() bool {
+				return len(app.Composer.Attachments.Peek()) == 1 && app.Composer.reservedSlotsBySession["auto-1"] == 0
+			}, "late decode landed on auto-1 and released slot")
+
+			atts := app.Composer.Attachments.Peek()
+			if atts[0].Name != "late.png" {
+				t.Fatalf("expected late.png on auto-1, got %+v", atts)
+			}
+			if len(app.Composer.attachmentsBySession[""]) != 0 {
+				t.Fatalf("expected no leaked attachments in empty slot, got %+v", app.Composer.attachmentsBySession[""])
+			}
+			if tc.sendErr != nil && app.Composer.Draft.Peek() != "first message" {
+				t.Fatalf("expected draft preserved on send failure, got %q", app.Composer.Draft.Peek())
+			}
+		})
+	}
+}
