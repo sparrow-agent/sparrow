@@ -1,0 +1,21 @@
+# Sparrow 桌面端设计
+
+**v1 · 设计评审中**　[六张主界面稿](mockups/v1/README.md) · [Codex 参考分析](references/codex/README.md)
+
+| 文档 | 解决的问题 |
+| --- | --- |
+| [UX-AUDIT](UX-AUDIT.md) | 现状、源码依据、业务能力与 A1–A12 验收场景 |
+| [UX-SPEC](UX-SPEC.md) | 用户任务、权限边界、快捷键、异常恢复 |
+| [UI-SPEC](UI-SPEC.md) | 各页面布局、状态、窗口尺寸和图稿差异 |
+| [DESIGN-SYSTEM](DESIGN-SYSTEM.md) | 颜色、字体、间距、组件、布局、交互、动效、可访问性、外观 |
+| [REDESIGN-PLAN](REDESIGN-PLAN.md) | 交付顺序、依赖、待验证项和验收证据 |
+
+现状截图索引在 [current](current/)，外部参考在 [references](references/)，静态设计稿在 [mockups](mockups/)，[prototypes](prototypes/) 预留给评审后的原型。设计目标和现状分开维护。图中“按需审批”按 UX 规格改为权限说明，色彩和状态按设计系统执行。
+
+## 现状截图基线
+
+基于 `19c955d`（Stage 2B），使用 MyGo v1.0.0-beta.16 在 macOS 上截取原生窗口内容区。[页面索引](current/README.md) 列出了 24 张 2560 × 1536 的本地截图。
+
+会话由 SDK 写入临时目录，包含示例对话、分支、失效项目和扩展样例。凭证页使用空配置，诊断页使用精简环境。现状截图及 Codex 参考截图含个人信息，原图仅在本地保留。
+
+覆盖当前应用的主视图、设置标签页及常用交互。未触发真实模型请求、运行中审批、系统文件选择器或图片预览。计划中的文件树、Diff、Worktree 和终端尚未接入此版本的主窗口。
