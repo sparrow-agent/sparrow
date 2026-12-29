@@ -76,12 +76,6 @@ func (d *desktop) newWork(cwd string) {
 				}
 			},
 			OpenSettings: d.openSettings,
-			PendingChanged: func(n int) {
-				d.pending = n
-				if e := d.editor; e != nil {
-					e.post(func() { e.pending.Set(n) })
-				}
-			},
 		})),
 	})
 	d.selectWork(w)
@@ -116,6 +110,9 @@ func (d *desktop) owner(id string) *workspace {
 
 func (d *desktop) configure(w *workspace) {
 	a := w.store
+	a.Sidebar.HostStatuses = true
+	// Read the latest host snapshot at delivery, not the one captured at mount.
+	w.ctx.Post(func() { d.syncWorkStatuses(w) })
 	a.Sidebar.OpenWindow = d.newWork
 	a.CanBindCreated = func(id string) bool { return d.owner(id) == nil }
 	a.Chat.RouteOpen = func(id, approval string) bool {

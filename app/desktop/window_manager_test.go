@@ -94,3 +94,68 @@ func TestWorkWindows(t *testing.T) {
 		}
 	})
 }
+
+type statusRunner struct {
+	windowRunner
+	listeners []func(runner.GlobalEvent)
+	waiting   bool
+}
+
+func (r *statusRunner) ActiveStatuses() map[string]runner.SessionStatus {
+	if !r.waiting {
+		return nil
+	}
+	return map[string]runner.SessionStatus{"test": {SessionID: "test", State: runner.StateAwaitingApproval, PendingApprovals: 1}}
+}
+func (r *statusRunner) Snapshot(string) (*runner.SessionSnapshot, error) {
+	return nil, runner.ErrSessionNotOpen
+}
+func (r *statusRunner) SubscribeGlobal(fn func(runner.GlobalEvent)) func() {
+	// Publish after B captured its constructor snapshot but before it subscribes.
+	if len(r.listeners) == 2 {
+		r.change(true)
+	}
+	r.listeners = append(r.listeners, fn)
+	return func() {}
+}
+func (r *statusRunner) change(wait bool) {
+	r.waiting = wait
+	st := r.ActiveStatuses()["test"]
+	for _, fn := range r.listeners {
+		fn(runner.GlobalEvent{SessionID: "test", Status: &st})
+	}
+}
+
+func TestPendingDuringMount(t *testing.T) {
+	apptest.Reset()
+	mygo.App.SetPath(mygo.PathUserData, t.TempDir())
+	defer mygo.App.SetPath(mygo.PathUserData, "")
+	r := &statusRunner{}
+	d := &desktop{opts: Options{Runner: r, Updater: UnavailableUpdater{}}}
+	mygo.RunOnMain(func() {
+		d.observeStatuses()
+		d.newWork("")
+		d.newWork("")
+	})
+	defer mygo.RunOnMain(func() {
+		for len(d.windows) > 0 {
+			d.windows[0].win.Destroy()
+		}
+	})
+	check := func(expected int) {
+		awaitUI(t, "shared approvals", func() bool {
+			if len(r.listeners) != 3 || d.pending != expected {
+				return false
+			}
+			for _, w := range d.windows {
+				if w.store == nil || len(w.store.Sidebar.PendingApprovalsPeek()) != expected || state.CountPending(w.store.Sidebar.Statuses.Peek()) != expected {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	check(1)
+	mygo.RunOnMain(func() { r.change(false) })
+	check(0)
+}

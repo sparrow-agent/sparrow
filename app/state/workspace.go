@@ -1,5 +1,7 @@
 package state
 
+import "github.com/sparrow-agent/sparrow/core/runner"
+
 // OwnsSession covers the handoff between a worker committing the new
 // subscription and its snapshot reaching the UI.
 func (s *ChatState) OwnsSession(id string) bool {
@@ -45,4 +47,17 @@ func (s *ComposerState) HasUnsent() bool {
 func (s *ComposerState) SetWindowProject(cwd string) {
 	s.SetDraftCwd(cwd)
 	s.confirmProject = true
+}
+
+// CountPending uses the same fallback as the approval list for older snapshots.
+func CountPending(statuses map[string]runner.SessionStatus) int {
+	total := 0
+	for _, st := range statuses {
+		n := st.PendingApprovals
+		if st.State == runner.StateAwaitingApproval && n < 1 {
+			n = 1
+		}
+		total += n
+	}
+	return total
 }

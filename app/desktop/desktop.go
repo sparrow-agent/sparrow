@@ -39,12 +39,14 @@ type desktop struct {
 	workItems []*mygo.MenuItem
 	editor    *editor
 	pending   int
+	statuses  map[string]runner.SessionStatus
 }
 
 // Start restores the saved appearance before the first native frame.
 func Start(opts Options) func() {
 	d := &desktop{opts: opts}
 	unsubscribe := d.bindPreferences()
+	offStatus := d.observeStatuses()
 	off := mygo.App.OnBeforeQuit(d.beforeQuit)
 	mygo.App.WhenReady(d.start)
 	activate := mygo.App.OnActivate(func(visible bool) {
@@ -56,6 +58,7 @@ func Start(opts Options) func() {
 	closed := mygo.App.OnWindowAllClosed(func() {})
 	notification := mygo.App.OnNotificationClick(func(string) { mygo.App.WhenReady(d.restore) })
 	return func() {
+		offStatus()
 		notification()
 		closed()
 		second()

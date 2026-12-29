@@ -49,10 +49,9 @@ type Commands struct {
 
 // Options connects each workspace to the desktop host.
 type Options struct {
-	Configure      func(*state.AppStore, *ui.Context)
-	OnReady        func(Commands)
-	OpenSettings   func(cwd, category string)
-	PendingChanged func(int)
+	Configure    func(*state.AppStore, *ui.Context)
+	OnReady      func(Commands)
+	OpenSettings func(cwd, category string)
 }
 
 // View mounts one workspace. The settings editor lives in its own window.
@@ -74,9 +73,6 @@ func View(
 		}
 		appStore.Bind(c)
 		var sidebarOpts sidebar.Options
-		if opts.PendingChanged != nil {
-			ui.Watch(appStore.Sidebar.PendingCount.Get, func(n, _ int) { opts.PendingChanged(n) })
-		}
 		ui.OnCleanup(appStore.Dispose)
 
 		winSize := c.Size()
