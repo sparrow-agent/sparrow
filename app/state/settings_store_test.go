@@ -269,6 +269,11 @@ func TestRefreshAllStaleSnapshotDoesNotOverwriteSave(t *testing.T) {
 		ui.OnCleanup(st.Dispose)
 	}, 600, 400)
 	defer tt.Close()
+	initial, err := svc.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.ApplyExternalSnapshot(initial)
 
 	st.RefreshAll("")
 	<-extEntered
@@ -513,6 +518,11 @@ func TestDirectSaveStaleRevisionDoesNotOverwriteNewerBroadcast(t *testing.T) {
 		ui.OnCleanup(st.Dispose)
 	}, 600, 400)
 	defer tt.Close()
+	initial, err := svc.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.ApplyExternalSnapshot(initial)
 
 	st.DefaultModel.Set("model-rev1")
 	st.SaveDefaults()
@@ -734,5 +744,141 @@ func TestSettingsSaveDefaultsWithDoneReportsFailure(t *testing.T) {
 	}
 	if st.DefaultModel.Peek() != "edited-model" || !st.DefaultsDirty.Peek() {
 		t.Fatalf("expected dirty draft preserved on save failure, got %q", st.DefaultModel.Peek())
+	}
+}
+
+func TestDefaultDraftKeepsNewCredentialBinding(t *testing.T) {
+	svc, store, _, _ := newTestSettingsService(t, config.Config{Provider: "openai", Credential: "old", ThinkingLevel: "low"}, "")
+	st := NewSettingsState(svc)
+	tt := ui.NewTester(func() { st.Bind(ui.Current()); ui.OnCleanup(st.Dispose) }, 600, 400)
+	defer tt.Close()
+	st.RefreshAll("")
+	waitFor(t, tt, time.Second, func() bool { return st.DefaultsReady.Peek() }, "defaults")
+	st.DefaultThinking.Set("high")
+	st.OpenBindProviderCredentialDialog("openai")
+	draft := st.CredModal.Peek()
+	draft.Name.Set("new")
+	draft.SecretInput.Set("test-only")
+	st.SaveCredential()
+	waitFor(t, tt, time.Second, func() bool { return !st.Saving.Peek() }, "credential binding")
+	if st.DefaultCredential.Peek() != "new" || st.DefaultThinking.Peek() != "high" {
+		t.Fatal("binding overwrote edited field or left stale credential")
+	}
+	st.SaveDefaults()
+	waitFor(t, tt, time.Second, func() bool { return !st.Saving.Peek() }, "save edited thinking")
+	got, err := store.Load()
+	if err != nil || got.Config.Credential != "new" || got.Config.ThinkingLevel != "high" {
+		t.Fatal("save reverted new credential or thinking", err)
+	}
+}
+
+type delayedConfig struct {
+	SettingsService
+	entered, release chan struct{}
+}
+
+func (s delayedConfig) Load() (coresettings.ConfigSnapshot, error) {
+	close(s.entered)
+	<-s.release
+	return s.SettingsService.Load()
+}
+
+func TestDefaultsWaitForInitialBaseline(t *testing.T) {
+	cfg := config.Config{Provider: "openai", Credential: "persisted", BaseURL: "https://example.test", Model: "existing", Protocol: "openai"}
+	svc, store, _, _ := newTestSettingsService(t, cfg, "")
+	delayed := delayedConfig{svc, make(chan struct{}), make(chan struct{})}
+	st := NewSettingsState(delayed)
+	tt := ui.NewTester(func() { st.Bind(ui.Current()); ui.OnCleanup(st.Dispose) }, 600, 400)
+	defer tt.Close()
+	st.RefreshAll("")
+	<-delayed.entered
+	st.DefaultThinking.Set("high")
+	rejected := false
+	st.SaveDefaultsWithDone(func(ok bool) { rejected = !ok })
+	close(delayed.release)
+	if !rejected || st.Saving.Peek() {
+		t.Fatal("saved without reading connection settings")
+	}
+	waitFor(t, tt, time.Second, func() bool { return st.DefaultsReady.Peek() }, "initial config")
+	st.SaveDefaults()
+	waitFor(t, tt, time.Second, func() bool { return !st.Saving.Peek() }, "merged defaults")
+	got, err := store.Load()
+	cfg.ThinkingLevel = "high"
+	if err != nil || savedDefaults(got.Config) != savedDefaults(cfg) {
+		t.Fatal("initial edits lost existing connection settings", err)
+	}
+}
+
+func TestDefaultFieldConflictRequiresChoice(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		svc, store, _, _ := newTestSettingsService(t, config.Config{Provider: "openai", Credential: "old"}, "")
+		st := NewSettingsState(svc)
+		tt := ui.NewTester(func() { st.Bind(ui.Current()); ui.OnCleanup(st.Dispose) }, 600, 400)
+		defer tt.Close()
+		st.RefreshAll("")
+		waitFor(t, tt, time.Second, func() bool { return st.DefaultsReady.Peek() }, "initial config")
+		st.DefaultCredential.Set("draft")
+		st.DefaultThinking.Set("high")
+		snap, _, err := svc.BindProviderCredential("openai", "bound")
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.ApplyExternalSnapshot(snap)
+		st.SaveDefaults()
+		if st.Saving.Peek() || st.ConflictNames() != "凭证引用" {
+			t.Fatal("conflicting credential could be overwritten")
+		}
+		st.ResolveDefaultsConflict(keep)
+		st.SaveDefaults()
+		waitFor(t, tt, time.Second, func() bool { return !st.Saving.Peek() }, "save resolved defaults")
+		got, err := store.Load()
+		want := "bound"
+		if keep {
+			want = "draft"
+		}
+		if err != nil || got.Config.Credential != want || got.Config.ThinkingLevel != "high" {
+			t.Fatal("failed to apply field choice", err)
+		}
+	}
+}
+
+type delayedTrust struct {
+	SettingsService
+	entered, release, done chan struct{}
+}
+
+func (s delayedTrust) ListTrustedDirs() []trust.Entry {
+	dirs := s.SettingsService.ListTrustedDirs()
+	select {
+	case <-s.entered:
+	default:
+		close(s.entered)
+		<-s.release
+		close(s.done)
+	}
+	return dirs
+}
+
+func TestOlderTrustReadCannotRevertApproval(t *testing.T) {
+	svc, _, _, mgr := newTestSettingsService(t, config.Config{}, "")
+	delayed := delayedTrust{svc, make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	st := NewSettingsState(delayed)
+	tt := ui.NewTester(func() { st.Bind(ui.Current()); ui.OnCleanup(st.Dispose) }, 600, 400)
+	defer tt.Close()
+	st.RefreshTrust()
+	<-delayed.entered
+	if err := mgr.SetDecision(t.TempDir(), trust.Trusted); err != nil {
+		t.Fatal(err)
+	}
+	st.RefreshTrust()
+	waitFor(t, tt, time.Second, func() bool { return len(st.TrustedDirs.Peek()) == 1 }, "newer trust read")
+	close(delayed.release)
+	<-delayed.done
+	for range 4 {
+		tt.Frame()
+		time.Sleep(time.Millisecond)
+	}
+	if len(st.TrustedDirs.Peek()) != 1 {
+		t.Fatal("older read reverted approval")
 	}
 }

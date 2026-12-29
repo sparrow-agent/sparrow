@@ -27,7 +27,7 @@ func waitUntil(t *testing.T, tt *ui.Tester, timeout time.Duration, cond func() b
 	t.Fatalf("timed out waiting for %s (texts=%v)", desc, tt.Texts())
 }
 
-func TestSettingsViewFourTabsSecretWipeAndTrustBanner(t *testing.T) {
+func TestSettingsViewSecretWipeAndTrustBanner(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("SPARROW_HOME", homeDir)
 	projDir := t.TempDir()
@@ -74,6 +74,7 @@ func TestSettingsViewFourTabsSecretWipeAndTrustBanner(t *testing.T) {
 	}, 1200, 800)
 	defer tt.Close()
 
+	st.ActiveTab.Set(state.SettingsModels)
 	st.RefreshAll(projDir)
 	waitUntil(t, tt, time.Second, func() bool {
 		return !st.Loading.Peek() && tt.HasText("模型目录 ([[models]])")
@@ -170,7 +171,7 @@ func TestSettingsViewFourTabsSecretWipeAndTrustBanner(t *testing.T) {
 		t.Fatalf("expected trust skipped banner cleared after trusting")
 	}
 
-	// Responsive check: resize < 760pt switches to top tabs; resize back restores 192pt rail.
+	// Responsive check: resize < 760pt switches to a picker; resize back restores 192pt rail.
 	tt.Resize(680, 720)
 	tt.Frame()
 	tt.Resize(1200, 800)
@@ -285,5 +286,135 @@ func TestSettingsUnsavedDialogEscapeMidSaveCancelsRedirect(t *testing.T) {
 	}
 	if untracked := tt.Untracked(); len(untracked) != 0 {
 		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}
+
+func TestSevenCategoriesAndProjectGuard(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	a, b := t.TempDir(), t.TempDir()
+	svc, err := coresettings.NewService(coresettings.Options{
+		ConfigStore: config.NewMemoryStore(config.Config{Model: "initial"}),
+		Credentials: config.NewMemoryCredentialManager(), TrustMgr: trust.NewMemoryManager(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := state.NewSettingsState(svc)
+	var nav Navigation
+	var pendingOpened bool
+	count := ui.NewSignal(3)
+	tt := ui.NewTester(func() {
+		ui.OnCleanup(st.Dispose)
+		View(st, Options{OnReady: func(n Navigation) { nav = n }, PendingCount: count.Get, OnOpenPending: func() { pendingOpened = true }, Version: VersionInfo{Version: "test-build"}})
+	}, 920, 680)
+	defer tt.Close()
+	st.RefreshAll(a)
+	waitUntil(t, tt, time.Second, func() bool { return !st.Loading.Peek() }, "first project")
+	click := func(text string) {
+		t.Helper()
+		if err := tt.Click(text); err != nil {
+			t.Fatalf("click %s: %v (%v)", text, err, tt.Texts())
+		}
+		tt.Frame()
+	}
+	names := []string{"通用", "模型与连接", "凭证管理", "目录信任", "扩展", "外观", "关于与更新"}
+	for i, name := range names {
+		click(name)
+		if st.ActiveTab.Peek() != categories[i] {
+			t.Fatal("wrong category", name, st.ActiveTab.Peek())
+		}
+	}
+	if !tt.HasText("Sparrow test-build") || !tt.HasText("检查更新…") {
+		t.Fatal(tt.Texts())
+	}
+	if err := tt.Focus("关于与更新"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyUp)
+	tt.Frame()
+	if st.ActiveTab.Peek() != state.SettingsAppearance {
+		t.Fatal("arrow key did not select appearance")
+	}
+	st.DefaultModel.Set("dirty")
+	tt.Frame()
+	click("待审批 3 项")
+	if !pendingOpened || st.PendingLeave.Peek() || st.DefaultModel.Peek() != "dirty" {
+		t.Fatal("pending navigation lost the draft")
+	}
+	count.Set(0)
+	tt.Frame()
+	if tt.HasText("待审批 3 项") {
+		t.Fatal("stale approval count")
+	}
+	for _, zoom := range []float32{1, 1.25, 1.5} {
+		tt.SetZoom(zoom)
+		tt.Resize(680, 660)
+		for _, dark := range []bool{true, false} {
+			tt.SetDark(dark)
+			tt.Frame()
+			if !tt.HasText("主题外观") || tt.HasText("凭证管理") {
+				t.Fatal("narrow layout lost category", tt.Texts())
+			}
+		}
+	}
+	tt.SetZoom(1)
+	click("外观")
+	click("目录信任")
+	if st.ActiveTab.Peek() != state.SettingsTrust {
+		t.Fatal("picker did not select trust")
+	}
+	tt.Resize(920, 680)
+	tt.Frame()
+	click("刷新")
+	click("取消")
+	nav.Open(b, state.SettingsModels)
+	tt.Frame()
+	click("取消")
+	if st.ActiveCwd.Peek() != a || st.DefaultModel.Peek() != "dirty" {
+		t.Fatal("cancel changed context")
+	}
+	nav.Open(b, state.SettingsModels)
+	tt.Frame()
+	click("切换项目")
+	if !st.PendingLeave.Peek() || st.ActiveCwd.Peek() != a {
+		t.Fatal("unconfirmed draft loss")
+	}
+	click("保存更改")
+	waitUntil(t, tt, time.Second, func() bool { return st.ActiveCwd.Peek() == b && !st.Loading.Peek() }, "saved project switch")
+	if st.ActiveTab.Peek() != state.SettingsModels || st.DefaultModel.Peek() != "dirty" || st.DefaultsDirty.Peek() {
+		t.Fatal("save before switch failed")
+	}
+	if len(tt.OwnedWrites()) > 0 || len(tt.Untracked()) > 0 {
+		t.Fatal(tt.OwnedWrites(), tt.Untracked())
+	}
+}
+
+type failedSave struct{ state.SettingsService }
+
+func (failedSave) SaveConfig(config.Config) (coresettings.ConfigSnapshot, error) {
+	return coresettings.ConfigSnapshot{}, os.ErrPermission
+}
+
+func TestFailedSaveRetainsEditor(t *testing.T) {
+	st := state.NewSettingsState(failedSave{})
+	st.ApplyExternalSnapshot(coresettings.ConfigSnapshot{})
+	var closed bool
+	tt := ui.NewTester(func() {
+		ui.OnCleanup(st.Dispose)
+		View(st, Options{OnBack: func() { closed = true }})
+	}, 920, 680)
+	defer tt.Close()
+	st.DefaultModel.Set("edited")
+	tt.Frame()
+	if err := tt.Click("← 返回对话"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("保存更改"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, time.Second, func() bool { return !st.Saving.Peek() && st.ErrorMsg.Peek() != "" }, "failed save")
+	if closed || st.PendingLeave.Peek() || st.ActiveTab.Peek() != state.SettingsModels || st.DefaultModel.Peek() != "edited" {
+		t.Fatal("failed save lost changes")
 	}
 }

@@ -63,7 +63,7 @@ func renderModelsTab(st *state.SettingsState) {
 
 	// Add/Edit Model Modal
 	ui.DialogFor(st.EditingModel, func(draft *state.ModelDraft, panel ui.Element) {
-		panel.Style(s.Width(620), s.MaxWidth(720), s.Gap(12))
+		panel.Style(s.Width(620), s.MaxWidth(s.Percent(96)), s.Gap(12))
 		title := "添加模型"
 		if draft.IsEdit {
 			title = "编辑模型"
@@ -205,7 +205,7 @@ func renderModelsTab(st *state.SettingsState) {
 
 	// Discover Models Modal
 	ui.Dialog(st.DiscoverOpen, func(panel ui.Element) {
-		panel.Style(s.Width(640), s.MaxWidth(740), s.Gap(12))
+		panel.Style(s.Width(640), s.MaxWidth(s.Percent(96)), s.Gap(12))
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 			ui.Text("在线发现模型").Style(theme.Subtitle)
 			ui.Button("关闭").OnClick(st.CloseDiscoverDialog)
@@ -368,7 +368,7 @@ func renderModelsTab(st *state.SettingsState) {
 				})
 				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
 					ui.PrimaryButton("保存默认设置").
-						Disabled(st.Saving.Get).
+						Disabled(st.DefaultsSaveDisabled).
 						OnClick(st.SaveDefaults)
 				})
 			})
@@ -421,7 +421,10 @@ func renderModelsTab(st *state.SettingsState) {
 						ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
 							ui.Button("默认").OnClick(func() {
 								if m, ok := findModel(key); ok {
-									st.SetDefaultModel(m.ID, m.Provider)
+									apply := func() { st.SetDefaultModel(m.ID, m.Provider) }
+									if !st.Saving.Peek() && !st.RequestLeave(apply) {
+										apply()
+									}
 								}
 							})
 							ui.Button("编辑").OnClick(func() {

@@ -1466,7 +1466,8 @@ func (ms *managedSession) handleAgentEvent(ev agent.Event) {
 	if _, isApReq := ev.(agent.ApprovalRequiredEvent); isApReq {
 		statusChanged = true
 	}
-	if _, isApRes := ev.(agent.ApprovalResolvedEvent); isApRes {
+	resolved, isApRes := ev.(agent.ApprovalResolvedEvent)
+	if isApRes {
 		statusChanged = true
 	}
 
@@ -1479,7 +1480,10 @@ func (ms *managedSession) handleAgentEvent(ev agent.Event) {
 	if statusChanged {
 		st := ms.statusLocked()
 		sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventStatus, Status: &st})
-		globalEvents = []GlobalEvent{{SessionID: ms.id, Status: &st}}
+		globalEvents = []GlobalEvent{{
+			SessionID: ms.id, Status: &st,
+			DirectoryTrustChanged: isApRes && resolved.Allowed && resolved.Scope == agent.ApprovalScopeDirectory,
+		}}
 	}
 	shouldDispatch := ms.enqueueLocked(sessEvents, globalEvents)
 	ms.mu.Unlock()

@@ -23,19 +23,16 @@ type AppRunner interface {
 
 var _ AppRunner = (*runner.SessionManager)(nil)
 
-// AppStore wires together SidebarState, ChatState, ComposerState, and SettingsState
+// AppStore wires together SidebarState, ChatState, and ComposerState
 // for the desktop shell window.
 type AppStore struct {
-	Runner     AppRunner
-	Projects   SidebarProjects
-	Catalog    *config.Catalog
-	Sidebar    *SidebarState
-	Chat       *ChatState
-	Composer   *ComposerState
-	Settings   *SettingsState
-	ActivePane *ui.Signal[string]
+	Runner   AppRunner
+	Projects SidebarProjects
+	Catalog  *config.Catalog
+	Sidebar  *SidebarState
+	Chat     *ChatState
+	Composer *ComposerState
 
-	settingsSvc   SettingsService
 	unsubSettings func()
 	mu            sync.Mutex
 	ctx           *ui.Context
@@ -62,14 +59,9 @@ func NewAppStoreWithConfig(r AppRunner, proj SidebarProjects, appCfg config.Conf
 // stores, subscribing to settingsSvc (when non-nil) for live config hot-reload.
 func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Config, catalog *config.Catalog, settingsSvc SettingsService) *AppStore {
 	app := &AppStore{
-		Runner:      r,
-		Projects:    proj,
-		Catalog:     catalog,
-		ActivePane:  ui.NewSignal("chat"),
-		settingsSvc: settingsSvc,
-	}
-	if settingsSvc != nil {
-		app.Settings = NewSettingsState(settingsSvc)
+		Runner:   r,
+		Projects: proj,
+		Catalog:  catalog,
 	}
 
 	onSessionDeleted := func(sessionID string) {
@@ -107,14 +99,8 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 				return
 			}
 			app.Sidebar.Refresh()
-			goFn := func() {
-				app.ShowChat()
-				app.Chat.OpenAndBind(summary.ID, runner.OpenOptions{})
-			}
-			if app.interceptSettingsLeave(goFn) {
-				return
-			}
-			goFn()
+
+			app.Chat.OpenAndBind(summary.ID, runner.OpenOptions{})
 		},
 		OnStartBranchEdit: func(target *BranchEditTarget) {
 			if target == nil {
@@ -133,38 +119,16 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 		OnNavigationStart: func() {
 			app.Chat.CancelPendingOpen()
 		},
-		OnBeforeNewSession: app.interceptSettingsLeave,
-		OnNewDraft:         app.StartNewDraft,
+		OnNewDraft: app.StartNewDraft,
 		OnOpenSession: func(id string, opts runner.OpenOptions) {
-			goFn := func() {
-				app.ShowChat()
-				app.Chat.OpenAndBind(id, opts)
-			}
-			if app.interceptSettingsLeave(goFn) {
-				return
-			}
-			goFn()
+			app.Chat.OpenAndBind(id, opts)
 		},
 		OnOpenPendingApproval: func(id, approvalID string) {
-			goFn := func() {
-				app.ShowChat()
-				app.Chat.ScrollToApprovalOrOpen(id, approvalID, runner.OpenOptions{})
-			}
-			if app.interceptSettingsLeave(goFn) {
-				return
-			}
-			goFn()
+			app.Chat.ScrollToApprovalOrOpen(id, approvalID, runner.OpenOptions{})
 		},
 		OnSessionCreated: func(snap *runner.SessionSnapshot) {
-			goFn := func() {
-				app.ShowChat()
-				app.Chat.BindExisting(snap)
-				app.Composer.FocusInput()
-			}
-			if app.interceptSettingsLeave(goFn) {
-				return
-			}
-			goFn()
+			app.Chat.BindExisting(snap)
+			app.Composer.FocusInput()
 		},
 		OnSessionDeleted: onSessionDeleted,
 		OnGroupsLoaded: func(groups []projects.ProjectView) {
@@ -205,18 +169,9 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 			if !app.Sidebar.IsLatestNavigation(navGen) {
 				return
 			}
-			goFn := func() {
-				if !app.Sidebar.IsLatestNavigation(navGen) {
-					return
-				}
-				app.ShowChat()
-				app.Chat.BindExisting(snap)
-				app.Composer.FocusInput()
-			}
-			if app.interceptSettingsLeave(goFn) {
-				return
-			}
-			goFn()
+
+			app.Chat.BindExisting(snap)
+			app.Composer.FocusInput()
 		},
 		StatDir: statDir,
 	})
@@ -252,65 +207,7 @@ func (a *AppStore) handleSettingsChange(ev settings.ChangeEvent) {
 		}
 		a.Catalog = ev.Snapshot.Catalog
 		a.Composer.ReloadConfig(ev.Snapshot.Config, ev.Snapshot.Catalog)
-		if a.Settings != nil {
-			a.Settings.ApplyExternalSnapshot(ev.Snapshot)
-		}
 	})
-}
-
-// OpenSettings switches the main workspace pane to the Settings center without
-// disposing the active ChatState, and triggers an async refresh unless already
-// on Settings with unsaved default edits (to avoid clobbering dirty drafts).
-func (a *AppStore) OpenSettings() {
-	if a.disposed.Load() {
-		return
-	}
-	alreadyOpen := a.ActivePane.Peek() == "settings"
-	a.ActivePane.Set("settings")
-	if a.Settings == nil {
-		return
-	}
-	if alreadyOpen && a.Settings.DefaultsDirty.Peek() {
-		return
-	}
-	cwd := a.Chat.Cwd.Peek()
-	if cwd == "" {
-		cwd = a.Composer.DraftCwd.Peek()
-	}
-	a.Settings.RefreshAll(cwd)
-}
-
-// ShowChat switches the main workspace pane back to the active conversation view.
-func (a *AppStore) ShowChat() {
-	if a.disposed.Load() {
-		return
-	}
-	a.ActivePane.Set("chat")
-}
-
-// RequestShowChat switches back to the chat pane (running after once visible),
-// intercepting through the Settings unsaved-defaults guard when active.
-func (a *AppStore) RequestShowChat(after func()) {
-	if a.disposed.Load() {
-		return
-	}
-	goFn := func() {
-		a.ShowChat()
-		if after != nil {
-			after()
-		}
-	}
-	if a.interceptSettingsLeave(goFn) {
-		return
-	}
-	goFn()
-}
-
-func (a *AppStore) interceptSettingsLeave(fn func()) bool {
-	if a.ActivePane.Peek() != "settings" || a.Settings == nil {
-		return false
-	}
-	return a.Settings.RequestLeave(fn)
 }
 
 // StartNewDraft switches to the cold-launch New Session draft view, invalidating
@@ -320,26 +217,20 @@ func (a *AppStore) StartNewDraft() {
 	if a.disposed.Load() {
 		return
 	}
-	goFn := func() {
-		// Advance Sidebar.navGen AND cancel pending ChatState.OpenAndBind atomically.
-		a.Sidebar.NextNavigation()
-		prevID := a.prevSessionID
-		if curCwd := a.Chat.Cwd.Peek(); curCwd != "" {
-			a.Composer.SetDraftCwd(curCwd)
-		}
-		a.prevSessionID = ""
-		a.Chat.EnterNewDraft()
-		a.Sidebar.ActiveSessionID.Set("")
-		if prevID != "" {
-			a.Composer.OnSessionSwitching(prevID, "")
-		}
-		a.ShowChat()
-		a.Composer.FocusInput()
+	// Advance Sidebar.navGen AND cancel pending ChatState.OpenAndBind atomically.
+	a.Sidebar.NextNavigation()
+	prevID := a.prevSessionID
+	if curCwd := a.Chat.Cwd.Peek(); curCwd != "" {
+		a.Composer.SetDraftCwd(curCwd)
 	}
-	if a.interceptSettingsLeave(goFn) {
-		return
+	a.prevSessionID = ""
+	a.Chat.EnterNewDraft()
+	a.Sidebar.ActiveSessionID.Set("")
+	if prevID != "" {
+		a.Composer.OnSessionSwitching(prevID, "")
 	}
-	goFn()
+
+	a.Composer.FocusInput()
 }
 
 // Bind attaches the UI context to all sub-stores.
@@ -353,9 +244,6 @@ func (a *AppStore) Bind(c *ui.Context) {
 	a.Chat.Bind(c)
 	a.Composer.Bind(c)
 	a.Sidebar.Bind(c)
-	if a.Settings != nil {
-		a.Settings.Bind(c)
-	}
 }
 
 // Dispose tears down all sub-stores and subscriptions idempotently.
@@ -370,9 +258,6 @@ func (a *AppStore) Dispose() {
 	a.mu.Unlock()
 	if unsub != nil {
 		unsub()
-	}
-	if a.Settings != nil {
-		a.Settings.Dispose()
 	}
 	a.Composer.Dispose()
 	a.Sidebar.Dispose()

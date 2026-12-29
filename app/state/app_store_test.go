@@ -764,7 +764,7 @@ func (r *approvalOpenRunner) SubscribeSnapshot(sid string, _ func(runner.Session
 	return snap, func() {}, nil
 }
 
-func TestAppStoreSettingsLeaveGuardCoversCreateForkExportAndReopen(t *testing.T) {
+func TestWorkNavigationIndependentOfSettingsDraft(t *testing.T) {
 	t.Setenv("SPARROW_HOME", t.TempDir())
 	svc, err := coresettings.NewService(coresettings.Options{
 		ConfigStore: config.NewMemoryStore(config.Config{Model: "orig-model"}),
@@ -774,19 +774,7 @@ func TestAppStoreSettingsLeaveGuardCoversCreateForkExportAndReopen(t *testing.T)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
-	var createCalls int
-	fr := &draftFirstRunner{
-		interleavedConfigRunner: *newInterleavedConfigRunner(),
-		createFn: func(_ context.Context, opts runner.CreateOptions) (*runner.SessionSnapshot, error) {
-			createCalls++
-			return &runner.SessionSnapshot{
-				SessionID: "created-1",
-				Cwd:       opts.Cwd,
-				Model:     opts.Model,
-				Status:    runner.SessionStatus{SessionID: "created-1", State: runner.StateIdle},
-			}, nil
-		},
-	}
+	fr := newInterleavedConfigRunner()
 	fp := &fakeSidebarProjects{
 		groups: []projects.ProjectView{{Cwd: "/work/recent", Name: "recent", Exists: true}},
 	}
@@ -799,47 +787,16 @@ func TestAppStoreSettingsLeaveGuardCoversCreateForkExportAndReopen(t *testing.T)
 	}, 600, 400)
 	defer tt.Close()
 
-	app.OpenSettings()
-	waitFor(t, tt, time.Second, func() bool { return app.Settings.DefaultModel.Peek() == "orig-model" }, "settings loaded")
-	app.Settings.DefaultModel.Set("dirty-model")
-
-	// Re-opening settings while already dirty must NOT overwrite draft via RefreshAll.
-	app.OpenSettings()
-	time.Sleep(30 * time.Millisecond)
-	tt.Frame()
-	if app.Settings.DefaultModel.Peek() != "dirty-model" {
-		t.Fatalf("repeat OpenSettings clobbered dirty draft, got %q", app.Settings.DefaultModel.Peek())
-	}
-
-	// Project row + (NewSessionInCwd) must be intercepted BEFORE creating a session.
-	app.Sidebar.NewSessionInCwd("/work/recent")
-	if !app.Settings.PendingLeave.Peek() || createCalls != 0 {
-		t.Fatalf("expected NewSessionInCwd intercepted before CreateSession, pending=%v calls=%d", app.Settings.PendingLeave.Peek(), createCalls)
-	}
-	app.Settings.ClearLeaveAction()
-
-	// Simulated in-flight OnSessionCreated completion must also be intercepted.
+	editor := NewSettingsState(svc)
+	defer editor.Dispose()
+	editor.DefaultModel.Set("dirty-model")
 	app.Sidebar.opts.OnSessionCreated(&runner.SessionSnapshot{
 		SessionID: "inflight-created",
 		Status:    runner.SessionStatus{SessionID: "inflight-created", State: runner.StateIdle},
 	})
-	if !app.Settings.PendingLeave.Peek() || app.ActivePane.Peek() != "settings" {
-		t.Fatalf("expected OnSessionCreated intercepted while settings dirty")
-	}
-	app.Settings.ClearLeaveAction()
-
-	// Simulated in-flight OnSessionForked completion must also be intercepted.
-	app.Chat.opts.OnSessionForked(&session.Summary{ID: "forked-1"})
-	if !app.Settings.PendingLeave.Peek() || app.ActivePane.Peek() != "settings" {
-		t.Fatalf("expected OnSessionForked intercepted while settings dirty")
-	}
-	app.Settings.ClearLeaveAction()
-
-	// Export menu RequestShowChat must also be intercepted.
-	exported := false
-	app.RequestShowChat(func() { exported = true })
-	if !app.Settings.PendingLeave.Peek() || exported || app.ActivePane.Peek() != "settings" {
-		t.Fatalf("expected RequestShowChat intercepted while settings dirty")
+	app.StartNewDraft()
+	if editor.PendingLeave.Peek() || editor.DefaultModel.Peek() != "dirty-model" || app.Chat.SessionID.Peek() != "" {
+		t.Fatal("work navigation affected the independent editor")
 	}
 }
 

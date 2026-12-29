@@ -54,7 +54,7 @@ func renderExtensionsTab(st *state.SettingsState) {
 
 	// Skill detail preview dialog
 	ui.DialogFor(st.SelectedSkill, func(detail *config.SkillDetail, panel ui.Element) {
-		panel.Style(s.Width(680), s.MaxWidth(780), s.Gap(12))
+		panel.Style(s.Width(680), s.MaxWidth(s.Percent(96)), s.Gap(12))
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 			ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
 				ui.Text(detail.Name).Style(theme.Subtitle)
@@ -71,7 +71,7 @@ func renderExtensionsTab(st *state.SettingsState) {
 
 	// Template body preview dialog
 	ui.DialogFor(st.SelectedTemplate, func(tpl *state.TemplatePreview, panel ui.Element) {
-		panel.Style(s.Width(680), s.MaxWidth(780), s.Gap(12))
+		panel.Style(s.Width(680), s.MaxWidth(s.Percent(96)), s.Gap(12))
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 			ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
 				ui.Text(tpl.Summary.Name).Style(theme.Subtitle)

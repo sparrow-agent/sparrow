@@ -7,11 +7,12 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow-agent/trust"
-	"github.com/sparrow-agent/sparrow/app/views/shell"
+	"github.com/sparrow-agent/sparrow/app/desktop"
+	settingsview "github.com/sparrow-agent/sparrow/app/views/settings"
+	"github.com/sparrow-agent/sparrow/core/prefs"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/settings"
@@ -68,121 +69,29 @@ func main() {
 	})
 	defer unsubCatalog()
 
-	registryPath := ""
+	registryPath, prefsPath := "", ""
 	if cfgPath != "" {
 		registryPath = filepath.Join(filepath.Dir(cfgPath), "desktop-projects.json")
+		prefsPath = filepath.Join(filepath.Dir(cfgPath), "desktop-prefs.json")
 	}
 	projSvc, err := projects.NewService(sessionStore, registryPath)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	// 4. Launch native window (1440×900, min 800×600, unified macOS title bar) and app menu.
-	mygo.App.WhenReady(func() {
-		var win *mygo.Window
-		var cmds shell.Commands
-		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
-			{Role: mygo.RoleAppMenu},
-			{
-				Label: "文件",
-				Submenu: []*mygo.MenuItem{
-					{
-						Label:       "新建会话",
-						Accelerator: "CmdOrCtrl+N",
-						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-							if cmds.OnNewSession != nil {
-								cmds.OnNewSession()
-							}
-						},
-					},
-					{
-						Label:       "搜索会话…",
-						Accelerator: "CmdOrCtrl+K",
-						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-							if cmds.OnOpenSearch != nil {
-								cmds.OnOpenSearch()
-							}
-						},
-					},
-					{
-						Label: "导出会话…",
-						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-							if cmds.OnOpenExport != nil {
-								cmds.OnOpenExport()
-							}
-						},
-					},
-					mygo.Separator(),
-					{
-						Label:       "设置…",
-						Accelerator: "CmdOrCtrl+,",
-						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-							if cmds.OnOpenSettings != nil {
-								cmds.OnOpenSettings()
-							}
-						},
-					},
-					mygo.Separator(),
-					{Role: mygo.RoleClose},
-				},
-			},
-			{Role: mygo.RoleEditMenu},
-			{
-				Label: "显示",
-				Submenu: []*mygo.MenuItem{
-					{
-						Label:       "切换侧栏",
-						Accelerator: "CmdOrCtrl+Alt+S",
-						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-							if cmds.OnToggleSidebar != nil {
-								cmds.OnToggleSidebar()
-							}
-						},
-					},
-					{
-						Label: "切换会话详情",
-						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-							if cmds.OnToggleInspector != nil {
-								cmds.OnToggleInspector()
-							}
-						},
-					},
-					mygo.Separator(),
-					{Role: mygo.RoleToggleFullScreen},
-				},
-			},
-			{Role: mygo.RoleWindowMenu},
-			{
-				Label: "帮助",
-				Submenu: []*mygo.MenuItem{
-					{
-						Label: "环境诊断…",
-						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-							if cmds.OnOpenDiagnostics != nil {
-								cmds.OnOpenDiagnostics()
-							}
-						},
-					},
-				},
-			},
-		}))
-
-		win = mygo.NewWindow(mygo.WindowOptions{
-			Title:          "Sparrow",
-			Width:          1440,
-			Height:         900,
-			MinWidth:       800,
-			MinHeight:      600,
-			TitleBarStyle:  mygo.TitleBarHiddenInset,
-			TitleBarHeight: 46,
-			StateKey:       "sparrow-main",
-			Content: ui.View(shell.ViewWithCommands(
-				func() *mygo.Window { return win },
-				mgr, projSvc, loaded.Config, catalog, settingsSvc, envRes,
-				func(c shell.Commands) { cmds = c },
-			)),
-		})
+	// 4. Restore desktop preferences before opening the first window.
+	preferences, warn := prefs.NewService(prefsPath)
+	var message string
+	if warn != nil {
+		message = "无法读取桌面偏好，已使用默认值。更改外观将重新写入偏好文件。"
+		log.Print(message)
+	}
+	stop := desktop.Start(desktop.Options{
+		Runner: mgr, Projects: projSvc, Config: loaded.Config, Catalog: catalog,
+		Settings: settingsSvc, Environment: envRes, Prefs: preferences, PrefsWarning: message,
+		Updater: desktop.UnavailableUpdater{Info: settingsview.VersionInfo{Version: mygo.App.Version()}},
 	})
+	defer stop()
 
 	runErr := mygo.App.Run()
 

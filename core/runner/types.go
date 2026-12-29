@@ -153,9 +153,10 @@ type SessionEvent struct {
 // GlobalEvent notifies sidebar and app-level observers about status changes or
 // list mutations across all sessions.
 type GlobalEvent struct {
-	SessionID string
-	Status    *SessionStatus
-	ListDirty bool
+	SessionID             string
+	Status                *SessionStatus
+	ListDirty             bool
+	DirectoryTrustChanged bool // SDK confirmed a persisted directory approval.
 }
 
 // Options configures SessionManager.
