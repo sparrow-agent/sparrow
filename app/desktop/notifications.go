@@ -50,7 +50,7 @@ func (d *desktop) notify(ev runner.GlobalEvent) {
 		if d.latestRun == nil {
 			d.latestRun = make(map[string]uint64)
 		}
-		if ev.RunID <= d.latestRun[ev.SessionID] {
+		if ev.RunID <= d.deletedAt[ev.SessionID] || ev.RunID <= d.latestRun[ev.SessionID] {
 			return
 		}
 		d.latestRun[ev.SessionID] = ev.RunID
@@ -134,6 +134,10 @@ func (d *desktop) notificationClick(id string) {
 		return
 	}
 	d.dismiss(id)
+	if n.runID != 0 {
+		d.openResult(n.ref.SessionID, n.runID)
+		return
+	}
 	d.locate(n.ref)
 }
 
@@ -148,5 +152,33 @@ func (d *desktop) locate(ref runner.ApprovalRef) {
 		} else {
 			w.store.Sidebar.OpenSession(ref.SessionID)
 		}
+	})
+}
+
+func (d *desktop) openResult(id string, runID uint64) {
+	d.withWork(func(w *workspace) {
+		source, ok := d.opts.Runner.(interface{ SessionStored(string) (bool, error) })
+		if !ok || runID <= d.deletedAt[id] {
+			w.ctx.Toast("此通知已过期。")
+			return
+		}
+		sidebar := w.store.Sidebar
+		gen := sidebar.NextNavigation()
+		go func() {
+			exists, err := source.SessionStored(id)
+			w.ctx.Post(func() {
+				if w.win.IsDestroyed() || !sidebar.IsLatestNavigation(gen) {
+					return
+				}
+				switch {
+				case runID <= d.deletedAt[id] || (!exists && err == nil):
+					w.ctx.Toast("此通知已过期，会话已删除。")
+				case err != nil:
+					w.ctx.Toast("暂时无法读取会话，请从侧栏重试。")
+				default:
+					sidebar.OpenSession(id)
+				}
+			})
+		}()
 	})
 }

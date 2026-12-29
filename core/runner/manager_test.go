@@ -888,6 +888,9 @@ func TestIdleTTLReaperPreservesPinnedAndRunning(t *testing.T) {
 		t.Fatalf("expected ErrSessionNotOpen after reap, got %v", err)
 	}
 
+	if exists, err := m.SessionStored(sIdle.SessionID); err != nil || !exists {
+		t.Fatalf("reaping invalidated result notification: %v", err)
+	}
 	// Reopening restores session and subscribers remain active.
 	if _, err := m.OpenSession(context.Background(), sIdle.SessionID, OpenOptions{}); err != nil {
 		t.Fatalf("reopen failed: %v", err)

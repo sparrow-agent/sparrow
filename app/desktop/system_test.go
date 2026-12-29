@@ -130,3 +130,51 @@ func TestShortcutConflictAndReveal(t *testing.T) {
 		return !e.st.Saving.Peek() && d.shortcut == p.Get().GlobalShortcut && mygo.GlobalShortcut.IsRegistered(d.shortcut)
 	})
 }
+
+func TestLateOutcomeAfterDeletion(t *testing.T) {
+	apptest.Reset()
+	p, _ := prefs.NewService("")
+	r := &statusRunner{}
+	d := &desktop{opts: Options{Runner: r, Prefs: p}}
+	mygo.RunOnMain(func() { d.observeStatuses() })
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-release
+		r.listeners[0](runner.GlobalEvent{SessionID: "gone", RunID: 7, Outcome: runner.RunCompleted})
+	}()
+	r.listeners[0](runner.GlobalEvent{SessionID: "gone", Deleted: true, RunID: 8})
+	awaitUI(t, "delete watermark", func() bool { return d.deletedAt["gone"] == 8 })
+	close(release)
+	<-done
+	mygo.RunOnMain(func() {
+		if len(d.notes) != 0 || d.latestRun["gone"] != 0 {
+			t.Error("deleted session resurrected")
+		}
+	})
+}
+
+func TestPendingEntryRespectsOverlay(t *testing.T) {
+	apptest.Reset()
+	mygo.App.SetPath(mygo.PathUserData, t.TempDir())
+	defer mygo.App.SetPath(mygo.PathUserData, "")
+	r := &windowRunner{}
+	d := &desktop{opts: Options{Runner: r, Updater: UnavailableUpdater{}}}
+	var w *workspace
+	mygo.RunOnMain(func() { d.newWork(""); w = d.windows[0] })
+	defer mygo.RunOnMain(func() { w.win.Destroy() })
+	awaitUI(t, "mounted", func() bool { return w.store != nil })
+	mygo.RunOnMain(func() { w.store.Sidebar.SearchOpen.Set(true) })
+	awaitUI(t, "modal", w.ctx.FocusInOverlay)
+	mygo.RunOnMain(d.showPending)
+	mygo.RunOnMain(func() {
+		if !w.store.Sidebar.SearchOpen.Peek() || w.store.Sidebar.PendingOpen.Peek() {
+			t.Error("replaced open dialog")
+		}
+		w.store.Sidebar.SearchOpen.Set(false)
+	})
+	awaitUI(t, "closed", func() bool { return !w.ctx.FocusInOverlay() })
+	mygo.RunOnMain(d.showPending)
+	awaitUI(t, "pending", w.store.Sidebar.PendingOpen.Peek)
+}

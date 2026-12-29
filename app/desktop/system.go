@@ -10,6 +10,7 @@ import (
 )
 
 type systemState struct {
+	deletedAt         map[string]uint64
 	tray              *mygo.Tray
 	shortcut          string
 	shortcutError     string
@@ -123,10 +124,22 @@ func (d *desktop) trayMenu() *mygo.Menu {
 	for i, ref := range refs[:min(5, len(refs))] {
 		items = append(items, action(fmt.Sprintf("待审批 %d · 查看请求", i+1), func() { d.locate(ref) }))
 	}
-	items = append(items, action("查看全部待审批", func() { d.withWork(func(w *workspace) { invoke(w.commands.OnOpenPending) }) }), mygo.Separator())
+	items = append(items, action("查看全部待审批", d.showPending), mygo.Separator())
 	items = append(items, d.actions()...)
 	items = append(items, d.opts.Updater.MenuItem(), mygo.Separator(), action("退出 Sparrow", mygo.App.Quit))
 	return mygo.NewMenu(items)
+}
+
+// System entry points must acknowledge a modal guard instead of silently
+// dropping the request or replacing the user's unfinished form.
+func (d *desktop) showPending() {
+	d.withWork(func(w *workspace) {
+		if w.ctx.FocusInOverlay() {
+			w.ctx.Toast("请先完成或关闭当前弹窗，再查看待审批。")
+			return
+		}
+		w.store.Sidebar.PendingOpen.Set(true)
+	})
 }
 
 // Queue actions from login startup until the first workspace has mounted.

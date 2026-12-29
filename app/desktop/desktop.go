@@ -178,7 +178,7 @@ func (d *desktop) openSettings(cwd, category string) {
 				},
 				OnOpenDiagnostics: func() { e.diagnostics.Set(true) },
 				PendingCount:      e.pending.Get,
-				OnOpenPending:     func() { d.withWork(func(w *workspace) { invoke(w.commands.OnOpenPending) }) },
+				OnOpenPending:     d.showPending,
 				Mode:              e.mode,
 				ApplyTheme:        func(mode theme.Mode) { d.applyTheme(e, mode) },
 				Warning:           e.warning,

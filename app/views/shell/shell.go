@@ -37,7 +37,6 @@ var diagCommands = []cmdCheck{
 
 // Commands exposes UI-thread-safe shell actions to the native application menu.
 type Commands struct {
-	OnOpenPending     func()
 	OnNewSession      func()
 	OnOpenSearch      func()
 	OnOpenExport      func()
@@ -218,7 +217,6 @@ func View(
 					}
 				}),
 				OnOpenDiagnostics: command(func() { diagOpen.Set(true) }),
-				OnOpenPending:     command(func() { appStore.Sidebar.PendingOpen.Set(true) }),
 			})
 		}
 

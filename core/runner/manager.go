@@ -1279,8 +1279,18 @@ func (m *SessionManager) DeleteSession(ctx context.Context, sessionID string) er
 	}
 
 	m.emitSession(SessionEvent{SessionID: sessionID, Kind: SessionEventDeleted})
-	m.emitGlobal(GlobalEvent{SessionID: sessionID, ListDirty: true, Deleted: true})
+	m.emitGlobal(GlobalEvent{SessionID: sessionID, ListDirty: true, Deleted: true, RunID: runSequence.Load()})
 	return nil
+}
+
+// SessionStored checks persistent identity even when the idle reaper has
+// released the handle. Call from a worker, never from a window callback.
+func (m *SessionManager) SessionStored(id string) (bool, error) {
+	_, err := m.store.Get(id)
+	if errors.Is(err, session.ErrSessionNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // Subscribe registers fn for events belonging to sessionID. Call the returned

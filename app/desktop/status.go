@@ -14,9 +14,17 @@ func (d *desktop) observeStatuses() func() {
 			mygo.App.WhenReady(func() {
 				d.refreshStatuses()
 				if ev.Deleted {
-					delete(d.latestRun, ev.SessionID)
+					// Keep the deletion watermark. A terminal event may still be
+					// waiting in the old handle's dispatch queue.
+					if d.deletedAt == nil {
+						d.deletedAt = make(map[string]uint64)
+					}
+					d.deletedAt[ev.SessionID] = max(d.deletedAt[ev.SessionID], ev.RunID)
+					if d.latestRun[ev.SessionID] <= ev.RunID {
+						delete(d.latestRun, ev.SessionID)
+					}
 					for id, n := range d.notes {
-						if n.ref.SessionID == ev.SessionID {
+						if n.ref.SessionID == ev.SessionID && n.runID <= ev.RunID {
 							d.dismiss(id)
 						}
 					}
