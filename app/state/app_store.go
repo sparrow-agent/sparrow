@@ -33,6 +33,7 @@ type AppStore struct {
 	Chat     *ChatState
 	Composer *ComposerState
 
+	unsubProjects func()
 	unsubSettings func()
 	mu            sync.Mutex
 	ctx           *ui.Context
@@ -65,6 +66,7 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 	}
 
 	onSessionDeleted := func(sessionID string) {
+		app.Chat.cancelOpening(sessionID)
 		if app.prevSessionID == sessionID {
 			app.prevSessionID = ""
 		}
@@ -176,6 +178,9 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 		StatDir: statDir,
 	})
 
+	if svc, ok := proj.(*projects.Service); ok {
+		app.unsubProjects = svc.Subscribe(app.Sidebar.Refresh)
+	}
 	if settingsSvc != nil {
 		app.unsubSettings = settingsSvc.Subscribe(func(ev settings.ChangeEvent) {
 			app.handleSettingsChange(ev)
@@ -258,6 +263,9 @@ func (a *AppStore) Dispose() {
 	a.mu.Unlock()
 	if unsub != nil {
 		unsub()
+	}
+	if a.unsubProjects != nil {
+		a.unsubProjects()
 	}
 	a.Composer.Dispose()
 	a.Sidebar.Dispose()

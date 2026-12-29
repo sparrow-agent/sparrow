@@ -27,7 +27,7 @@ func (m *SessionManager) reapOnce() int {
 	var toClose []*managedSession
 	m.mu.Lock()
 	for id, ms := range m.sessions {
-		if id == m.pinnedSessionID {
+		if m.isPinnedLocked(id) {
 			continue
 		}
 		ms.mu.Lock()
@@ -50,4 +50,13 @@ func (m *SessionManager) reapOnce() int {
 		ms.closeHandle()
 	}
 	return len(toClose)
+}
+
+func (m *SessionManager) isPinnedLocked(id string) bool {
+	for _, sid := range m.pinnedByOwner {
+		if sid == id {
+			return true
+		}
+	}
+	return false
 }

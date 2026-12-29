@@ -49,6 +49,7 @@ type Commands struct {
 
 // Options connects each workspace to the desktop host.
 type Options struct {
+	Configure      func(*state.AppStore, *ui.Context)
 	OnReady        func(Commands)
 	OpenSettings   func(cwd, category string)
 	PendingChanged func(int)
@@ -68,6 +69,9 @@ func View(
 	return func() {
 		c := ui.Current()
 		appStore := state.NewAppStoreWithSettings(mgr, proj, appCfg, catalog, settingsSvc)
+		if opts.Configure != nil {
+			opts.Configure(appStore, c)
+		}
 		appStore.Bind(c)
 		var sidebarOpts sidebar.Options
 		if opts.PendingChanged != nil {

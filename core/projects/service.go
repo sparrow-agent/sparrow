@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/session"
@@ -30,6 +31,9 @@ type ProjectView struct {
 // Service manages project grouping, empty-project registration, and cross-Cwd
 // session forking on top of a session.Store.
 type Service struct {
+	subMu    sync.Mutex
+	subs     map[uint64]func()
+	nextSub  uint64
 	store    session.Store
 	registry *projectRegistry
 	clock    func() time.Time
@@ -60,7 +64,32 @@ func (s *Service) RegisterProject(cwd string) error {
 	if trimmed == "" {
 		return fmt.Errorf("projects: project directory must not be empty")
 	}
-	return s.registry.register(trimmed, s.clock())
+	if err := s.registry.register(trimmed, s.clock()); err != nil {
+		return err
+	}
+	s.subMu.Lock()
+	listeners := make([]func(), 0, len(s.subs))
+	for _, fn := range s.subs {
+		listeners = append(listeners, fn)
+	}
+	s.subMu.Unlock()
+	for _, fn := range listeners {
+		fn()
+	}
+	return nil
+}
+
+// Subscribe announces persisted changes. Subscribers reload the current list.
+func (s *Service) Subscribe(fn func()) func() {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	if s.subs == nil {
+		s.subs = make(map[uint64]func())
+	}
+	s.nextSub++
+	id := s.nextSub
+	s.subs[id] = fn
+	return func() { s.subMu.Lock(); delete(s.subs, id); s.subMu.Unlock() }
 }
 
 // List calls store.List and session.GroupByCwd, merges registered empty project

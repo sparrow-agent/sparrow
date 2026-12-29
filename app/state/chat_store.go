@@ -35,7 +35,8 @@ type ChatRunner interface {
 	ResolveApproval(sessionID, approvalID string, dec agent.ApprovalDecision) error
 	Subscribe(sessionID string, fn func(runner.SessionEvent)) func()
 	SubscribeSnapshot(sessionID string, fn func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error)
-	SetPinnedSession(sessionID string)
+	PinSession(ownerID, sessionID string)
+	UnpinOwner(ownerID string)
 }
 
 var _ ChatRunner = (*runner.SessionManager)(nil)
@@ -175,9 +176,15 @@ func (g *gatedSub) cancel() {
 	g.mu.Unlock()
 }
 
+var nextOwner atomic.Uint64
+
 // ChatState bridges a single active runner session to MyGo reactive Signals
 // using c.Post and 16ms frame-level coalescing for high-frequency deltas.
 type ChatState struct {
+	// RouteOpen runs before a UI navigation starts. True means another window handled it.
+	RouteOpen        func(id, approval string) bool
+	opening          string // protected by bufMu
+	ownerID          string
 	SessionID        *ui.Signal[string]
 	Title            *ui.Signal[string]
 	Cwd              *ui.Signal[string]
@@ -259,6 +266,7 @@ func NewChatState(r ChatRunner, opts ChatStateOptions) *ChatState {
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &ChatState{
+		ownerID:          strconv.FormatUint(nextOwner.Add(1), 10),
 		SessionID:        ui.NewSignal(""),
 		Title:            ui.NewSignal(""),
 		Cwd:              ui.NewSignal(""),
@@ -317,6 +325,7 @@ func (s *ChatState) Dispose() {
 
 	s.bufMu.Lock()
 	s.openGen++
+	s.opening = ""
 	s.sessionGen++
 	s.activeSessionID = ""
 	s.displayedSessionID = ""
@@ -335,7 +344,7 @@ func (s *ChatState) Dispose() {
 
 	s.pinMu.Lock()
 	if s.runner != nil && s.pinnedSessionID != "" {
-		s.runner.SetPinnedSession("")
+		s.runner.UnpinOwner(s.ownerID)
 		s.pinnedSessionID = ""
 	}
 	s.pinMu.Unlock()
@@ -351,6 +360,7 @@ func (s *ChatState) CancelPendingOpen() {
 	s.bufMu.Lock()
 	prevGen := s.openGen
 	s.openGen++
+	s.opening = ""
 	s.bufMu.Unlock()
 	s.clearPendingApprovalUpToGen(prevGen)
 }
@@ -364,6 +374,7 @@ func (s *ChatState) EnterNewDraft() {
 	}
 	s.bufMu.Lock()
 	s.openGen++
+	s.opening = ""
 	s.sessionGen++
 	s.activeSessionID = ""
 	s.displayedSessionID = ""
@@ -382,7 +393,7 @@ func (s *ChatState) EnterNewDraft() {
 
 	s.pinMu.Lock()
 	if s.runner != nil && s.pinnedSessionID != "" {
-		s.runner.SetPinnedSession("")
+		s.runner.UnpinOwner(s.ownerID)
 		s.pinnedSessionID = ""
 	}
 	s.pinMu.Unlock()
@@ -438,6 +449,7 @@ func (s *ChatState) ScrollToApprovalOrOpen(sessionID, approvalID string, opts ru
 	if sameDisplayed {
 		prevGen := s.openGen
 		s.openGen++
+		s.opening = ""
 		s.bufMu.Unlock()
 		s.clearPendingApprovalUpToGen(prevGen)
 		s.RequestScrollToApprovalID(sessionID, approvalID, false)
@@ -452,8 +464,12 @@ func (s *ChatState) openAndBind(sessionID string, opts runner.OpenOptions, wantS
 		return
 	}
 
+	if s.RouteOpen != nil && s.RouteOpen(sessionID, scrollApprovalID) {
+		return
+	}
 	s.bufMu.Lock()
 	s.openGen++
+	s.opening = sessionID
 	myOpenGen := s.openGen
 	s.bufMu.Unlock()
 
@@ -473,8 +489,16 @@ func (s *ChatState) openAndBind(sessionID string, opts runner.OpenOptions, wantS
 	s.approvalScrollMu.Unlock()
 
 	go func() {
+		release := func() {
+			s.bufMu.Lock()
+			if s.openGen == myOpenGen {
+				s.opening = ""
+			}
+			s.bufMu.Unlock()
+		}
 		_, err := s.runner.OpenSession(s.baseCtx, sessionID, opts)
 		if err != nil {
+			release()
 			s.clearPendingApprovalForGen(myOpenGen)
 			if s.isOpenStale(myOpenGen) {
 				return
@@ -502,34 +526,46 @@ func (s *ChatState) openAndBind(sessionID string, opts runner.OpenOptions, wantS
 			return
 		}
 
-		g := &gatedSub{target: s}
-		snap, unsub, subErr := s.runner.SubscribeSnapshot(sessionID, g.handle)
-		if subErr != nil {
-			g.cancel()
-			s.clearPendingApprovalForGen(myOpenGen)
-			errText := subErr.Error()
-			s.postOpenUI(myOpenGen, func() {
-				if c := s.uiContext(); c != nil {
-					c.Toast("打开会话失败：" + errText)
-				}
-			})
+		// In a multi-window host commit ownership and the displayed snapshot in
+		// one UI turn. No live subscription is held by a discarded UI callback.
+		if s.RouteOpen != nil {
+			s.postOpenUI(myOpenGen, func() { defer release(); s.subscribeOpened(sessionID, myOpenGen, true) })
 			return
 		}
-		if snap == nil {
-			g.cancel()
-			if unsub != nil {
-				unsub()
-			}
-			s.clearPendingApprovalForGen(myOpenGen)
-			s.postOpenUI(myOpenGen, func() {
-				if c := s.uiContext(); c != nil {
-					c.Toast("打开会话失败：空会话快照")
-				}
-			})
-			return
-		}
-		s.commitSession(myOpenGen, sessionID, snap, unsub, g, false)
+		defer release()
+		s.subscribeOpened(sessionID, myOpenGen, false)
 	}()
+}
+
+func (s *ChatState) subscribeOpened(sessionID string, myOpenGen uint64, syncUI bool) {
+	g := &gatedSub{target: s}
+	snap, unsub, subErr := s.runner.SubscribeSnapshot(sessionID, g.handle)
+	if subErr != nil {
+		g.cancel()
+		s.clearPendingApprovalForGen(myOpenGen)
+		errText := subErr.Error()
+		s.postOpenUI(myOpenGen, func() {
+			if c := s.uiContext(); c != nil {
+				c.Toast("打开会话失败：" + errText)
+			}
+		})
+		return
+	}
+	if snap == nil {
+		g.cancel()
+		if unsub != nil {
+			unsub()
+		}
+		s.clearPendingApprovalForGen(myOpenGen)
+		s.postOpenUI(myOpenGen, func() {
+			if c := s.uiContext(); c != nil {
+				c.Toast("打开会话失败：空会话快照")
+			}
+		})
+		return
+	}
+	s.commitSession(myOpenGen, sessionID, snap, unsub, g, syncUI)
+
 }
 
 // BindExisting attaches synchronously to an already-open session snapshot
@@ -539,8 +575,12 @@ func (s *ChatState) BindExisting(snap *runner.SessionSnapshot) {
 		return
 	}
 
+	if s.RouteOpen != nil && s.RouteOpen(snap.SessionID, "") {
+		return
+	}
 	s.bufMu.Lock()
 	s.openGen++
+	s.opening = ""
 	myOpenGen := s.openGen
 	s.bufMu.Unlock()
 
@@ -967,7 +1007,7 @@ func (s *ChatState) syncPinned(expectedGen uint64, targetID string) {
 	if !valid {
 		return
 	}
-	s.runner.SetPinnedSession(targetID)
+	s.runner.PinSession(s.ownerID, targetID)
 	s.pinnedSessionID = targetID
 }
 
@@ -986,7 +1026,7 @@ func (s *ChatState) clearPinnedIfMatches(targetID string) {
 	if stillActive {
 		return
 	}
-	s.runner.SetPinnedSession("")
+	s.runner.UnpinOwner(s.ownerID)
 	s.pinnedSessionID = ""
 }
 

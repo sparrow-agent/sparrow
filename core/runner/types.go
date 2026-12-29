@@ -153,6 +153,7 @@ type SessionEvent struct {
 // GlobalEvent notifies sidebar and app-level observers about status changes or
 // list mutations across all sessions.
 type GlobalEvent struct {
+	Deleted               bool
 	SessionID             string
 	Status                *SessionStatus
 	ListDirty             bool

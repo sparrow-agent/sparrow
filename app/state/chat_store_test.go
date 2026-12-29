@@ -194,7 +194,8 @@ func (f *fakeChatRunner) SubscribeSnapshot(sessionID string, fn func(runner.Sess
 	}, unsub, nil
 }
 
-func (f *fakeChatRunner) SetPinnedSession(sessionID string) {
+func (f *fakeChatRunner) UnpinOwner(string) { f.PinSession("", "") }
+func (f *fakeChatRunner) PinSession(_ string, sessionID string) {
 	f.mu.Lock()
 	f.pinnedID = sessionID
 	fn := f.pinFn

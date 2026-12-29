@@ -52,7 +52,8 @@ func (r *stubFullAppRunner) Subscribe(string, func(runner.SessionEvent)) func() 
 func (r *stubFullAppRunner) SubscribeSnapshot(sid string, _ func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
 	return &runner.SessionSnapshot{SessionID: sid, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, func() {}, nil
 }
-func (r *stubFullAppRunner) SetPinnedSession(string) {}
+func (r *stubFullAppRunner) UnpinOwner(string)         {}
+func (r *stubFullAppRunner) PinSession(string, string) {}
 func (r *stubFullAppRunner) CreateSession(_ context.Context, opts runner.CreateOptions) (*runner.SessionSnapshot, error) {
 	return &runner.SessionSnapshot{SessionID: "created", Cwd: opts.Cwd, Model: opts.Model, Provider: opts.Provider}, nil
 }
@@ -165,7 +166,8 @@ func (r *interleavedConfigRunner) SubscribeSnapshot(sid string, fn func(runner.S
 	return snap, func() {}, nil
 }
 
-func (r *interleavedConfigRunner) SetPinnedSession(sid string) {
+func (r *interleavedConfigRunner) UnpinOwner(string) {}
+func (r *interleavedConfigRunner) PinSession(_ string, sid string) {
 	if r.onPin != nil {
 		r.onPin(sid)
 	}
@@ -255,7 +257,7 @@ func TestAppStoreSetModelCompletionDuringSnapshotCommitWindow(t *testing.T) {
 	app.Composer.ApplySelectedModel()
 	<-modelStarted
 
-	// Switch to T, then re-open S with stale gw-a snapshot, pausing inside SetPinnedSession.
+	// Switch to T, then re-open S with stale gw-a snapshot, pausing inside PinSession.
 	app.Chat.ApplySnapshot(fr.openSnap["T"])
 	reopenIntercept.Lock()
 	interceptReopen = true

@@ -12,6 +12,7 @@ import (
 	"github.com/sparrow-agent/sparrow/app/views/shell"
 	"github.com/sparrow-agent/sparrow/core/prefs"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	svc "github.com/sparrow-agent/sparrow/core/settings"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 )
 
@@ -28,12 +29,16 @@ type Options struct {
 }
 
 type desktop struct {
-	opts      Options
-	work      *mygo.Window
-	commands  shell.Commands
-	workItems []*mygo.MenuItem
-	editor    *editor
-	pending   int
+	windows    []*workspace // most recently focused first
+	confirming bool
+	ending     bool
+	configRev  uint64
+	opts       Options
+	work       *mygo.Window
+	commands   shell.Commands
+	workItems  []*mygo.MenuItem
+	editor     *editor
+	pending    int
 }
 
 // Start restores the saved appearance before the first native frame.
@@ -42,7 +47,32 @@ func Start(opts Options) func() {
 	unsubscribe := d.bindPreferences()
 	off := mygo.App.OnBeforeQuit(d.beforeQuit)
 	mygo.App.WhenReady(d.start)
-	return func() { off(); unsubscribe() }
+	activate := mygo.App.OnActivate(func(visible bool) {
+		if !visible || d.work == nil || !d.work.IsVisible() {
+			mygo.App.WhenReady(d.restore)
+		}
+	})
+	second := mygo.App.OnSecondInstance(func([]string, string) { mygo.App.WhenReady(d.restore) })
+	closed := mygo.App.OnWindowAllClosed(func() {})
+	notification := mygo.App.OnNotificationClick(func(string) { mygo.App.WhenReady(d.restore) })
+	configOff := opts.Settings.Subscribe(func(ev svc.ChangeEvent) {
+		mygo.App.WhenReady(func() {
+			if ev.Snapshot.Revision >= d.configRev {
+				d.configRev = ev.Snapshot.Revision
+				d.opts.Config = ev.Snapshot.Config
+				d.opts.Catalog = ev.Snapshot.Catalog
+			}
+		})
+	})
+	return func() {
+		configOff()
+		notification()
+		closed()
+		second()
+		activate()
+		off()
+		unsubscribe()
+	}
 }
 
 func (d *desktop) bindPreferences() func() {
@@ -59,7 +89,7 @@ func (d *desktop) bindPreferences() func() {
 			theme.Apply(mode, nil)
 			d.opts.PrefsWarning = ""
 			if e := d.editor; e != nil {
-				e.post(func() { e.mode.Set(mode); e.warning.Set("") })
+				e.post(func() { e.mode.Set(mode); e.resident.Set(p.CloseToTray); e.warning.Set("") })
 			}
 		})
 	})
@@ -67,31 +97,7 @@ func (d *desktop) bindPreferences() func() {
 
 func (d *desktop) start() {
 	mygo.App.SetMenu(d.menu())
-	o := d.opts
-	d.work = mygo.NewWindow(mygo.WindowOptions{
-		Title: "Sparrow", Width: 1440, Height: 900, MinWidth: 800, MinHeight: 600,
-		TitleBarStyle: mygo.TitleBarHiddenInset, TitleBarHeight: 46, StateKey: "sparrow-main",
-		Content: ui.View(shell.View(func() *mygo.Window { return d.work }, o.Runner, o.Projects, o.Config, o.Catalog, o.Settings, o.Environment, shell.Options{
-			OnReady:      func(cmd shell.Commands) { d.commands = cmd },
-			OpenSettings: d.openSettings,
-			PendingChanged: func(n int) {
-				d.pending = n
-				if e := d.editor; e != nil {
-					e.post(func() { e.pending.Set(n) })
-				}
-			},
-		})),
-	})
-	d.work.OnFocus(func() { d.enableWork(true) })
-	d.work.OnBlur(func() { d.enableWork(false) })
-	d.work.OnClose(func(ev *mygo.CloseEvent) {
-		// In 3A-1 there is one workspace. Keep it alive until the editor
-		// has accepted quit so its menu and pending actions stay reachable.
-		if !ev.Quitting && d.editor != nil {
-			ev.PreventDefault()
-			mygo.App.Quit()
-		}
-	})
+	d.restore()
 }
 
 func focus(w *mygo.Window) {
@@ -106,6 +112,8 @@ func focus(w *mygo.Window) {
 }
 
 type editor struct {
+	resident    *ui.Signal[bool]
+	source      *mygo.Window
 	win         *mygo.Window
 	ctx         *ui.Context
 	st          *state.SettingsState
@@ -136,7 +144,7 @@ func (d *desktop) openSettings(cwd, category string) {
 		})
 		return
 	}
-	e := &editor{}
+	e := &editor{source: d.work}
 	d.editor = e
 	e.win = mygo.NewWindow(mygo.WindowOptions{
 		Title: "Sparrow 设置", Width: 920, Height: 680, MinWidth: 580, MinHeight: 480, StateKey: "sparrow-settings",
@@ -150,13 +158,16 @@ func (d *desktop) openSettings(cwd, category string) {
 				}
 			}))
 			e.pending = ui.NewSignal(d.pending)
+			e.resident = ui.NewSignal(d.opts.Prefs.Get().CloseToTray)
 			e.mode = ui.NewSignal(theme.CurrentMode())
 			e.warning = ui.NewSignal(d.opts.PrefsWarning)
 			e.diagnostics = ui.NewSignal(false)
 			shell.DiagnosticsDialog(e.diagnostics, d.opts.Environment)
 			settings.View(e.st, settings.Options{
-				OnReady: func(nav settings.Navigation) { e.nav = nav },
-				OnBack:  func() { d.closeEditor(e) },
+				Resident:    e.resident,
+				SetResident: func(value bool) { d.savePreference(e, func(p *prefs.Preferences) { p.CloseToTray = value }) },
+				OnReady:     func(nav settings.Navigation) { e.nav = nav },
+				OnBack:      func() { d.closeEditor(e) },
 				PickDirectory: func(title string) (string, error) {
 					paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: e.win, Title: title, Directory: true, CreateDirectories: true})
 					if err != nil || len(paths) == 0 {
@@ -209,40 +220,35 @@ func (d *desktop) closeEditor(e *editor) {
 			return
 		}
 		e.win.Destroy()
-		focus(d.work)
+		if e.source != nil && !e.source.IsDestroyed() {
+			focus(e.source)
+		} else {
+			d.restore()
+		}
 	})
-}
-
-func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
-	e := d.editor
-	if ev.SessionEnding || e == nil || e.st == nil {
-		return
-	}
-	st := e.st
-	if !st.DefaultsDirty.Peek() && !e.nav.Busy() {
-		return
-	}
-	ev.PreventDefault()
-	focus(e.win)
-	e.post(func() { e.nav.Leave(mygo.App.Quit) })
 }
 
 func (d *desktop) applyTheme(e *editor, mode theme.Mode) {
 	if e.st.Saving.Peek() || mode == e.mode.Peek() {
 		return
 	}
+	d.savePreference(e, func(p *prefs.Preferences) { p.ThemeMode = string(mode) })
+}
+
+func (d *desktop) savePreference(e *editor, edit func(*prefs.Preferences)) {
 	e.st.Saving.Set(true)
 	e.st.ErrorMsg.Set("")
 	ctx := e.ctx
 	go func() {
-		err := d.opts.Prefs.Update(func(p *prefs.Preferences) { p.ThemeMode = string(mode) })
+		err := d.opts.Prefs.Update(edit)
 		ctx.Post(func() {
 			if d.editor != e {
 				return
 			}
 			e.st.Saving.Set(false)
 			if err != nil {
-				e.st.ErrorMsg.Set("无法保存主题，已保留原来的外观。请检查配置目录的写入权限。")
+				e.resident.Set(d.opts.Prefs.Get().CloseToTray)
+				e.st.ErrorMsg.Set("无法保存桌面偏好，已保留原设置。请检查配置目录的写入权限。")
 			}
 		})
 	}()

@@ -840,7 +840,9 @@ func TestIdleTTLReaperPreservesPinnedAndRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m.SetPinnedSession(sPinned.SessionID)
+	m.PinSession("first", sPinned.SessionID)
+	m.PinSession("second", sIdle.SessionID)
+	m.UnpinOwner("second")
 	fakes[sRunning.SessionID].streamHook = func(ctx context.Context, s *fakeSession, _ []agent.ContentPart) (string, error) {
 		s.emit(agent.AgentStartEvent{SessionID: s.id})
 		close(started)

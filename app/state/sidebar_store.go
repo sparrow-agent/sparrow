@@ -87,6 +87,8 @@ type SidebarOptions struct {
 // global pending approvals, search/pending modals, deletion confirmation,
 // and missing-cwd recovery.
 type SidebarState struct {
+	OpenWindow      func(string)
+	RouteDelete     func(*session.Summary) bool
 	Groups          *ui.Signal[[]projects.ProjectView]
 	SearchQuery     *ui.Signal[string]
 	FilteredGroups  ui.Reader[[]projects.ProjectView]
@@ -254,6 +256,19 @@ func (s *SidebarState) Dispose() {
 func (s *SidebarState) handleGlobalEvent(ev runner.GlobalEvent) {
 	if s.disposed.Load() {
 		return
+	}
+	if ev.Deleted {
+		s.postUI(func() {
+			next := maps.Clone(s.Statuses.Peek())
+			delete(next, ev.SessionID)
+			s.Statuses.Set(next)
+			if target := s.DeleteTarget.Peek(); target != nil && target.ID == ev.SessionID {
+				s.DeleteTarget.Set(nil)
+			}
+			if s.opts.OnSessionDeleted != nil {
+				s.opts.OnSessionDeleted(ev.SessionID)
+			}
+		})
 	}
 	if ev.Status != nil {
 		sid := ev.SessionID
@@ -749,6 +764,9 @@ func isBusyRunState(st runner.RunState) bool {
 func (s *SidebarState) ConfirmDelete(summary *session.Summary) {
 	s.DeleteTarget.Set(nil)
 	if summary == nil || s.disposed.Load() || s.runner == nil {
+		return
+	}
+	if s.RouteDelete != nil && s.RouteDelete(summary) {
 		return
 	}
 	if s.IsSessionBusyPeek(summary.ID) {

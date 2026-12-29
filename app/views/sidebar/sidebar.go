@@ -313,7 +313,13 @@ func renderProjectGroup(sidebar *state.SidebarState, g projects.ProjectView, now
 	missing := g.Cwd != "" && !g.Exists
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-		ui.Row().Group().Style(theme.NavRow, s.Padding(4, 6, 4, 8), s.Gap(4)).Children(func() {
+		row := ui.Row().Group().Style(theme.NavRow, s.Padding(4, 6, 4, 8), s.Gap(4))
+		if sidebar.OpenWindow != nil && g.Cwd != "" {
+			row.ContextMenu(func(m *ui.Menu) {
+				m.Item("在新窗口打开").Disabled(missing).OnClick(func() { sidebar.OpenWindow(g.Cwd) })
+			})
+		}
+		row.Children(func() {
 			ui.Row().
 				Role(ui.RoleButton).
 				Label(displayName).
@@ -389,7 +395,9 @@ func renderSessionRow(sidebar *state.SidebarState, sess session.Summary, nowFn f
 				return
 			}
 			target := sessCopy
-			sidebar.DeleteTarget.Set(&target)
+			if sidebar.RouteDelete == nil || !sidebar.RouteDelete(&target) {
+				sidebar.DeleteTarget.Set(&target)
+			}
 		})
 		if busy {
 			del.Tooltip("请先中止当前运行")

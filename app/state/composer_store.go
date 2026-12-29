@@ -154,6 +154,7 @@ type ComposerState struct {
 	currentSessionID       string
 	coldDraftEpoch         uint64
 	draftDirEpoch          uint64
+	confirmProject         bool
 	migratedDrafts         map[uint64]string
 	draftsBySession        map[string]string
 	attachmentsBySession   map[string][]*ImageAttachment
@@ -459,6 +460,7 @@ func (s *ComposerState) SetDraftLauncher(l *DraftSessionLauncher) {
 // SetDraftCwd updates the target working directory for cold-launch draft mode.
 func (s *ComposerState) SetDraftCwd(cwd string) {
 	s.draftDirEpoch++
+	s.confirmProject = false
 	s.DraftCwd.Set(strings.TrimSpace(cwd))
 	s.DraftCwdIsFallback.Set(false)
 	s.PendingDraftDirConfirm.Set(nil)
@@ -493,6 +495,7 @@ func (s *ComposerState) ConfirmDraftDirAndSend() {
 	}
 	s.PendingDraftDirConfirm.Set(nil)
 	s.DraftCwdIsFallback.Set(false)
+	s.confirmProject = false
 	s.submitDraftConfirmed(true)
 }
 
@@ -944,12 +947,8 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 			})
 			return
 		}
-		if launcher.StatDir != nil && !launcher.StatDir(cwd) {
-			s.PendingDraftDirConfirm.Set(&DraftDirConfirmPrompt{
-				TargetDir:  cwd,
-				Reason:     "所选工作目录当前不存在或不可访问，请重新选择目录。",
-				IsFallback: false,
-			})
+		if s.confirmProject {
+			s.PendingDraftDirConfirm.Set(&DraftDirConfirmPrompt{TargetDir: cwd, Reason: "将在新窗口所选的项目目录中发起会话。请确认目标目录。", IsFallback: true})
 			return
 		}
 	}
@@ -957,7 +956,6 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 		s.ErrorMsg.Set("请先选择项目目录后再发送")
 		return
 	}
-
 	sel, ok := s.DefaultNewSessionSelection()
 	if !ok || strings.TrimSpace(sel.ID) == "" {
 		msg := "请先配置默认模型后再发送"
@@ -988,6 +986,16 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 	s.ErrorMsg.Set("")
 
 	go func() {
+		if launcher.StatDir != nil && !launcher.StatDir(cwd) {
+			s.postUI(func() {
+				delete(s.submittingBySession, "")
+				s.Submitting.Set(s.submittingBySession[s.currentSessionID])
+				if s.currentSessionID == "" && s.DraftCwd.Peek() == cwd && (launcher.IsLatestNavigation == nil || launcher.IsLatestNavigation(navGen)) {
+					s.PendingDraftDirConfirm.Set(&DraftDirConfirmPrompt{TargetDir: cwd, Reason: "所选工作目录当前不存在或不可访问，请重新选择目录。"})
+				}
+			})
+			return
+		}
 		snap, err := launcher.CreateSession(s.baseCtx, cwd, sel)
 		if err != nil {
 			s.postUI(func() {
