@@ -131,6 +131,8 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), opts Options, o
 		if opts.PickDirectory == nil || opts.ComposerState == nil || !picking.CompareAndSwap(false, true) {
 			return
 		}
+		cs := opts.ComposerState
+		draftEpoch := cs.CaptureDraftEpoch()
 		go func() {
 			defer picking.Store(false)
 			dir, err := opts.PickDirectory("选择项目目录")
@@ -142,11 +144,13 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), opts Options, o
 					return
 				}
 				if err != nil {
-					opts.ComposerState.ErrorMsg.Set("选择目录失败：" + err.Error())
+					if cs.IsDraftEpoch(draftEpoch) {
+						cs.ErrorMsg.Set("选择目录失败：" + err.Error())
+					}
 					return
 				}
 				if dir != "" {
-					opts.ComposerState.SetDraftCwd(dir)
+					cs.SetDraftCwdIfEpoch(draftEpoch, dir)
 				}
 			})
 		}()
@@ -247,6 +251,7 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), opts Options, o
 	})
 
 	// Jump to specific pending approval when requested directly or after a deferred session open.
+	var lastAnchorSkipSeq uint64
 	ui.Watch(chat.ScrollToApproval.Get, func(req, _ state.ApprovalScrollRequest) {
 		if req.Seq == 0 {
 			return
@@ -258,7 +263,13 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), opts Options, o
 	}, func(nextKey, _ string) {
 		curSID := chat.SessionID.Peek()
 		if req, ok := chat.ConsumePendingApprovalTarget(curSID); ok {
+			lastAnchorSkipSeq = req.Seq
 			scrollToApprovalTarget(req)
+			return
+		}
+		if req := chat.ScrollToApproval.Peek(); req.FromSnapshot && req.Seq != 0 && req.Seq != lastAnchorSkipSeq && req.SessionID == curSID {
+			// Skip scroll-anchor restoration when a snapshot-committed approval jump is pending.
+			lastAnchorSkipSeq = req.Seq
 			return
 		}
 		if anchorID, ok := scrollAnchors[nextKey]; ok && anchorID != "" {

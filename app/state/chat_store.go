@@ -223,6 +223,7 @@ type ChatState struct {
 	ctx                *ui.Context
 	openGen            uint64
 	sessionGen         uint64
+	sessionOpenGen     uint64
 	activeSessionID    string
 	displayedSessionID string
 	displayedGen       uint64
@@ -347,10 +348,11 @@ func (s *ChatState) CancelPendingOpen() {
 	if s == nil || s.disposed.Load() {
 		return
 	}
-	s.ClearPendingApprovalTarget()
 	s.bufMu.Lock()
+	prevGen := s.openGen
 	s.openGen++
 	s.bufMu.Unlock()
+	s.clearPendingApprovalUpToGen(prevGen)
 }
 
 // EnterNewDraft detaches from the current session and resets the timeline view
@@ -409,6 +411,20 @@ func (s *ChatState) EnterNewDraft() {
 // session remains subscribed and intact until sessionID opens successfully and
 // atomically commits its SubscribeSnapshot baseline.
 func (s *ChatState) OpenAndBind(sessionID string, opts runner.OpenOptions) {
+	s.openAndBind(sessionID, opts, false, "")
+}
+
+// OpenAndScrollToApproval switches to sessionID asynchronously and atomically
+// binds a deferred scroll target for approvalID to this open's generation.
+// Scrolling is emitted only after sessionID's snapshot commits its Items.
+func (s *ChatState) OpenAndScrollToApproval(sessionID, approvalID string, opts runner.OpenOptions) {
+	if s.disposed.Load() || s.runner == nil || sessionID == "" {
+		return
+	}
+	s.openAndBind(sessionID, opts, true, approvalID)
+}
+
+func (s *ChatState) openAndBind(sessionID string, opts runner.OpenOptions, wantScroll bool, scrollApprovalID string) {
 	if s.disposed.Load() || s.runner == nil {
 		return
 	}
@@ -418,13 +434,28 @@ func (s *ChatState) OpenAndBind(sessionID string, opts runner.OpenOptions) {
 	myOpenGen := s.openGen
 	s.bufMu.Unlock()
 
+	s.approvalScrollMu.Lock()
+	if wantScroll {
+		s.approvalScrollSeq++
+		req := ApprovalScrollRequest{
+			Seq:        s.approvalScrollSeq,
+			SessionID:  sessionID,
+			ApprovalID: scrollApprovalID,
+			OpenGen:    myOpenGen,
+		}
+		s.pendingApproval = &req
+	} else {
+		s.pendingApproval = nil
+	}
+	s.approvalScrollMu.Unlock()
+
 	go func() {
 		_, err := s.runner.OpenSession(s.baseCtx, sessionID, opts)
 		if err != nil {
+			s.clearPendingApprovalForGen(myOpenGen)
 			if s.isOpenStale(myOpenGen) {
 				return
 			}
-			s.ClearPendingApprovalTarget()
 			var missingErr *session.MissingCwdError
 			if errors.As(err, &missingErr) {
 				s.postOpenUI(myOpenGen, func() {
@@ -444,6 +475,7 @@ func (s *ChatState) OpenAndBind(sessionID string, opts runner.OpenOptions) {
 		}
 
 		if s.isOpenStale(myOpenGen) {
+			s.clearPendingApprovalForGen(myOpenGen)
 			return
 		}
 
@@ -451,6 +483,7 @@ func (s *ChatState) OpenAndBind(sessionID string, opts runner.OpenOptions) {
 		snap, unsub, subErr := s.runner.SubscribeSnapshot(sessionID, g.handle)
 		if subErr != nil {
 			g.cancel()
+			s.clearPendingApprovalForGen(myOpenGen)
 			errText := subErr.Error()
 			s.postOpenUI(myOpenGen, func() {
 				if c := s.uiContext(); c != nil {
@@ -464,6 +497,7 @@ func (s *ChatState) OpenAndBind(sessionID string, opts runner.OpenOptions) {
 			if unsub != nil {
 				unsub()
 			}
+			s.clearPendingApprovalForGen(myOpenGen)
 			s.postOpenUI(myOpenGen, func() {
 				if c := s.uiContext(); c != nil {
 					c.Toast("打开会话失败：空会话快照")
@@ -538,6 +572,7 @@ func (s *ChatState) commitSession(expectedOpenGen uint64, sessionID string, snap
 	s.unsub = unsub
 	s.sessionGen++
 	gen := s.sessionGen
+	s.sessionOpenGen = expectedOpenGen
 	s.activeSessionID = sessionID
 	s.baselineEpoch = snap.Epoch
 	s.baselineSeq = snap.Seq
@@ -660,10 +695,11 @@ func (s *ChatState) ReloadCurrent() {
 // pending card in the active session when ApprovalID is empty), bound to a
 // monotonic sequence and navigation generation.
 type ApprovalScrollRequest struct {
-	Seq        uint64
-	SessionID  string
-	ApprovalID string
-	OpenGen    uint64
+	Seq          uint64
+	SessionID    string
+	ApprovalID   string
+	OpenGen      uint64
+	FromSnapshot bool
 }
 
 // RequestScrollToApproval asks the chat view to scroll to the first pending
@@ -743,6 +779,62 @@ func (s *ChatState) ClearPendingApprovalTarget() {
 	s.approvalScrollMu.Lock()
 	s.pendingApproval = nil
 	s.approvalScrollMu.Unlock()
+}
+
+func (s *ChatState) clearPendingApprovalForGen(openGen uint64) {
+	if s == nil {
+		return
+	}
+	s.approvalScrollMu.Lock()
+	if s.pendingApproval != nil && s.pendingApproval.OpenGen == openGen {
+		s.pendingApproval = nil
+	}
+	s.approvalScrollMu.Unlock()
+}
+
+func (s *ChatState) clearPendingApprovalUpToGen(maxGen uint64) {
+	if s == nil {
+		return
+	}
+	s.approvalScrollMu.Lock()
+	if s.pendingApproval != nil && s.pendingApproval.OpenGen <= maxGen {
+		s.pendingApproval = nil
+	}
+	s.approvalScrollMu.Unlock()
+}
+
+func (s *ChatState) emitPendingApprovalScrollUI(sessionID string, openGen uint64) {
+	if s == nil || sessionID == "" {
+		return
+	}
+	s.approvalScrollMu.Lock()
+	p := s.pendingApproval
+	if p == nil {
+		s.approvalScrollMu.Unlock()
+		return
+	}
+	if p.SessionID != "" && p.SessionID != sessionID {
+		if (p.OpenGen != 0 && p.OpenGen < openGen) || p.OpenGen == 0 {
+			s.pendingApproval = nil
+		}
+		s.approvalScrollMu.Unlock()
+		return
+	}
+	if p.OpenGen != 0 && openGen != 0 && p.OpenGen != openGen {
+		if p.OpenGen < openGen {
+			s.pendingApproval = nil
+		}
+		s.approvalScrollMu.Unlock()
+		return
+	}
+	req := *p
+	if req.SessionID == "" {
+		req.SessionID = sessionID
+	}
+	req.FromSnapshot = true
+	s.pendingApproval = nil
+	s.approvalScrollMu.Unlock()
+	s.ScrollToApproval.Set(req)
 }
 
 // RegisterBeforeSnapshot installs a UI-thread hook called right before a new
@@ -1332,9 +1424,11 @@ func (s *ChatState) applySnapshotUI(gen uint64, snap *runner.SessionSnapshot) {
 	}
 	isSameSession := prevSID == snap.SessionID
 	s.bufMu.Lock()
+	snapOpenGen := uint64(0)
 	if s.sessionGen == gen {
 		s.displayedSessionID = snap.SessionID
 		s.displayedGen = gen
+		snapOpenGen = s.sessionOpenGen
 	}
 	s.bufMu.Unlock()
 
@@ -1361,7 +1455,6 @@ func (s *ChatState) applySnapshotUI(gen uint64, snap *runner.SessionSnapshot) {
 	if !isSameSession {
 		// Clear EditingBranch silently so OnSessionSynced -> Composer.OnSessionSwitching
 		// can preserve the previous session's stashed original draft and attachments.
-		s.ClearPendingApprovalTarget()
 		s.submittingEdit = false
 		s.EditingBranch.Set(nil)
 	} else if s.EditingBranch.Peek() != nil && !s.submittingEdit {
@@ -1380,6 +1473,7 @@ func (s *ChatState) applySnapshotUI(gen uint64, snap *runner.SessionSnapshot) {
 	}
 	s.resetTimelineUI(gen, snap.Timeline.Items)
 	s.syncBranchesUI(tree)
+	s.emitPendingApprovalScrollUI(snap.SessionID, snapOpenGen)
 	if s.opts.OnSessionSynced != nil {
 		s.opts.OnSessionSynced(snap)
 	}

@@ -12,8 +12,11 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/agent"
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
+	"github.com/sparrow-agent/sparrow-agent/trust"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	coresettings "github.com/sparrow-agent/sparrow/core/settings"
+	"github.com/sparrow-agent/sparrow/core/timeline"
 )
 
 type stubFullAppRunner struct {
@@ -729,4 +732,192 @@ func TestAppStorePendingApprovalTargetSpecificAndClearedOnCancel(t *testing.T) {
 	if _, ok := app.Chat.ConsumePendingApprovalTarget("sess-C"); ok {
 		t.Fatal("expected deferred target cleared by CancelPendingOpen")
 	}
+}
+
+type approvalOpenRunner struct {
+	stubFullAppRunner
+	mu       sync.Mutex
+	openFn   func(ctx context.Context, sid string, opts runner.OpenOptions) (*runner.SessionSnapshot, error)
+	subSnaps map[string]*runner.SessionSnapshot
+}
+
+func (r *approvalOpenRunner) OpenSession(ctx context.Context, sid string, opts runner.OpenOptions) (*runner.SessionSnapshot, error) {
+	if r.openFn != nil {
+		return r.openFn(ctx, sid, opts)
+	}
+	r.mu.Lock()
+	snap := r.subSnaps[sid]
+	r.mu.Unlock()
+	if snap != nil {
+		return snap, nil
+	}
+	return r.stubFullAppRunner.OpenSession(ctx, sid, opts)
+}
+
+func (r *approvalOpenRunner) SubscribeSnapshot(sid string, _ func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
+	r.mu.Lock()
+	snap := r.subSnaps[sid]
+	r.mu.Unlock()
+	if snap == nil {
+		return nil, nil, runner.ErrSessionNotOpen
+	}
+	return snap, func() {}, nil
+}
+
+func TestAppStoreSettingsLeaveGuardCoversCreateForkExportAndReopen(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	svc, err := coresettings.NewService(coresettings.Options{
+		ConfigStore: config.NewMemoryStore(config.Config{Model: "orig-model"}),
+		Credentials: config.NewMemoryCredentialManager(),
+		TrustMgr:    trust.NewMemoryManager(),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	var createCalls int
+	fr := &draftFirstRunner{
+		interleavedConfigRunner: *newInterleavedConfigRunner(),
+		createFn: func(_ context.Context, opts runner.CreateOptions) (*runner.SessionSnapshot, error) {
+			createCalls++
+			return &runner.SessionSnapshot{
+				SessionID: "created-1",
+				Cwd:       opts.Cwd,
+				Model:     opts.Model,
+				Status:    runner.SessionStatus{SessionID: "created-1", State: runner.StateIdle},
+			}, nil
+		},
+	}
+	fp := &fakeSidebarProjects{
+		groups: []projects.ProjectView{{Cwd: "/work/recent", Name: "recent", Exists: true}},
+	}
+	models := []config.ModelEntry{{ID: "orig-model", Provider: "kimi-coding"}}
+	app := NewAppStoreWithSettings(fr, fp, config.Config{Model: "orig-model", Models: models}, config.NewCatalog(models), svc)
+
+	tt := ui.NewTester(func() {
+		app.Bind(ui.Current())
+		ui.OnCleanup(app.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	app.OpenSettings()
+	waitFor(t, tt, time.Second, func() bool { return app.Settings.DefaultModel.Peek() == "orig-model" }, "settings loaded")
+	app.Settings.DefaultModel.Set("dirty-model")
+
+	// Re-opening settings while already dirty must NOT overwrite draft via RefreshAll.
+	app.OpenSettings()
+	time.Sleep(30 * time.Millisecond)
+	tt.Frame()
+	if app.Settings.DefaultModel.Peek() != "dirty-model" {
+		t.Fatalf("repeat OpenSettings clobbered dirty draft, got %q", app.Settings.DefaultModel.Peek())
+	}
+
+	// Project row + (NewSessionInCwd) must be intercepted BEFORE creating a session.
+	app.Sidebar.NewSessionInCwd("/work/recent")
+	if !app.Settings.PendingLeave.Peek() || createCalls != 0 {
+		t.Fatalf("expected NewSessionInCwd intercepted before CreateSession, pending=%v calls=%d", app.Settings.PendingLeave.Peek(), createCalls)
+	}
+	app.Settings.ClearLeaveAction()
+
+	// Simulated in-flight OnSessionCreated completion must also be intercepted.
+	app.Sidebar.opts.OnSessionCreated(&runner.SessionSnapshot{
+		SessionID: "inflight-created",
+		Status:    runner.SessionStatus{SessionID: "inflight-created", State: runner.StateIdle},
+	})
+	if !app.Settings.PendingLeave.Peek() || app.ActivePane.Peek() != "settings" {
+		t.Fatalf("expected OnSessionCreated intercepted while settings dirty")
+	}
+	app.Settings.ClearLeaveAction()
+
+	// Simulated in-flight OnSessionForked completion must also be intercepted.
+	app.Chat.opts.OnSessionForked(&session.Summary{ID: "forked-1"})
+	if !app.Settings.PendingLeave.Peek() || app.ActivePane.Peek() != "settings" {
+		t.Fatalf("expected OnSessionForked intercepted while settings dirty")
+	}
+	app.Settings.ClearLeaveAction()
+
+	// Export menu RequestShowChat must also be intercepted.
+	exported := false
+	app.RequestShowChat(func() { exported = true })
+	if !app.Settings.PendingLeave.Peek() || exported || app.ActivePane.Peek() != "settings" {
+		t.Fatalf("expected RequestShowChat intercepted while settings dirty")
+	}
+}
+
+func TestAppStoreOpenAndScrollToApprovalAcrossSessionsAndFailureIsolation(t *testing.T) {
+	failC := make(chan struct{})
+	enteredC := make(chan struct{}, 1)
+	ar := &approvalOpenRunner{
+		subSnaps: map[string]*runner.SessionSnapshot{
+			"sess-A": {
+				SessionID: "sess-A",
+				Status:    runner.SessionStatus{SessionID: "sess-A", State: runner.StateIdle},
+			},
+			"sess-B": {
+				SessionID: "sess-B",
+				Status:    runner.SessionStatus{SessionID: "sess-B", State: runner.StateAwaitingApproval},
+				Timeline: timeline.Snapshot{
+					Items: []timeline.Item{
+						{ID: "approval:ap-1", Kind: timeline.ItemApproval, Approval: &timeline.ApprovalItem{ApprovalID: "ap-1", Status: timeline.ApprovalPending}},
+						{ID: "approval:ap-2", Kind: timeline.ItemApproval, Approval: &timeline.ApprovalItem{ApprovalID: "ap-2", Status: timeline.ApprovalPending}},
+					},
+				},
+			},
+			"sess-D": {
+				SessionID: "sess-D",
+				Status:    runner.SessionStatus{SessionID: "sess-D", State: runner.StateAwaitingApproval},
+				Timeline: timeline.Snapshot{
+					Items: []timeline.Item{
+						{ID: "approval:ap-9", Kind: timeline.ItemApproval, Approval: &timeline.ApprovalItem{ApprovalID: "ap-9", Status: timeline.ApprovalPending}},
+					},
+				},
+			},
+		},
+	}
+	ar.openFn = func(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
+		if sid == "sess-C" {
+			enteredC <- struct{}{}
+			<-failC
+			return nil, errors.New("boom C")
+		}
+		ar.mu.Lock()
+		snap := ar.subSnaps[sid]
+		ar.mu.Unlock()
+		return snap, nil
+	}
+
+	app := NewAppStore(ar, &fakeSidebarProjects{}, config.NewCatalog(nil))
+	var observedItems int
+	var observedReq ApprovalScrollRequest
+	tt := ui.NewTester(func() {
+		app.Bind(ui.Current())
+		ui.Watch(app.Chat.ScrollToApproval.Get, func(req, _ ApprovalScrollRequest) {
+			if req.Seq == 0 {
+				return
+			}
+			observedReq = req
+			observedItems = len(app.Chat.Items.Peek())
+		})
+		ui.OnCleanup(app.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	// Start on sess-A, then open sess-B targeting ap-2 across sessions.
+	app.Chat.BindExisting(ar.subSnaps["sess-A"])
+	tt.Frame()
+	app.Chat.OpenAndScrollToApproval("sess-B", "ap-2", runner.OpenOptions{})
+	waitFor(t, tt, time.Second, func() bool {
+		return observedReq.SessionID == "sess-B" && observedReq.ApprovalID == "ap-2"
+	}, "scroll emitted for sess-B ap-2 after snapshot commit")
+	if observedItems != 2 {
+		t.Fatalf("expected Items committed before ScrollToApproval emitted, got %d items", observedItems)
+	}
+
+	// Start slow failing open on sess-C, supersede with sess-D ap-9; C's failure MUST NOT clear D's target.
+	app.Chat.OpenAndScrollToApproval("sess-C", "ap-C", runner.OpenOptions{})
+	<-enteredC
+	app.Chat.OpenAndScrollToApproval("sess-D", "ap-9", runner.OpenOptions{})
+	close(failC)
+	waitFor(t, tt, time.Second, func() bool {
+		return observedReq.SessionID == "sess-D" && observedReq.ApprovalID == "ap-9"
+	}, "sess-D scroll target survived stale sess-C failure")
 }

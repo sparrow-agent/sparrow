@@ -18,6 +18,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/agent"
+	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/core/runner"
@@ -858,6 +859,100 @@ func TestChatViewNoticeBannerVariantsNoUntrackedReads(t *testing.T) {
 		return tt.HasText("队列错误") && tt.HasText("已中止本次生成") && tt.HasText("上下文压缩")
 	}, "all notice variants rendered")
 
+	if owns := tt.OwnedWrites(); len(owns) != 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", owns)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}
+
+func TestChatViewCrossSessionApprovalScrollWaitsForSnapshot(t *testing.T) {
+	fr := newFakeRunner()
+	snapB := &runner.SessionSnapshot{
+		SessionID: "sess-B",
+		Title:     "Session B",
+		Status:    runner.SessionStatus{SessionID: "sess-B", State: runner.StateAwaitingApproval},
+		Timeline: timeline.Snapshot{
+			Items: []timeline.Item{
+				{ID: "approval:ap-1", Kind: timeline.ItemApproval, Approval: &timeline.ApprovalItem{ApprovalID: "ap-1", ToolName: "bash", Summary: "first", Status: timeline.ApprovalPending}},
+				{ID: "approval:ap-2", Kind: timeline.ItemApproval, Approval: &timeline.ApprovalItem{ApprovalID: "ap-2", ToolName: "bash", Summary: "second", Status: timeline.ApprovalPending}},
+			},
+		},
+	}
+	fr.mu.Lock()
+	fr.snaps["sess-B"] = snapB
+	fr.mu.Unlock()
+
+	cs := state.NewChatState(fr, state.ChatStateOptions{CoalesceInterval: 5 * time.Millisecond})
+	tt := ui.NewTester(func() {
+		View(cs, nil)
+	}, 960, 640)
+	defer tt.Close()
+
+	bindFake(cs, fr, &runner.SessionSnapshot{
+		SessionID: "sess-A",
+		Title:     "Session A",
+		Status:    runner.SessionStatus{SessionID: "sess-A", State: runner.StateIdle},
+	})
+	tt.Frame()
+
+	cs.OpenAndScrollToApproval("sess-B", "ap-2", runner.OpenOptions{})
+	waitFrame(t, tt, time.Second, func() bool {
+		req := cs.ScrollToApproval.Peek()
+		return cs.SessionID.Peek() == "sess-B" && req.SessionID == "sess-B" && req.ApprovalID == "ap-2" && req.FromSnapshot && len(cs.Items.Peek()) == 2
+	}, "cross-session approval scroll target committed for sess-B ap-2")
+
+	if owns := tt.OwnedWrites(); len(owns) != 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", owns)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}
+
+func TestChatViewHeroPickDirectoryRejectsStaleABACallback(t *testing.T) {
+	fr := newFakeRunner()
+	chat := state.NewChatState(fr, state.ChatStateOptions{CoalesceInterval: 5 * time.Millisecond})
+	cs := state.NewComposerState(nil, chat, config.NewCatalog(nil))
+	pickerEntered := make(chan struct{}, 1)
+	pickerRelease := make(chan struct{})
+
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ViewWithOptions(chat, nil, Options{
+			ComposerState: cs,
+			PickDirectory: func(string) (string, error) {
+				pickerEntered <- struct{}{}
+				<-pickerRelease
+				return "/work/stale-from-A", nil
+			},
+		})
+	}, 960, 720)
+	defer tt.Close()
+
+	cs.SetDraftCwd("/work/initial")
+	tt.Frame()
+
+	if err := tt.Click("选择项目目录"); err != nil {
+		t.Fatalf("click hero pick dir: %v", err)
+	}
+	<-pickerEntered
+
+	// Switch A -> B -> A while hero PickDirectory is blocked.
+	cs.OnSessionSwitching("", "sess-B")
+	cs.OnSessionSwitching("sess-B", "")
+	tt.Frame()
+
+	// Release stale directory callback: MUST NOT overwrite DraftCwd.
+	close(pickerRelease)
+	time.Sleep(40 * time.Millisecond)
+	tt.Frame()
+
+	if got := cs.DraftCwd.Peek(); got != "/work/initial" {
+		t.Fatalf("stale hero PickDirectory overwrote DraftCwd after A -> B -> A, got %q", got)
+	}
 	if owns := tt.OwnedWrites(); len(owns) != 0 {
 		t.Fatalf("unexpected OwnedWrites: %v", owns)
 	}

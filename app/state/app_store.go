@@ -107,8 +107,14 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 				return
 			}
 			app.Sidebar.Refresh()
-			app.ShowChat()
-			app.Chat.OpenAndBind(summary.ID, runner.OpenOptions{})
+			goFn := func() {
+				app.ShowChat()
+				app.Chat.OpenAndBind(summary.ID, runner.OpenOptions{})
+			}
+			if app.interceptSettingsLeave(goFn) {
+				return
+			}
+			goFn()
 		},
 		OnStartBranchEdit: func(target *BranchEditTarget) {
 			if target == nil {
@@ -127,7 +133,8 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 		OnNavigationStart: func() {
 			app.Chat.CancelPendingOpen()
 		},
-		OnNewDraft: app.StartNewDraft,
+		OnBeforeNewSession: app.interceptSettingsLeave,
+		OnNewDraft:         app.StartNewDraft,
 		OnOpenSession: func(id string, opts runner.OpenOptions) {
 			goFn := func() {
 				app.ShowChat()
@@ -145,8 +152,7 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 					app.Chat.RequestScrollToApprovalID(id, approvalID, false)
 					return
 				}
-				app.Chat.RequestScrollToApprovalID(id, approvalID, true)
-				app.Chat.OpenAndBind(id, runner.OpenOptions{})
+				app.Chat.OpenAndScrollToApproval(id, approvalID, runner.OpenOptions{})
 			}
 			if app.interceptSettingsLeave(goFn) {
 				return
@@ -154,9 +160,15 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 			goFn()
 		},
 		OnSessionCreated: func(snap *runner.SessionSnapshot) {
-			app.ShowChat()
-			app.Chat.BindExisting(snap)
-			app.Composer.FocusInput()
+			goFn := func() {
+				app.ShowChat()
+				app.Chat.BindExisting(snap)
+				app.Composer.FocusInput()
+			}
+			if app.interceptSettingsLeave(goFn) {
+				return
+			}
+			goFn()
 		},
 		OnSessionDeleted: onSessionDeleted,
 		OnGroupsLoaded: func(groups []projects.ProjectView) {
@@ -197,9 +209,18 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 			if !app.Sidebar.IsLatestNavigation(navGen) {
 				return
 			}
-			app.ShowChat()
-			app.Chat.BindExisting(snap)
-			app.Composer.FocusInput()
+			goFn := func() {
+				if !app.Sidebar.IsLatestNavigation(navGen) {
+					return
+				}
+				app.ShowChat()
+				app.Chat.BindExisting(snap)
+				app.Composer.FocusInput()
+			}
+			if app.interceptSettingsLeave(goFn) {
+				return
+			}
+			goFn()
 		},
 		StatDir: statDir,
 	})
@@ -242,13 +263,18 @@ func (a *AppStore) handleSettingsChange(ev settings.ChangeEvent) {
 }
 
 // OpenSettings switches the main workspace pane to the Settings center without
-// disposing the active ChatState, and triggers an async refresh.
+// disposing the active ChatState, and triggers an async refresh unless already
+// on Settings with unsaved default edits (to avoid clobbering dirty drafts).
 func (a *AppStore) OpenSettings() {
 	if a.disposed.Load() {
 		return
 	}
+	alreadyOpen := a.ActivePane.Peek() == "settings"
 	a.ActivePane.Set("settings")
 	if a.Settings == nil {
+		return
+	}
+	if alreadyOpen && a.Settings.DefaultsDirty.Peek() {
 		return
 	}
 	cwd := a.Chat.Cwd.Peek()
@@ -264,6 +290,24 @@ func (a *AppStore) ShowChat() {
 		return
 	}
 	a.ActivePane.Set("chat")
+}
+
+// RequestShowChat switches back to the chat pane (running after once visible),
+// intercepting through the Settings unsaved-defaults guard when active.
+func (a *AppStore) RequestShowChat(after func()) {
+	if a.disposed.Load() {
+		return
+	}
+	goFn := func() {
+		a.ShowChat()
+		if after != nil {
+			after()
+		}
+	}
+	if a.interceptSettingsLeave(goFn) {
+		return
+	}
+	goFn()
 }
 
 func (a *AppStore) interceptSettingsLeave(fn func()) bool {

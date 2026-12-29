@@ -210,3 +210,80 @@ func TestSettingsViewFourTabsSecretWipeAndTrustBanner(t *testing.T) {
 		t.Fatalf("unexpected Untracked reads: %v", untracked)
 	}
 }
+
+type blockingSaveSettingsService struct {
+	state.SettingsService
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingSaveSettingsService) SaveConfig(cfg config.Config) (coresettings.ConfigSnapshot, error) {
+	b.entered <- struct{}{}
+	<-b.release
+	return b.SettingsService.SaveConfig(cfg)
+}
+
+var _ state.SettingsService = (*blockingSaveSettingsService)(nil)
+
+func TestSettingsUnsavedDialogEscapeMidSaveCancelsRedirect(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	svc, err := coresettings.NewService(coresettings.Options{
+		ConfigStore: config.NewMemoryStore(config.Config{Model: "orig-model"}),
+		Credentials: config.NewMemoryCredentialManager(),
+		TrustMgr:    trust.NewMemoryManager(),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	bs := &blockingSaveSettingsService{
+		SettingsService: svc,
+		entered:         make(chan struct{}, 1),
+		release:         make(chan struct{}),
+	}
+	st := state.NewSettingsState(bs)
+	backed := false
+	tt := ui.NewTester(func() {
+		View(st, Options{
+			OnBack: func() { backed = true },
+		})
+	}, 1024, 720)
+	defer tt.Close()
+
+	st.RefreshAll("")
+	waitUntil(t, tt, time.Second, func() bool { return st.DefaultModel.Peek() == "orig-model" }, "loaded")
+
+	st.DefaultModel.Set("saved-model")
+	tt.Frame()
+	if err := tt.Click("← 返回对话"); err != nil {
+		t.Fatalf("click back: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("有尚未保存的默认配置更改") {
+		t.Fatalf("expected unsaved dialog, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("保存更改"); err != nil {
+		t.Fatalf("click save changes: %v", err)
+	}
+	<-bs.entered
+
+	// Dismiss dialog with Escape while save is still in flight.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// Complete save successfully: MUST NOT navigate away after Escape canceled intent.
+	close(bs.release)
+	waitUntil(t, tt, time.Second, func() bool {
+		return !st.Saving.Peek() && !st.DefaultsDirty.Peek()
+	}, "save finished")
+	tt.Frame()
+
+	if backed {
+		t.Fatal("expected user to stay on Settings after pressing Escape during save")
+	}
+	if owns := tt.OwnedWrites(); len(owns) != 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", owns)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}

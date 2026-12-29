@@ -74,9 +74,11 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 					return
 				}
 				if err != nil {
-					msg := "选择目录失败：" + err.Error()
-					composer.ErrorMsg.Set(msg)
-					c.Toast(msg)
+					if composer.IsDraftEpoch(draftEpoch) {
+						msg := "选择目录失败：" + err.Error()
+						composer.ErrorMsg.Set(msg)
+						c.Toast(msg)
+					}
 					return
 				}
 				if dir != "" {

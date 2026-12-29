@@ -49,10 +49,29 @@ func View(st *state.SettingsState, opts Options) {
 
 	pendingNavAction := ui.NewSignal("") // "" | "back" | "refresh"
 	unsavedOpen := ui.NewSignal(false)
+	var saveSeq uint64
+	cancelUnsaved := func() {
+		saveSeq++
+		pendingNavAction.Set("")
+		st.ClearLeaveAction()
+	}
 	ui.Watch(func() bool {
 		return pendingNavAction.Get() != "" || st.PendingLeave.Get()
 	}, func(on, _ bool) {
 		unsavedOpen.Set(on)
+	})
+	ui.Watch(st.PendingLeave.Get, func(on, _ bool) {
+		if on && pendingNavAction.Peek() != "" {
+			// External leave request supersedes an in-page Back/Refresh prompt.
+			pendingNavAction.Set("")
+		}
+	})
+	ui.Watch(unsavedOpen.Get, func(open, prev bool) {
+		if prev && !open && (pendingNavAction.Peek() != "" || st.PendingLeave.Peek()) {
+			// Dismissed via Escape or backdrop click: cancel pending leave intent
+			// so an in-flight save completion cannot redirect the user afterward.
+			cancelUnsaved()
+		}
 	})
 
 	runNavAction := func(act string) {
@@ -68,6 +87,7 @@ func View(st *state.SettingsState, opts Options) {
 
 	guardNav := func(act string) {
 		if st.DefaultsDirty.Peek() {
+			st.ClearLeaveAction()
 			pendingNavAction.Set(act)
 			return
 		}
@@ -81,12 +101,12 @@ func View(st *state.SettingsState, opts Options) {
 		ui.Text("离开或刷新将丢失当前对默认模型或连接参数的未保存修改。").Style(theme.Body)
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8), s.Wrap(true)).Children(func() {
 			components.ActionButton("取消", components.VariantSecondary, func() {
-				pendingNavAction.Set("")
-				st.ClearLeaveAction()
+				cancelUnsaved()
 			})
 			components.ActionButton("放弃更改", components.VariantDanger, func() {
 				act := pendingNavAction.Peek()
 				extFn := st.TakeLeaveAction()
+				saveSeq++
 				st.DiscardDefaults()
 				pendingNavAction.Set("")
 				if extFn != nil {
@@ -97,13 +117,27 @@ func View(st *state.SettingsState, opts Options) {
 			})
 			components.ActionButton("保存更改", components.VariantPrimary, func() {
 				act := pendingNavAction.Peek()
+				extSeq := st.LeaveSeq()
 				if st.Saving.Peek() {
 					return
 				}
+				saveSeq++
+				mySaveSeq := saveSeq
 				st.SaveDefaultsWithDone(func(ok bool) {
 					if !ok {
-						pendingNavAction.Set("")
-						st.ClearLeaveAction()
+						if saveSeq == mySaveSeq {
+							cancelUnsaved()
+						}
+						return
+					}
+					if saveSeq != mySaveSeq {
+						return
+					}
+					if st.LeaveSeq() != extSeq {
+						if latestFn := st.TakeLeaveAction(); latestFn != nil {
+							pendingNavAction.Set("")
+							latestFn()
+						}
 						return
 					}
 					extFn := st.TakeLeaveAction()

@@ -153,6 +153,7 @@ type ComposerState struct {
 	// UI-thread only state.
 	currentSessionID       string
 	coldDraftEpoch         uint64
+	draftDirEpoch          uint64
 	migratedDrafts         map[uint64]string
 	draftsBySession        map[string]string
 	attachmentsBySession   map[string][]*ImageAttachment
@@ -457,6 +458,7 @@ func (s *ComposerState) SetDraftLauncher(l *DraftSessionLauncher) {
 
 // SetDraftCwd updates the target working directory for cold-launch draft mode.
 func (s *ComposerState) SetDraftCwd(cwd string) {
+	s.draftDirEpoch++
 	s.DraftCwd.Set(strings.TrimSpace(cwd))
 	s.DraftCwdIsFallback.Set(false)
 	s.PendingDraftDirConfirm.Set(nil)
@@ -571,6 +573,7 @@ func (s *ComposerState) OnSessionSwitching(prevID, nextID string) {
 		return
 	}
 	s.editOpGen++
+	s.draftDirEpoch++
 	if s.hasBranchStash {
 		s.draftsBySession[prevID] = s.stashedDraft
 		s.attachmentsBySession[prevID] = slices.Clone(s.stashedAttachments)
@@ -605,6 +608,7 @@ func (s *ComposerState) OnSessionDeleted(sessionID string) {
 	s.deletedSessions[sessionID] = true
 	if s.currentSessionID == sessionID {
 		s.editOpGen++
+		s.draftDirEpoch++
 		s.hasBranchStash = false
 		s.stashedDraft = ""
 		s.stashedAttachments = nil
@@ -1109,6 +1113,7 @@ func (s *ComposerState) migrateColdDraftTo(newSID string) {
 	}
 	s.migratedDrafts[s.coldDraftEpoch] = newSID
 	s.coldDraftEpoch++
+	s.draftDirEpoch++
 	if pending := s.reservedSlotsBySession[""]; pending > 0 {
 		s.reservedSlotsBySession[newSID] += pending
 		delete(s.reservedSlotsBySession, "")
@@ -1163,15 +1168,22 @@ func (s *ComposerState) CaptureTarget() ImageTarget {
 	return ImageTarget{target: s.currentDecodeTarget()}
 }
 
-// CaptureDraftEpoch returns the current cold-launch draft epoch on the UI thread.
+// CaptureDraftEpoch returns the current draft directory epoch on the UI thread,
+// advancing on session switches (including A -> B -> A) and draft cwd changes.
 func (s *ComposerState) CaptureDraftEpoch() uint64 {
-	return s.coldDraftEpoch
+	return s.draftDirEpoch
+}
+
+// IsDraftEpoch reports whether the composer is still on the same cold-launch
+// draft directory epoch.
+func (s *ComposerState) IsDraftEpoch(epoch uint64) bool {
+	return s.currentSessionID == "" && s.draftDirEpoch == epoch
 }
 
 // SetDraftCwdIfEpoch updates DraftCwd only when the composer is still on the
-// same cold-launch draft epoch that opened the directory picker.
+// same cold-launch draft directory epoch that opened the directory picker.
 func (s *ComposerState) SetDraftCwdIfEpoch(epoch uint64, cwd string) bool {
-	if s.currentSessionID != "" || s.coldDraftEpoch != epoch {
+	if !s.IsDraftEpoch(epoch) {
 		return false
 	}
 	s.SetDraftCwd(cwd)
@@ -1202,7 +1214,7 @@ func (s *ComposerState) AddFilesToTarget(imgTarget ImageTarget, paths []string) 
 	} else {
 		curCount = len(s.attachmentsBySession[resolvedSID])
 	}
-	remaining := MaxImageAttachments - curCount - s.reservedSlotsBySession[target.sessionID]
+	remaining := MaxImageAttachments - curCount - s.reservedSlotsBySession[resolvedSID]
 	if remaining <= 0 {
 		s.setTargetErrorUI(resolvedSID, fmt.Sprintf("最多支持 %d 张图片附件", MaxImageAttachments))
 		return
@@ -1236,7 +1248,7 @@ func (s *ComposerState) AddFilesToTarget(imgTarget ImageTarget, paths []string) 
 		return
 	}
 
-	s.reservedSlotsBySession[target.sessionID] += len(validPaths)
+	s.reservedSlotsBySession[resolvedSID] += len(validPaths)
 	go func() {
 		for _, item := range validPaths {
 			if s.disposed.Load() {

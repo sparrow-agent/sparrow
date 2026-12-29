@@ -230,8 +230,9 @@ func viewWithOptions(
 				OnOpenExport: func() {
 					postCmd(func() {
 						if appStore.Chat.SessionID.Peek() != "" && len(appStore.Chat.Items.Peek()) > 0 {
-							appStore.ShowChat()
-							exportOpen.Set(true)
+							appStore.RequestShowChat(func() {
+								exportOpen.Set(true)
+							})
 						}
 					})
 				},

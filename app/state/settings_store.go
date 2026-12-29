@@ -171,6 +171,7 @@ type SettingsState struct {
 	// Unsaved navigation guard for external exits (⌘N, sidebar clicks, pending jump).
 	PendingLeave     *ui.Signal[bool]
 	leaveFn          func()
+	leaveSeq         atomic.Uint64
 	Extensions       *ui.Signal[settings.ExtensionsSnapshot]
 	ExtSubTab        *ui.Signal[int]
 	SelectedSkill    *ui.Signal[*config.SkillDetail]
@@ -460,9 +461,18 @@ func (s *SettingsState) RequestLeave(fn func()) bool {
 	}
 	s.mu.Lock()
 	s.leaveFn = fn
+	s.leaveSeq.Add(1)
 	s.mu.Unlock()
 	s.PendingLeave.Set(true)
 	return true
+}
+
+// LeaveSeq returns the monotonic sequence number of the latest external leave intent.
+func (s *SettingsState) LeaveSeq() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.leaveSeq.Load()
 }
 
 // TakeLeaveAction retrieves and clears the queued leave callback.
