@@ -62,6 +62,11 @@ func TestWorkWindows(t *testing.T) {
 	close(r.release)
 	awaitUI(t, "target bound", func() bool { return a.store.Chat.SessionID.Peek() == "one" })
 	mygo.RunOnMain(func() {
+		gen := a.store.Sidebar.NextNavigation()
+		b.store.Sidebar.OpenPendingApproval("one", "approval")
+		if a.store.Sidebar.IsLatestNavigation(gen) {
+			t.Error("stale creation still allowed after cross-window navigation")
+		}
 		if r.starts.Load() != 1 || b.store.Composer.Draft.Peek() != "keep" || a.store.Chat.ScrollToApproval.Peek().ApprovalID != "approval" {
 			t.Error("duplicate open, lost draft or wrong approval")
 		}

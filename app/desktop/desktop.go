@@ -12,7 +12,7 @@ import (
 	"github.com/sparrow-agent/sparrow/app/views/shell"
 	"github.com/sparrow-agent/sparrow/core/prefs"
 	"github.com/sparrow-agent/sparrow/core/runner"
-	svc "github.com/sparrow-agent/sparrow/core/settings"
+
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 )
 
@@ -32,13 +32,13 @@ type desktop struct {
 	windows    []*workspace // most recently focused first
 	confirming bool
 	ending     bool
-	configRev  uint64
-	opts       Options
-	work       *mygo.Window
-	commands   shell.Commands
-	workItems  []*mygo.MenuItem
-	editor     *editor
-	pending    int
+
+	opts      Options
+	work      *mygo.Window
+	commands  shell.Commands
+	workItems []*mygo.MenuItem
+	editor    *editor
+	pending   int
 }
 
 // Start restores the saved appearance before the first native frame.
@@ -55,17 +55,7 @@ func Start(opts Options) func() {
 	second := mygo.App.OnSecondInstance(func([]string, string) { mygo.App.WhenReady(d.restore) })
 	closed := mygo.App.OnWindowAllClosed(func() {})
 	notification := mygo.App.OnNotificationClick(func(string) { mygo.App.WhenReady(d.restore) })
-	configOff := opts.Settings.Subscribe(func(ev svc.ChangeEvent) {
-		mygo.App.WhenReady(func() {
-			if ev.Snapshot.Revision >= d.configRev {
-				d.configRev = ev.Snapshot.Revision
-				d.opts.Config = ev.Snapshot.Config
-				d.opts.Catalog = ev.Snapshot.Catalog
-			}
-		})
-	})
 	return func() {
-		configOff()
 		notification()
 		closed()
 		second()

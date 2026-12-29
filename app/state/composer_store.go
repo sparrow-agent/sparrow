@@ -1034,21 +1034,9 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 							remAtts = append(remAtts, a)
 						}
 					}
-					if isLatest {
-						s.migrateColdDraftTo(snap.SessionID)
-						if remDraft != "" {
-							s.draftsBySession[snap.SessionID] = remDraft
-						}
-						if len(remAtts) > 0 {
-							s.attachmentsBySession[snap.SessionID] = remAtts
-						}
-						s.Draft.Set("")
-						s.Attachments.Set(nil)
-						s.ErrorMsg.Set("")
-					} else {
-						s.Draft.Set(remDraft)
-						s.Attachments.Set(remAtts)
-					}
+					s.Draft.Set(remDraft)
+					s.Attachments.Set(remAtts)
+					s.ErrorMsg.Set("")
 				} else {
 					if s.draftsBySession[""] == text {
 						delete(s.draftsBySession, "")
@@ -1067,35 +1055,31 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 						}
 					}
 				}
-				if launcher.OnSessionReady != nil {
-					launcher.OnSessionReady(snap, navGen)
-				}
-				return
 			}
-
-			msg := "发送失败：" + sendErr.Error()
-			if errors.Is(sendErr, runner.ErrExternalConflict) {
-				msg = "会话在外部被修改，请先重新加载后再发送（草稿已保留）。"
+			// Bind first. OnSessionSwitching caches the cold draft. Only move it
+			// (including outstanding attachment decodes) after we actually own
+			// the new session. Otherwise it stays editable in this window.
+			if isLatest && s.currentSessionID == "" && launcher.OnSessionReady != nil {
+				launcher.OnSessionReady(snap, navGen)
+				if s.currentSessionID == snap.SessionID && snap.SessionID != "" {
+					s.migrateColdDraftTo(snap.SessionID)
+					s.Draft.Set(s.draftsBySession[""])
+					s.Attachments.Set(s.attachmentsBySession[""])
+					delete(s.draftsBySession, "")
+					delete(s.attachmentsBySession, "")
+				}
 			}
-			if c := s.uiContext(); c != nil {
-				c.Toast(msg)
-			}
-			if isLatest && s.currentSessionID == "" {
-				// Move the unsent draft, attachments, and in-flight decode target
-				// onto the newly created session so the user can retry with one click.
-				s.migrateColdDraftTo(snap.SessionID)
-				if curDraft := s.Draft.Peek(); curDraft != "" {
-					s.draftsBySession[snap.SessionID] = curDraft
+			if sendErr != nil {
+				msg := "发送失败：" + sendErr.Error()
+				if errors.Is(sendErr, runner.ErrExternalConflict) {
+					msg = "会话在外部被修改，请先重新加载后再发送（草稿已保留）。"
 				}
-				if curAtts := s.Attachments.Peek(); len(curAtts) > 0 {
-					s.attachmentsBySession[snap.SessionID] = slices.Clone(curAtts)
+				if c := s.uiContext(); c != nil {
+					c.Toast(msg)
 				}
-				s.Draft.Set("")
-				s.Attachments.Set(nil)
-				if launcher.OnSessionReady != nil {
-					launcher.OnSessionReady(snap, navGen)
+				if isLatest && (s.currentSessionID == "" || s.currentSessionID == snap.SessionID) {
+					s.ErrorMsg.Set(msg)
 				}
-				s.ErrorMsg.Set(msg)
 			}
 		})
 	}()

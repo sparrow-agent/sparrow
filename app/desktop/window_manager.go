@@ -117,6 +117,7 @@ func (d *desktop) owner(id string) *workspace {
 func (d *desktop) configure(w *workspace) {
 	a := w.store
 	a.Sidebar.OpenWindow = d.newWork
+	a.CanBindCreated = func(id string) bool { return d.owner(id) == nil }
 	a.Chat.RouteOpen = func(id, approval string) bool {
 		target := d.owner(id)
 		if target == nil {
@@ -129,7 +130,7 @@ func (d *desktop) configure(w *workspace) {
 		chat := target.store.Chat
 		displayed, ok := chat.DisplayedSessionID()
 		if ok && displayed == id {
-			chat.CancelPendingOpen()
+			target.store.Sidebar.NextNavigation()
 		}
 		if approval != "" {
 			chat.RequestScrollToApprovalID(id, approval, !ok || displayed != id)
