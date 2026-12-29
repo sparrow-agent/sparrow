@@ -1,6 +1,6 @@
 # Sparrow 桌面端设计
 
-**v1 · 设计评审中**　[六张主界面稿](mockups/v1/README.md) · [Codex 参考分析](references/codex/README.md)
+**v1 · Stage 3 修订已确认**　[六张主界面稿](mockups/v1/README.md) · [Codex 参考分析](references/codex/README.md)
 
 | 文档 | 解决的问题 |
 | --- | --- |
@@ -11,6 +11,12 @@
 | [REDESIGN-PLAN](REDESIGN-PLAN.md) | 交付顺序、依赖、待验证项和验收证据 |
 
 现状截图索引在 [current](current/)，外部参考在 [references](references/)，静态设计稿在 [mockups](mockups/)，[prototypes](prototypes/) 预留给评审后的原型。设计目标和现状分开维护。图中“按需审批”按 UX 规格改为权限说明，色彩和状态按设计系统执行。
+
+## Stage 3 评审入口
+
+PR #10（`61448a8`）已合入[六批重构](UI-CHANGESET.md)。本轮已确认 UX §8、UI §4 和设计系统 §10，实施与验收均待进行。合入记录不代表重构后已完成 A1–A12 真机复测。
+
+配套设计仓库 `design/docs/specs/sparrow/` 中的 `stage3a-desktop-integration.md`、`stage3b-updater-and-release-ci.md` 和 `stage3-e2e-checklist.md` 分别维护桌面契约、发布流程和验收证据。旧截图与重构计划保留原始时间点。
 
 ## 现状截图基线
 

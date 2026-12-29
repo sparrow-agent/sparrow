@@ -1,6 +1,6 @@
 # Sparrow UI/UX 重构计划 · v1
 
-**当前阶段为设计规范评审**　[审查与 A1–A12](UX-AUDIT.md) · [设计系统](DESIGN-SYSTEM.md) · [UX 规格](UX-SPEC.md) · [UI 规格](UI-SPEC.md) · [静态稿](mockups/v1/README.md)
+**历史重构计划 · PR #10 已合入，Stage 3 见[当前设计索引](README.md)**　[审查与 A1–A12](UX-AUDIT.md) · [设计系统](DESIGN-SYSTEM.md) · [UX 规格](UX-SPEC.md) · [UI 规格](UI-SPEC.md) · [静态稿](mockups/v1/README.md)
 
 范围为 Stage 2B 现有业务能力及其交互改进。保留全部已有业务路径。文件树、Git Diff、Worktree 管理、内置终端和新的权限策略切换不纳入本轮。先完成视觉与交互规则评审，确认后再做原型。本文不代表已开发或已通过实机验收。
 
