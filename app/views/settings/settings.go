@@ -79,6 +79,17 @@ func View(st *state.SettingsState, opts Options) {
 	}
 
 	renderFeedbackBanners := func() {
+		ui.Show(func() bool { return st.ConflictNames() != "" }, func() {
+			ui.Column().Style(theme.BannerWarning, s.Gap(6)).Children(func() {
+				ui.Text(func() string {
+					return st.ConflictNames() + " 的已保存值已更改。请为冲突字段选择要保留的值。"
+				}).Style(theme.Body)
+				ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
+					ui.Button("使用已保存值").OnClick(func() { st.ResolveDefaultsConflict(false) })
+					ui.Button("保留我的修改").OnClick(func() { st.ResolveDefaultsConflict(true) })
+				})
+			})
+		})
 		ui.Show(func() bool { return st.ErrorMsg.Get() != "" }, func() {
 			ui.Row().Style(theme.BannerError, s.Align(s.Center), s.Justify(s.SpaceBetween), s.NoShrink(true)).Children(func() {
 				ui.Text(st.ErrorMsg).Style(s.FontSize(12.5), s.TextColor(theme.Colors.StatusDanger), s.Grow(1), s.MinWidth(0))
@@ -195,7 +206,7 @@ func View(st *state.SettingsState, opts Options) {
 				ui.Text("默认配置有未保存的更改").Style(theme.TypeMetaSelected)
 				ui.Row().Style(s.Gap(8)).Children(func() {
 					components.ActionButton("放弃更改", components.VariantSecondary, st.DiscardDefaults)
-					components.ActionButton("保存更改", components.VariantPrimary, st.SaveDefaults)
+					components.ActionButton("保存更改", components.VariantPrimary, st.SaveDefaults).Disabled(st.DefaultsSaveDisabled)
 				})
 			})
 		})

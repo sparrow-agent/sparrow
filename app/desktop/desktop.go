@@ -11,6 +11,7 @@ import (
 	"github.com/sparrow-agent/sparrow/app/views/settings"
 	"github.com/sparrow-agent/sparrow/app/views/shell"
 	"github.com/sparrow-agent/sparrow/core/prefs"
+	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 )
 
@@ -129,7 +130,10 @@ func (e *editor) post(fn func()) {
 func (d *desktop) openSettings(cwd, category string) {
 	if e := d.editor; e != nil {
 		focus(e.win)
-		e.post(func() { e.nav.Open(cwd, category) })
+		e.post(func() {
+			e.st.RefreshTrust()
+			e.nav.Open(cwd, category)
+		})
 		return
 	}
 	e := &editor{}
@@ -140,6 +144,11 @@ func (d *desktop) openSettings(cwd, category string) {
 			e.ctx = ui.Current()
 			e.st = state.NewSettingsState(d.opts.Settings)
 			ui.OnCleanup(e.st.Dispose)
+			ui.OnCleanup(d.opts.Runner.SubscribeGlobal(func(ev runner.GlobalEvent) {
+				if ev.DirectoryTrustChanged {
+					e.ctx.Post(e.st.RefreshTrust)
+				}
+			}))
 			e.pending = ui.NewSignal(d.pending)
 			e.mode = ui.NewSignal(theme.CurrentMode())
 			e.warning = ui.NewSignal(d.opts.PrefsWarning)
@@ -174,7 +183,10 @@ func (d *desktop) openSettings(cwd, category string) {
 			})
 		}),
 	})
-	e.win.OnFocus(func() { d.enableWork(false) })
+	e.win.OnFocus(func() {
+		d.enableWork(false)
+		e.post(func() { e.st.RefreshTrust() })
+	})
 	e.win.OnClose(func(ev *mygo.CloseEvent) {
 		if ev.Quitting {
 			return

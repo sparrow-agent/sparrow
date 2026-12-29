@@ -157,6 +157,9 @@ type SettingsState struct {
 	DefaultCredential     *ui.Signal[string]
 	DefaultModelOptions   ui.Reader[[]string]
 	DefaultsDirty         ui.Reader[bool]
+	DefaultsReady         *ui.Signal[bool]
+	conflicts             *ui.Signal[[6]bool]
+	submitted             *[6]string
 	EditingModel          *ui.Signal[*ModelDraft]
 	DiscoverOpen          *ui.Signal[bool]
 	Discovering           *ui.Signal[bool]
@@ -216,10 +219,11 @@ type SettingsState struct {
 	lastConfigRev uint64
 
 	// Serialized FIFO trust mutation queue (prevents revoke being overwritten by earlier grant).
-	trustMu          sync.Mutex
-	trustRunning     bool
-	trustQ           []trustOp
-	trustPendingCnts map[string]int
+	trustMu             sync.Mutex
+	trustRefreshPending bool // UI thread only, refresh after queued trust mutations
+	trustRunning        bool
+	trustQ              []trustOp
+	trustPendingCnts    map[string]int
 }
 
 // NewSettingsState creates a SettingsState backed by svc.
@@ -307,6 +311,8 @@ func NewSettingsState(svc SettingsService) *SettingsState {
 		DefaultCredential:     defaultCredential,
 		DefaultModelOptions:   defaultModelOptions,
 		DefaultsDirty:         defaultsDirty,
+		DefaultsReady:         ui.NewSignal(false),
+		conflicts:             ui.NewSignal([6]bool{}),
 		EditingModel:          ui.NewSignal[*ModelDraft](nil),
 		DiscoverOpen:          ui.NewSignal(false),
 		Discovering:           ui.NewSignal(false),
@@ -393,7 +399,7 @@ func (s *SettingsState) RefreshAll(activeCwd string) {
 	gen := s.refreshGen.Add(1)
 	startCfg := s.configEpoch.Load()
 	startCred := s.credEpoch.Load()
-	startTrust := s.trustEpoch.Load()
+	startTrust := s.trustEpoch.Add(1)
 	startExt := s.extEpoch.Load()
 	s.Loading.Set(true)
 	s.ErrorMsg.Set("")
@@ -415,7 +421,7 @@ func (s *SettingsState) RefreshAll(activeCwd string) {
 					errs = append(errs, "读取配置失败："+cfgErr.Error())
 				}
 			} else if s.configEpoch.Load() == startCfg {
-				s.applyConfigSnapshot(cfgSnap, s.DefaultsDirty.Peek())
+				s.applyConfigSnapshot(cfgSnap)
 			}
 			if credErr != nil {
 				if s.credEpoch.Load() == startCred {
@@ -447,24 +453,23 @@ func (s *SettingsState) ApplyExternalSnapshot(snap settings.ConfigSnapshot) {
 	if s.disposed.Load() {
 		return
 	}
-	if s.applyConfigSnapshot(snap, false) {
+	if s.applyConfigSnapshot(snap) {
 		s.configEpoch.Add(1)
 	}
 }
 
-func (s *SettingsState) applyConfigSnapshot(snap settings.ConfigSnapshot, preserveDraft bool) bool {
+func (s *SettingsState) applyConfigSnapshot(snap settings.ConfigSnapshot) bool {
 	if snap.Revision > 0 && snap.Revision < s.lastConfigRev {
 		return false
 	}
 	if snap.Revision > s.lastConfigRev {
 		s.lastConfigRev = snap.Revision
 	}
+	s.mergeDefaults(snap.Config)
 	s.ConfigSnap.Set(snap)
+	s.DefaultsReady.Set(true)
 	s.Models.Set(slices.Clone(snap.Config.Models))
 	s.Diagnostics.Set(slices.Clone(snap.Diagnostics))
-	if !preserveDraft {
-		s.DiscardDefaults()
-	}
 	return true
 }
 
@@ -521,17 +526,11 @@ func (s *SettingsState) DiscardDefaults() {
 	if s.disposed.Load() {
 		return
 	}
-	cfg := s.ConfigSnap.Peek().Config
-	s.DefaultModel.Set(strings.TrimSpace(cfg.Model))
-	th := strings.TrimSpace(cfg.ThinkingLevel)
-	if th == "" {
-		th = "off"
+	saved := savedDefaults(s.ConfigSnap.Peek().Config)
+	for i, field := range s.defaultFields() {
+		field.Set(saved[i])
 	}
-	s.DefaultThinking.Set(th)
-	s.DefaultProvider.Set(strings.TrimSpace(cfg.Provider))
-	s.DefaultProtocol.Set(strings.TrimSpace(cfg.Protocol))
-	s.DefaultBaseURL.Set(strings.TrimSpace(cfg.BaseURL))
-	s.DefaultCredential.Set(strings.TrimSpace(cfg.Credential))
+	s.conflicts.Set([6]bool{})
 }
 
 // ClearDiscoveredResults immediately invalidates stale discovery results,
@@ -574,6 +573,15 @@ func (s *SettingsState) SaveDefaults() {
 // if another save is already in progress).
 func (s *SettingsState) SaveDefaultsWithDone(onDone func(ok bool)) {
 	if s.disposed.Load() || s.svc == nil || s.Saving.Peek() {
+		if onDone != nil {
+			onDone(false)
+		}
+		return
+	}
+	if !s.DefaultsReady.Peek() || s.ConflictNames() != "" {
+		if !s.DefaultsReady.Peek() {
+			s.ErrorMsg.Set("请等待配置读取成功后再保存，读取失败时请刷新。")
+		}
 		if onDone != nil {
 			onDone(false)
 		}
@@ -669,7 +677,7 @@ func (s *SettingsState) SaveModelDraft() {
 				s.ErrorMsg.Set(msg)
 				return
 			}
-			if s.applyConfigSnapshot(snap, s.DefaultsDirty.Peek()) {
+			if s.applyConfigSnapshot(snap) {
 				s.configEpoch.Add(1)
 			}
 			s.EditingModel.Set(nil)
@@ -835,7 +843,7 @@ func (s *SettingsState) ImportSelectedModels() {
 				s.DiscoverError.Set("导入失败：" + err.Error())
 				return
 			}
-			if s.applyConfigSnapshot(snap, s.DefaultsDirty.Peek()) {
+			if s.applyConfigSnapshot(snap) {
 				s.configEpoch.Add(1)
 			}
 			s.CloseDiscoverDialog()
@@ -959,7 +967,7 @@ func (s *SettingsState) SaveCredential() {
 			}
 			s.credEpoch.Add(1)
 			if bindProvider != "" && bindErr == nil {
-				if s.applyConfigSnapshot(snap, s.DefaultsDirty.Peek()) {
+				if s.applyConfigSnapshot(snap) {
 					s.configEpoch.Add(1)
 				}
 			}
@@ -1033,7 +1041,7 @@ func (s *SettingsState) ClearInlineAPIKey() {
 				s.ErrorMsg.Set("移除内联 api_key 失败：" + err.Error())
 				return
 			}
-			if s.applyConfigSnapshot(snap, s.DefaultsDirty.Peek()) {
+			if s.applyConfigSnapshot(snap) {
 				s.configEpoch.Add(1)
 			}
 			s.credEpoch.Add(1)
@@ -1065,7 +1073,7 @@ func (s *SettingsState) RetryBindProviderCredential() {
 				return
 			}
 			s.PendingBindRetry.Set(nil)
-			if s.applyConfigSnapshot(snap, s.DefaultsDirty.Peek()) {
+			if s.applyConfigSnapshot(snap) {
 				s.configEpoch.Add(1)
 			}
 			if ovErr == nil {
@@ -1080,8 +1088,39 @@ func (s *SettingsState) RetryBindProviderCredential() {
 	}()
 }
 
-// SetDirectoryTrust enqueues a serialized trust update for dir so rapid
-// grant-then-revoke actions cannot persist out of order.
+// RefreshTrust only reads the shared manager, preserving all editor drafts.
+// A newer request or local mutation invalidates any older result.
+func (s *SettingsState) RefreshTrust() {
+	if s.disposed.Load() || s.svc == nil {
+		return
+	}
+	if len(s.TrustPending.Peek()) != 0 {
+		s.trustRefreshPending = true
+		return
+	}
+	epoch := s.trustEpoch.Add(1)
+	go func() {
+		dirs := s.svc.ListTrustedDirs()
+		s.postUI(func() {
+			if s.trustEpoch.Load() != epoch || slices.Equal(dirs, s.TrustedDirs.Peek()) {
+				return
+			}
+			cwd := s.ActiveCwd.Peek()
+			wasTrusted := isDirTrustedInList(s.TrustedDirs.Peek(), cwd)
+			s.TrustedDirs.Set(dirs)
+			for _, entry := range dirs {
+				if entry.Decision == trust.Trusted && strings.HasPrefix(s.TrustRevokedNotice.Peek(), "目录 "+entry.Path+" ") {
+					s.TrustRevokedNotice.Set("")
+				}
+			}
+			if wasTrusted != isDirTrustedInList(dirs, cwd) {
+				s.RefreshExtensions(cwd)
+			}
+		})
+	}()
+}
+
+// SetDirectoryTrust serializes rapid grant-then-revoke actions.
 func (s *SettingsState) SetDirectoryTrust(dir string, dec trust.Decision) {
 	trimmed := strings.TrimSpace(dir)
 	if trimmed == "" || s.disposed.Load() || s.svc == nil {
@@ -1183,6 +1222,10 @@ func (s *SettingsState) drainTrustQueue() {
 		s.postUI(func() {
 			s.trustEpoch.Add(1)
 			s.TrustPending.Set(pendingSnap)
+			if len(pendingSnap) == 0 && s.trustRefreshPending {
+				s.trustRefreshPending = false
+				s.RefreshTrust()
+			}
 			s.TrustedDirs.Set(dirs)
 			if err != nil {
 				if op.forget {
@@ -1311,7 +1354,7 @@ func (s *SettingsState) SetPluginEnabled(plugin config.PluginSummary, enabled bo
 				s.ErrorMsg.Set("更新插件状态失败：" + err.Error())
 				return
 			}
-			if s.applyConfigSnapshot(snap, s.DefaultsDirty.Peek()) {
+			if s.applyConfigSnapshot(snap) {
 				s.configEpoch.Add(1)
 			}
 			if extErr == nil && s.extEpoch.Load() == extGen && extSnap.ActiveCwd == s.ActiveCwd.Peek() {
@@ -1367,12 +1410,17 @@ func (s *SettingsState) ProbePlugin(pluginPath string) {
 	}()
 }
 
-func (s *SettingsState) defaultInputs() [6]string {
-	return [6]string{s.DefaultModel.Peek(), s.DefaultThinking.Peek(), s.DefaultProvider.Peek(), s.DefaultProtocol.Peek(), s.DefaultBaseURL.Peek(), s.DefaultCredential.Peek()}
-}
-
 func (s *SettingsState) runConfigSave(okMsg string, savesDefaults bool, fn func() (settings.ConfigSnapshot, error), onDone func(ok bool)) {
-	before := s.defaultInputs()
+	if savesDefaults {
+		fields := s.defaultFields()
+		var values [6]string
+		for i, f := range fields {
+			values[i] = strings.TrimSpace(f.Peek())
+		}
+		// A refresh started before this submission cannot describe its result.
+		s.configEpoch.Add(1)
+		s.submitted = &values
+	}
 	s.Saving.Set(true)
 	s.ErrorMsg.Set("")
 	s.NoticeMsg.Set("")
@@ -1384,21 +1432,23 @@ func (s *SettingsState) runConfigSave(okMsg string, savesDefaults bool, fn func(
 				s.Diagnostics.Set(slices.Clone(snap.Diagnostics))
 			}
 			if err != nil {
+				s.submitted = nil
 				s.ErrorMsg.Set("保存失败：" + err.Error())
 				if onDone != nil {
 					onDone(false)
 				}
 				return
 			}
-			preserve := before != s.defaultInputs() || (!savesDefaults && s.DefaultsDirty.Peek())
-			if s.applyConfigSnapshot(snap, preserve) {
+			applied := s.applyConfigSnapshot(snap)
+			s.submitted = nil
+			if applied {
 				s.configEpoch.Add(1)
 			}
-			if okMsg != "" {
+			if applied && okMsg != "" {
 				s.setNotice(okMsg)
 			}
 			if onDone != nil {
-				onDone(!s.DefaultsDirty.Peek())
+				onDone(applied && !s.DefaultsDirty.Peek())
 			}
 		})
 	}()

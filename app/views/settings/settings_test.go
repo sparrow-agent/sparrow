@@ -397,6 +397,7 @@ func (failedSave) SaveConfig(config.Config) (coresettings.ConfigSnapshot, error)
 
 func TestFailedSaveRetainsEditor(t *testing.T) {
 	st := state.NewSettingsState(failedSave{})
+	st.ApplyExternalSnapshot(coresettings.ConfigSnapshot{})
 	var closed bool
 	tt := ui.NewTester(func() {
 		ui.OnCleanup(st.Dispose)

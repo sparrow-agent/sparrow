@@ -368,7 +368,7 @@ func renderModelsTab(st *state.SettingsState) {
 				})
 				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
 					ui.PrimaryButton("保存默认设置").
-						Disabled(st.Saving.Get).
+						Disabled(st.DefaultsSaveDisabled).
 						OnClick(st.SaveDefaults)
 				})
 			})

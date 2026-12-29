@@ -583,6 +583,12 @@ func TestApprovalScopesIdempotencyAndAbort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	trustChanged := make(chan string, 2)
+	defer m.SubscribeGlobal(func(ev GlobalEvent) {
+		if ev.DirectoryTrustChanged {
+			trustChanged <- ev.SessionID
+		}
+	})()
 	curBroker = m.getSession(s1.SessionID).broker
 
 	stCh := make(chan SessionStatus, 16)
@@ -612,6 +618,15 @@ func TestApprovalScopesIdempotencyAndAbort(t *testing.T) {
 	}
 	if !trustMgr.IsTrusted(s1.Cwd) {
 		t.Fatalf("expected trust manager to persist directory trust for %s", s1.Cwd)
+	}
+
+	select {
+	case id := <-trustChanged:
+		if id != s1.SessionID {
+			t.Fatal("wrong trust event", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing directory trust change")
 	}
 
 	// Abort cancels pending approval

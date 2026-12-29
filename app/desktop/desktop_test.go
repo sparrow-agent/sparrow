@@ -14,6 +14,7 @@ import (
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/app/theme"
 	"github.com/sparrow-agent/sparrow/core/prefs"
+	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/settings"
 )
 
@@ -32,13 +33,24 @@ func awaitUI(t *testing.T, description string, check func() bool) {
 	t.Fatalf("timed out waiting for %s", description)
 }
 
+type approvalRunner struct {
+	state.AppRunner
+	notify func(runner.GlobalEvent)
+}
+
+func (r *approvalRunner) SubscribeGlobal(fn func(runner.GlobalEvent)) func() {
+	r.notify = fn
+	return func() { r.notify = nil }
+}
+
 func TestDesktopEditor(t *testing.T) {
 	apptest.Reset()
 	home := t.TempDir()
 	t.Setenv("SPARROW_HOME", home)
 	mygo.App.SetPath(mygo.PathUserData, home)
 	defer mygo.App.SetPath(mygo.PathUserData, "")
-	svc, err := settings.NewService(settings.Options{ConfigStore: config.NewMemoryStore(config.Config{Model: "original"}), Credentials: config.NewMemoryCredentialManager(), TrustMgr: trust.NewMemoryManager()})
+	trustMgr := trust.NewMemoryManager()
+	svc, err := settings.NewService(settings.Options{ConfigStore: config.NewMemoryStore(config.Config{Model: "original"}), Credentials: config.NewMemoryCredentialManager(), TrustMgr: trustMgr})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +59,8 @@ func TestDesktopEditor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &desktop{opts: Options{Settings: svc, Updater: UnavailableUpdater{}, Prefs: preferences}}
+	source := &approvalRunner{}
+	d := &desktop{opts: Options{Runner: source, Settings: svc, Updater: UnavailableUpdater{}, Prefs: preferences}}
 	var searches int
 	mygo.RunOnMain(func() { theme.Apply(theme.ModeLight, nil) })
 	defer mygo.RunOnMain(func() { theme.Apply(theme.ModeSystem, nil) })
@@ -98,6 +111,25 @@ func TestDesktopEditor(t *testing.T) {
 	if len(apptest.Windows()) != 2 {
 		t.Fatal("duplicate editor")
 	}
+	if err := trustMgr.SetDecision(home, trust.Trusted); err != nil {
+		t.Fatal(err)
+	}
+	mygo.RunOnMain(func() { source.notify(runner.GlobalEvent{DirectoryTrustChanged: true}) })
+	awaitUI(t, "approval trust event", func() bool {
+		dirs := first.st.TrustedDirs.Peek()
+		return len(dirs) == 1 && dirs[0].Decision == trust.Trusted && first.st.DefaultModel.Peek() == "dirty"
+	})
+	if err := trustMgr.Forget(home); err != nil {
+		t.Fatal(err)
+	}
+	mygo.RunOnMain(func() { d.openSettings(home, "") })
+	awaitUI(t, "same project refresh", func() bool { return len(first.st.TrustedDirs.Peek()) == 0 && first.st.DefaultModel.Peek() == "dirty" })
+	mygo.RunOnMain(func() { focus(d.work) })
+	if err := trustMgr.SetDecision(home, trust.Trusted); err != nil {
+		t.Fatal(err)
+	}
+	mygo.RunOnMain(func() { focus(first.win) })
+	awaitUI(t, "focus refresh", func() bool { return len(first.st.TrustedDirs.Peek()) == 1 && first.st.DefaultModel.Peek() == "dirty" })
 	mygo.RunOnMain(func() {
 		e := &mygo.QuitEvent{}
 		d.beforeQuit(e)
