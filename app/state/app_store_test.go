@@ -921,3 +921,82 @@ func TestAppStoreOpenAndScrollToApprovalAcrossSessionsAndFailureIsolation(t *tes
 		return observedReq.SessionID == "sess-D" && observedReq.ApprovalID == "ap-9"
 	}, "sess-D scroll target survived stale sess-C failure")
 }
+
+func TestAppStorePendingApprovalOnActiveCancelsInFlightOpen(t *testing.T) {
+	openBEntered := make(chan struct{}, 1)
+	openBRelease := make(chan struct{})
+	snapA := &runner.SessionSnapshot{
+		SessionID: "sess-A",
+		Status:    runner.SessionStatus{SessionID: "sess-A", State: runner.StateAwaitingApproval},
+		Timeline: timeline.Snapshot{
+			Items: []timeline.Item{
+				{ID: "approval:ap-1", Kind: timeline.ItemApproval, Approval: &timeline.ApprovalItem{ApprovalID: "ap-1", Status: timeline.ApprovalPending}},
+				{ID: "approval:ap-2", Kind: timeline.ItemApproval, Approval: &timeline.ApprovalItem{ApprovalID: "ap-2", Status: timeline.ApprovalPending}},
+			},
+		},
+	}
+	snapB := &runner.SessionSnapshot{
+		SessionID: "sess-B",
+		Status:    runner.SessionStatus{SessionID: "sess-B", State: runner.StateIdle},
+	}
+	ar := &approvalOpenRunner{
+		subSnaps: map[string]*runner.SessionSnapshot{
+			"sess-A": snapA,
+			"sess-B": snapB,
+		},
+	}
+	ar.openFn = func(_ context.Context, sid string, _ runner.OpenOptions) (*runner.SessionSnapshot, error) {
+		if sid == "sess-B" {
+			openBEntered <- struct{}{}
+			<-openBRelease
+			return snapB, nil
+		}
+		return snapA, nil
+	}
+
+	app := NewAppStore(ar, &fakeSidebarProjects{}, config.NewCatalog(nil))
+	var observedReq ApprovalScrollRequest
+	tt := ui.NewTester(func() {
+		app.Bind(ui.Current())
+		ui.Watch(app.Chat.ScrollToApproval.Get, func(req, _ ApprovalScrollRequest) {
+			if req.Seq != 0 {
+				observedReq = req
+			}
+		})
+		ui.OnCleanup(app.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	// Start on sess-A (both active and displayed).
+	app.Chat.BindExisting(snapA)
+	tt.Frame()
+
+	// Begin slow open for sess-B, then click pending approval ap-2 on currently displayed sess-A.
+	app.Sidebar.OpenSession("sess-B")
+	<-openBEntered
+	app.Sidebar.OpenPendingApproval("sess-A", "ap-2")
+	tt.Frame()
+
+	// Release slow sess-B open: MUST NOT hijack sess-A.
+	close(openBRelease)
+	time.Sleep(40 * time.Millisecond)
+	tt.Frame()
+
+	if got := app.Chat.SessionID.Peek(); got != "sess-A" {
+		t.Fatalf("stale OpenSession(sess-B) hijacked sess-A, got %q", got)
+	}
+	if observedReq.SessionID != "sess-A" || observedReq.ApprovalID != "ap-2" {
+		t.Fatalf("expected scroll to sess-A ap-2, got %+v", observedReq)
+	}
+
+	// Simulate backend-committed but not-yet-flushed switch to sess-B (SessionID.Peek still "sess-A").
+	app.Chat.bufMu.Lock()
+	app.Chat.activeSessionID = "sess-B"
+	app.Chat.sessionGen++
+	app.Chat.bufMu.Unlock()
+
+	app.Sidebar.OpenPendingApproval("sess-A", "ap-1")
+	waitFor(t, tt, time.Second, func() bool {
+		return observedReq.SessionID == "sess-A" && observedReq.ApprovalID == "ap-1" && observedReq.FromSnapshot
+	}, "re-opened sess-A via snapshot when activeSessionID diverged from displayedSessionID")
+}

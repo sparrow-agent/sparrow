@@ -424,6 +424,29 @@ func (s *ChatState) OpenAndScrollToApproval(sessionID, approvalID string, opts r
 	s.openAndBind(sessionID, opts, true, approvalID)
 }
 
+// ScrollToApprovalOrOpen cancels any in-flight open atomically under bufMu and
+// scrolls immediately when sessionID is already both active and displayed;
+// otherwise it opens sessionID and scrolls after its snapshot commits.
+func (s *ChatState) ScrollToApprovalOrOpen(sessionID, approvalID string, opts runner.OpenOptions) {
+	if s == nil || s.disposed.Load() || sessionID == "" {
+		return
+	}
+	s.bufMu.Lock()
+	sameDisplayed := s.sessionGen == s.displayedGen &&
+		s.activeSessionID == s.displayedSessionID &&
+		s.displayedSessionID == sessionID
+	if sameDisplayed {
+		prevGen := s.openGen
+		s.openGen++
+		s.bufMu.Unlock()
+		s.clearPendingApprovalUpToGen(prevGen)
+		s.RequestScrollToApprovalID(sessionID, approvalID, false)
+		return
+	}
+	s.bufMu.Unlock()
+	s.OpenAndScrollToApproval(sessionID, approvalID, opts)
+}
+
 func (s *ChatState) openAndBind(sessionID string, opts runner.OpenOptions, wantScroll bool, scrollApprovalID string) {
 	if s.disposed.Load() || s.runner == nil {
 		return

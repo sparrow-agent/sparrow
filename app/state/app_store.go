@@ -148,11 +148,7 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 		OnOpenPendingApproval: func(id, approvalID string) {
 			goFn := func() {
 				app.ShowChat()
-				if app.Chat.SessionID.Peek() == id {
-					app.Chat.RequestScrollToApprovalID(id, approvalID, false)
-					return
-				}
-				app.Chat.OpenAndScrollToApproval(id, approvalID, runner.OpenOptions{})
+				app.Chat.ScrollToApprovalOrOpen(id, approvalID, runner.OpenOptions{})
 			}
 			if app.interceptSettingsLeave(goFn) {
 				return
