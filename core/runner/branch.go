@@ -363,7 +363,7 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 	ms.lastActiveAt = m.clock()
 	ms.lastError = ""
 	ms.preRunStamp = postStamp
-	ms.settledSeen = false
+	ms.beginResultLocked()
 	ms.runCancel = runCancel
 	ms.runDone = runDone
 

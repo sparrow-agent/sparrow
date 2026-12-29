@@ -12,11 +12,12 @@ import (
 )
 
 type workspace struct {
-	win      *mygo.Window
-	slot     int
-	ctx      *ui.Context
-	store    *state.AppStore
-	commands shell.Commands
+	afterMount []func(*workspace)
+	win        *mygo.Window
+	slot       int
+	ctx        *ui.Context
+	store      *state.AppStore
+	commands   shell.Commands
 }
 
 func (d *desktop) restore() {
@@ -71,6 +72,14 @@ func (d *desktop) newWork(cwd string) {
 			},
 			OnReady: func(cmd shell.Commands) {
 				w.commands = cmd
+				for _, fn := range w.afterMount {
+					w.ctx.Post(func() {
+						if !w.win.IsDestroyed() {
+							fn(w)
+						}
+					})
+				}
+				w.afterMount = nil
 				if d.work == w.win {
 					d.commands = cmd
 				}

@@ -559,6 +559,7 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 								ui.Text("当前会话工作目录").Style(theme.TypeLabel)
 								components.CopyButton("复制目录路径", func() string { return chat.Cwd.Peek() })
+								ui.Button("在 Finder 中显示").OnClick(func() { components.RevealDirectory(c, chat.Cwd.Peek()) })
 							})
 							ui.Text(func() string { return chat.Cwd.Get() }).Selectable().Style(theme.TypeMonoSmall, s.BreakAll(true))
 							ui.Text("已建会话的工作目录不可静默修改；如需切换目录，请从消息菜单分叉到新目录。").Style(theme.TypeCaption)

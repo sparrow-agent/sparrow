@@ -65,7 +65,7 @@ func renderExtensionsTab(st *state.SettingsState) {
 			})
 		})
 		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(460)).Children(func() {
-			markdown.View(detail.Body, nil)
+			markdown.View(detail.Body, &markdown.Options{OnLink: components.BlockLink})
 		})
 	})
 

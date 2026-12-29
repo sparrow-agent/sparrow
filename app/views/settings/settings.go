@@ -16,6 +16,7 @@ type VersionInfo struct{ Version, Commit, Date string }
 
 // Options configures host integrations for the Settings view.
 type Options struct {
+	System            *SystemControls
 	Resident          *ui.Signal[bool]
 	SetResident       func(bool)
 	OnBack            func()
@@ -276,6 +277,7 @@ func renderGeneralTab(st *state.SettingsState, opts Options) {
 		if opts.Resident != nil && opts.SetResident != nil {
 			ui.Switch(opts.Resident, "关闭最后一个工作窗后继续运行").Disabled(st.Saving.Get).OnChange(func() { opts.SetResident(opts.Resident.Peek()) })
 			ui.Text("可从 Dock 恢复窗口。关闭此选项后，关闭最后一个工作窗将请求退出。").Style(theme.TypeMeta)
+			opts.System.render(st)
 		}
 	})
 }
