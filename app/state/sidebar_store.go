@@ -75,7 +75,7 @@ type SidebarOptions struct {
 	OnNavigationStart         func()
 	OnNewDraft                func()
 	OnOpenSession             func(id string, opts runner.OpenOptions)
-	OnOpenPendingApproval     func(sessionID string)
+	OnOpenPendingApproval     func(sessionID, approvalID string)
 	OnSessionCreated          func(snap *runner.SessionSnapshot)
 	OnSessionDeleted          func(sessionID string)
 	OnGroupsLoaded            func(groups []projects.ProjectView)
@@ -455,15 +455,14 @@ func (s *SidebarState) OpenSession(id string) {
 	}
 }
 
-// OpenPendingApproval opens session id and requests scrolling to its pending
-// approval card.
-func (s *SidebarState) OpenPendingApproval(id string) {
+// OpenPendingApproval opens session id and requests scrolling to approvalID.
+func (s *SidebarState) OpenPendingApproval(id, approvalID string) {
 	if s.disposed.Load() || strings.TrimSpace(id) == "" {
 		return
 	}
 	s.nextNavGen()
 	if s.opts.OnOpenPendingApproval != nil {
-		s.opts.OnOpenPendingApproval(id)
+		s.opts.OnOpenPendingApproval(id, approvalID)
 		return
 	}
 	if s.opts.OnOpenSession != nil {

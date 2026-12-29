@@ -648,3 +648,85 @@ func TestSubmitDraftMigratesInFlightAttachmentDecodes(t *testing.T) {
 		})
 	}
 }
+
+func TestAppStoreStartNewDraftInvalidatesInFlightCreate(t *testing.T) {
+	createEntered := make(chan struct{}, 1)
+	createRelease := make(chan struct{})
+	fr := &draftFirstRunner{
+		interleavedConfigRunner: *newInterleavedConfigRunner(),
+		createFn: func(_ context.Context, opts runner.CreateOptions) (*runner.SessionSnapshot, error) {
+			createEntered <- struct{}{}
+			<-createRelease
+			return &runner.SessionSnapshot{
+				SessionID: "stale-created",
+				Cwd:       opts.Cwd,
+				Model:     opts.Model,
+				Status:    runner.SessionStatus{SessionID: "stale-created", State: runner.StateIdle},
+			}, nil
+		},
+	}
+	fp := &fakeSidebarProjects{
+		groups: []projects.ProjectView{{Cwd: "/work/recent", Name: "recent", Exists: true}},
+	}
+	models := []config.ModelEntry{{ID: "k3.2-flash", Provider: "kimi-coding"}}
+	app := NewAppStoreWithConfig(fr, fp, config.Config{Model: "k3.2-flash", Models: models}, config.NewCatalog(models))
+
+	tt := ui.NewTester(func() {
+		app.Bind(ui.Current())
+		ui.OnCleanup(app.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	waitFor(t, tt, time.Second, func() bool {
+		return app.Composer.DraftCwd.Peek() == "/work/recent"
+	}, "DraftCwd seeded")
+
+	// Trigger project-level session creation (blocked on channel).
+	app.Sidebar.NewSessionInCwd("/work/recent")
+	<-createEntered
+
+	// User switches to a new draft via Cmd+N and starts typing before create returns.
+	app.StartNewDraft()
+	app.Composer.Draft.Set("keep my new draft")
+
+	// Release stale create callback: MUST NOT hijack the draft screen or overwrite draft.
+	close(createRelease)
+	time.Sleep(40 * time.Millisecond)
+	tt.Frame()
+
+	if app.Chat.SessionID.Peek() != "" {
+		t.Fatalf("stale CreateSession must not hijack StartNewDraft, got SessionID=%q", app.Chat.SessionID.Peek())
+	}
+	if app.Composer.Draft.Peek() != "keep my new draft" {
+		t.Fatalf("expected new draft preserved, got %q", app.Composer.Draft.Peek())
+	}
+}
+
+func TestAppStorePendingApprovalTargetSpecificAndClearedOnCancel(t *testing.T) {
+	fr := &draftFirstRunner{interleavedConfigRunner: *newInterleavedConfigRunner()}
+	fp := &fakeSidebarProjects{}
+	models := []config.ModelEntry{{ID: "k3.2-flash", Provider: "kimi-coding"}}
+	app := NewAppStoreWithConfig(fr, fp, config.Config{Model: "k3.2-flash", Models: models}, config.NewCatalog(models))
+
+	tt := ui.NewTester(func() {
+		app.Bind(ui.Current())
+		ui.OnCleanup(app.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	app.Chat.RequestScrollToApprovalID("sess-B", "ap-2", true)
+	if _, ok := app.Chat.ConsumePendingApprovalTarget("sess-A"); ok {
+		t.Fatal("must not consume target meant for sess-B when opening sess-A")
+	}
+	req, ok := app.Chat.ConsumePendingApprovalTarget("sess-B")
+	if !ok || req.ApprovalID != "ap-2" {
+		t.Fatalf("expected target ap-2 for sess-B, got ok=%v req=%+v", ok, req)
+	}
+
+	// CancelPendingOpen clears deferred target.
+	app.Chat.RequestScrollToApprovalID("sess-C", "ap-3", true)
+	app.Chat.CancelPendingOpen()
+	if _, ok := app.Chat.ConsumePendingApprovalTarget("sess-C"); ok {
+		t.Fatal("expected deferred target cleared by CancelPendingOpen")
+	}
+}

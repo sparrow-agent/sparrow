@@ -525,3 +525,56 @@ func TestComposerBranchEditBannerAndCancel(t *testing.T) {
 		t.Fatalf("expected draft restored on cancel, got %q", cs.Draft.Peek())
 	}
 }
+
+func TestComposerImagePickerBoundToOriginatingSession(t *testing.T) {
+	fr := &stubRunner{}
+	chat := state.NewChatState(fr, state.ChatStateOptions{})
+	cs := state.NewComposerState(fr, chat, config.NewCatalog(nil))
+	defer cs.Dispose()
+	defer chat.Dispose()
+
+	imgPath := filepath.Join(t.TempDir(), "secret-a.png")
+	if err := os.WriteFile(imgPath, makePNGBytes(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pickerEntered := make(chan struct{}, 1)
+	pickerRelease := make(chan struct{})
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		ViewWithOptions(cs, chat, Options{
+			PickImages: func() ([]string, error) {
+				pickerEntered <- struct{}{}
+				<-pickerRelease
+				return []string{imgPath}, nil
+			},
+		})
+	}, 960, 320)
+	defer tt.Close()
+
+	// Start on Session A and open the native image picker.
+	chat.ApplySnapshot(&runner.SessionSnapshot{SessionID: "sess-A", Status: runner.SessionStatus{SessionID: "sess-A", State: runner.StateIdle}})
+	cs.OnSessionSwitching("", "sess-A")
+	tt.Frame()
+	if err := tt.Click("添加图片"); err != nil {
+		t.Fatalf("click add image: %v", err)
+	}
+	<-pickerEntered
+
+	// Switch to Session B while the picker is still open.
+	chat.ApplySnapshot(&runner.SessionSnapshot{SessionID: "sess-B", Status: runner.SessionStatus{SessionID: "sess-B", State: runner.StateIdle}})
+	cs.OnSessionSwitching("sess-A", "sess-B")
+	tt.Frame()
+
+	// Release picker returning secret-a.png -> MUST land on Session A, NOT Session B.
+	close(pickerRelease)
+	time.Sleep(80 * time.Millisecond)
+	tt.Frame()
+	if len(cs.Attachments.Peek()) != 0 {
+		t.Fatalf("Session A's picked image leaked into active Session B: %+v", cs.Attachments.Peek())
+	}
+
+	// Switch back to Session A -> secret-a.png is present there.
+	cs.OnSessionSwitching("sess-B", "sess-A")
+	waitFrame(t, tt, time.Second, func() bool { return len(cs.Attachments.Peek()) == 1 && cs.Attachments.Peek()[0].Name == "secret-a.png" }, "image attached to originating Session A")
+}

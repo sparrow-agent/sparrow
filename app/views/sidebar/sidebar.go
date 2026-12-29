@@ -37,6 +37,10 @@ type Options struct {
 	OnAfterNavigate func()
 	// ApplyTheme applies the chosen theme mode. When nil, theme.Apply is used.
 	ApplyTheme func(mode theme.Mode, modeSig *ui.Signal[theme.Mode])
+	// ExternalDialogs skips mounting Search/Pending/Delete/MissingCwd dialogs
+	// inside sidebar.View when the host shell mounts them once at root via
+	// RenderGlobalDialogs so they stay alive when the sidebar is collapsed.
+	ExternalDialogs bool
 	// Now overrides time.Now for deterministic relative-time rendering in tests.
 	Now func() time.Time
 }
@@ -115,94 +119,9 @@ func View(sidebar *state.SidebarState, getWin func() *mygo.Window, opts Options)
 		}()
 	}
 
-	// AlertDialog sets open=false before invoking OnClick, so track the latest
-	// non-nil DeleteTarget independently to avoid racing with the Watch reset.
-	deleteOpen := ui.NewSignal(false)
-	var lastDeleteTarget *session.Summary
-	deleteTitle := ui.NewSignal("")
-	deleteMsg := ui.NewSignal("")
-
-	ui.Watch(sidebar.DeleteTarget.Get, func(t, _ *session.Summary) {
-		if t != nil {
-			lastDeleteTarget = t
-			name := t.Title
-			if name == "" {
-				name = "新会话"
-			}
-			projName := sidebar.ProjectNameForSession(t.ID)
-			deleteTitle.Set(fmt.Sprintf("删除会话“%s”？", name))
-			if projName != "" {
-				deleteMsg.Set(fmt.Sprintf("项目：%s · 将删除磁盘上的会话记录，无法恢复。", projName))
-			} else {
-				deleteMsg.Set("将删除磁盘上的会话记录，无法恢复。")
-			}
-			deleteOpen.Set(true)
-			return
-		}
-		deleteOpen.Set(false)
-	})
-	ui.Watch(deleteOpen.Get, func(on, prev bool) {
-		if prev && !on && sidebar.DeleteTarget.Peek() != nil {
-			sidebar.DeleteTarget.Set(nil)
-		}
-	})
-
-	ui.AlertDialog(
-		deleteOpen,
-		deleteTitle,
-		deleteMsg,
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label:       "删除",
-			Destructive: true,
-			OnClick: func() {
-				target := lastDeleteTarget
-				lastDeleteTarget = nil
-				sidebar.ConfirmDelete(target)
-			},
-		},
-	)
-
-	// Missing cwd modal showing BOTH original missing path and actual fallback target.
-	ui.DialogFor(sidebar.MissingCwdModal, func(prompt *state.MissingCwdPrompt, panel ui.Element) {
-		panel.Style(s.Width(480), s.MaxWidth(540), s.Gap(14), s.Padding(20))
-		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Icon(theme.IconAlertCircle).Style(s.Width(18), s.Height(18), s.TextColor(theme.Colors.StatusWarning))
-			ui.Text("项目目录不存在").Style(theme.TypeTitle)
-		})
-		ui.Text("该会话记录的项目目录已不存在或被移动。").Style(theme.Body)
-
-		ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(4), s.Radius(theme.RadiusList), s.Background(theme.Colors.SurfaceGroup)).Children(func() {
-			ui.Text("原目录").Style(theme.TypeCaption)
-			ui.Text(prompt.OriginalCwd).Selectable().Style(theme.TypeMonoSmall, s.BreakAll(true))
-		})
-		if prompt.FallbackCwd != "" {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(4), s.Radius(theme.RadiusList), s.Background(theme.Colors.SurfaceGroup)).Children(func() {
-				ui.Text("继续打开将回退至").Style(theme.TypeCaption)
-				ui.Text(prompt.FallbackCwd).Selectable().Style(theme.TypeMonoSmall, s.BreakAll(true))
-			})
-		}
-
-		ui.Row().Style(s.Gap(8), s.Justify(s.End), s.Wrap(true), s.Width(s.Fill)).Children(func() {
-			components.ActionButton("取消", components.VariantSecondary, func() {
-				sidebar.MissingCwdModal.Set(nil)
-			})
-			components.ActionButton("选择其他目录分叉…", components.VariantSecondary, func() {
-				pickAndRun("选择分叉目标目录", func(dir string) {
-					sidebar.ForkMissingCwd(dir)
-				})
-			})
-			components.ActionButton("继续打开（Continue）", components.VariantPrimary, func() {
-				sidebar.ContinueMissingCwd()
-			})
-		})
-	})
-
-	// Search modal (⌘K).
-	renderSearchDialog(sidebar, opts.OnAfterNavigate)
-
-	// Global pending approvals modal.
-	renderPendingDialog(sidebar, nowFn, opts.OnAfterNavigate)
+	if !opts.ExternalDialogs {
+		RenderGlobalDialogs(sidebar, getWin, opts)
+	}
 
 	bar := c.TitleBar()
 	ui.Column().Style(
@@ -787,7 +706,7 @@ func renderPendingDialog(sidebar *state.SidebarState, nowFn func() time.Time, on
 								theme.FocusRingStyle,
 							).
 							OnClick(func() {
-								sidebar.OpenPendingApproval(it.SessionID)
+								sidebar.OpenPendingApproval(it.SessionID, it.ApprovalID)
 								sidebar.PendingOpen.Set(false)
 								if onAfterNav != nil {
 									onAfterNav()
@@ -819,6 +738,152 @@ func renderPendingDialog(sidebar *state.SidebarState, nowFn func() time.Time, on
 			})
 		})
 	})
+}
+
+// RenderGlobalDialogs mounts the Delete confirmation, MissingCwd recovery,
+// Search (⌘K), and global Pending Approvals dialogs once at a stable root
+// container so they remain reachable when the sidebar is collapsed or hidden.
+func RenderGlobalDialogs(sidebar *state.SidebarState, getWin func() *mygo.Window, opts Options) {
+	c := ui.Current()
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	pickDir := opts.PickDirectory
+	if pickDir == nil {
+		pickDir = func(title string) (string, error) {
+			var parent *mygo.Window
+			if getWin != nil {
+				parent = getWin()
+			}
+			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+				Parent:            parent,
+				Title:             title,
+				Directory:         true,
+				CreateDirectories: true,
+			})
+			if err != nil || len(paths) == 0 {
+				return "", err
+			}
+			return paths[0], nil
+		}
+	}
+
+	var picking atomic.Bool
+	var unmounted atomic.Bool
+	ui.OnCleanup(func() {
+		unmounted.Store(true)
+	})
+	pickAndRun := func(title string, onPicked func(dir string)) {
+		if !picking.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			defer picking.Store(false)
+			dir, err := pickDir(title)
+			if unmounted.Load() {
+				return
+			}
+			c.Post(func() {
+				if unmounted.Load() {
+					return
+				}
+				if err != nil {
+					msg := "选择目录失败：" + err.Error()
+					sidebar.ErrorMsg.Set(msg)
+					c.Toast(msg)
+					return
+				}
+				if dir == "" {
+					return
+				}
+				onPicked(dir)
+			})
+		}()
+	}
+
+	deleteOpen := ui.NewSignal(false)
+	var lastDeleteTarget *session.Summary
+	deleteTitle := ui.NewSignal("")
+	deleteMsg := ui.NewSignal("")
+
+	ui.Watch(sidebar.DeleteTarget.Get, func(t, _ *session.Summary) {
+		if t != nil {
+			lastDeleteTarget = t
+			name := t.Title
+			if name == "" {
+				name = "新会话"
+			}
+			projName := sidebar.ProjectNameForSession(t.ID)
+			deleteTitle.Set(fmt.Sprintf("删除会话“%s”？", name))
+			if projName != "" {
+				deleteMsg.Set(fmt.Sprintf("项目：%s · 将删除磁盘上的会话记录，无法恢复。", projName))
+			} else {
+				deleteMsg.Set("将删除磁盘上的会话记录，无法恢复。")
+			}
+			deleteOpen.Set(true)
+			return
+		}
+		deleteOpen.Set(false)
+	})
+	ui.Watch(deleteOpen.Get, func(on, prev bool) {
+		if prev && !on && sidebar.DeleteTarget.Peek() != nil {
+			sidebar.DeleteTarget.Set(nil)
+		}
+	})
+
+	ui.AlertDialog(
+		deleteOpen,
+		deleteTitle,
+		deleteMsg,
+		ui.AlertButton{Label: "取消"},
+		ui.AlertButton{
+			Label:       "删除",
+			Destructive: true,
+			OnClick: func() {
+				target := lastDeleteTarget
+				lastDeleteTarget = nil
+				sidebar.ConfirmDelete(target)
+			},
+		},
+	)
+
+	ui.DialogFor(sidebar.MissingCwdModal, func(prompt *state.MissingCwdPrompt, panel ui.Element) {
+		panel.Style(s.Width(480), s.MaxWidth(s.Percent(92)), s.Gap(14), s.Padding(20))
+		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Icon(theme.IconAlertCircle).Style(s.Width(18), s.Height(18), s.TextColor(theme.Colors.StatusWarning))
+			ui.Text("项目目录不存在").Style(theme.TypeTitle)
+		})
+		ui.Text("该会话记录的项目目录已不存在或被移动。").Style(theme.Body)
+
+		ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(4), s.Radius(theme.RadiusList), s.Background(theme.Colors.SurfaceGroup)).Children(func() {
+			ui.Text("原目录").Style(theme.TypeCaption)
+			ui.Text(prompt.OriginalCwd).Selectable().Style(theme.TypeMonoSmall, s.BreakAll(true))
+		})
+		if prompt.FallbackCwd != "" {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(4), s.Radius(theme.RadiusList), s.Background(theme.Colors.SurfaceGroup)).Children(func() {
+				ui.Text("继续打开将回退至").Style(theme.TypeCaption)
+				ui.Text(prompt.FallbackCwd).Selectable().Style(theme.TypeMonoSmall, s.BreakAll(true))
+			})
+		}
+
+		ui.Row().Style(s.Gap(8), s.Justify(s.End), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+			components.ActionButton("取消", components.VariantSecondary, func() {
+				sidebar.MissingCwdModal.Set(nil)
+			})
+			components.ActionButton("选择其他目录分叉…", components.VariantSecondary, func() {
+				pickAndRun("选择分叉目标目录", func(dir string) {
+					sidebar.ForkMissingCwd(dir)
+				})
+			})
+			components.ActionButton("继续打开（Continue）", components.VariantPrimary, func() {
+				sidebar.ContinueMissingCwd()
+			})
+		})
+	})
+
+	renderSearchDialog(sidebar, opts.OnAfterNavigate)
+	renderPendingDialog(sidebar, nowFn, opts.OnAfterNavigate)
 }
 
 func compactRelTime(t, now time.Time) string {

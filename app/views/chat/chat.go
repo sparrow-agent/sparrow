@@ -179,21 +179,53 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), opts Options, o
 	var list *ui.ListElement[*state.TimelineRow, string]
 	scrollAnchors := make(map[string]string)
 
-	scrollToFirstPendingApproval := func() {
+	scrollToApprovalTarget := func(req state.ApprovalScrollRequest) {
 		if list == nil || !list.Valid() {
+			return
+		}
+		targetSID := req.SessionID
+		if targetSID == "" {
+			targetSID = chat.SessionID.Peek()
+		}
+		if targetSID == "" || chat.SessionID.Peek() != targetSID {
 			return
 		}
 		items := chat.Items.Peek()
 		for i, r := range items {
-			if r.Kind == timeline.ItemApproval && r.Approval.Peek().Status == timeline.ApprovalPending {
-				idx := i
-				ui.AfterFrame(func() {
-					if list != nil && list.Valid() {
-						list.ScrollTo(idx, s.Center)
-					}
-				})
-				return
+			if r.Kind != timeline.ItemApproval {
+				continue
 			}
+			ap := r.Approval.Peek()
+			if ap.Status != timeline.ApprovalPending {
+				continue
+			}
+			if req.ApprovalID != "" && ap.ApprovalID != req.ApprovalID {
+				continue
+			}
+			idx := i
+			rowID := r.ID
+			wantApprovalID := ap.ApprovalID
+			ui.AfterFrame(func() {
+				if list == nil || !list.Valid() {
+					return
+				}
+				if chat.SessionID.Peek() != targetSID {
+					return
+				}
+				curItems := chat.Items.Peek()
+				if idx < 0 || idx >= len(curItems) || curItems[idx].ID != rowID {
+					return
+				}
+				curAP := curItems[idx].Approval.Peek()
+				if curAP.Status != timeline.ApprovalPending {
+					return
+				}
+				if wantApprovalID != "" && curAP.ApprovalID != wantApprovalID {
+					return
+				}
+				list.ScrollTo(idx, s.Center)
+			})
+			return
 		}
 	}
 
@@ -214,19 +246,19 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), opts Options, o
 		chat.RegisterBeforeSnapshot(nil)
 	})
 
-	// Jump to pending approval when requested directly or after a deferred session open.
-	ui.Watch(chat.ScrollToApproval.Get, func(seq, _ uint64) {
-		if seq == 0 {
+	// Jump to specific pending approval when requested directly or after a deferred session open.
+	ui.Watch(chat.ScrollToApproval.Get, func(req, _ state.ApprovalScrollRequest) {
+		if req.Seq == 0 {
 			return
 		}
-		chat.ConsumePendingScrollApproval()
-		scrollToFirstPendingApproval()
+		scrollToApprovalTarget(req)
 	})
 	ui.Watch(func() string {
 		return chat.SessionID.Get() + ":" + chat.CurrentLeafID.Get()
 	}, func(nextKey, _ string) {
-		if chat.ConsumePendingScrollApproval() {
-			scrollToFirstPendingApproval()
+		curSID := chat.SessionID.Peek()
+		if req, ok := chat.ConsumePendingApprovalTarget(curSID); ok {
+			scrollToApprovalTarget(req)
 			return
 		}
 		if anchorID, ok := scrollAnchors[nextKey]; ok && anchorID != "" {
@@ -235,7 +267,7 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), opts Options, o
 				if r.ID == anchorID {
 					idx := i
 					ui.AfterFrame(func() {
-						if list != nil && list.Valid() {
+						if list != nil && list.Valid() && chat.SessionID.Peek() == curSID {
 							list.ScrollTo(idx, s.Start)
 						}
 					})

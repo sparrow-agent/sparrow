@@ -49,8 +49,10 @@ func View(st *state.SettingsState, opts Options) {
 
 	pendingNavAction := ui.NewSignal("") // "" | "back" | "refresh"
 	unsavedOpen := ui.NewSignal(false)
-	ui.Watch(pendingNavAction.Get, func(act, _ string) {
-		unsavedOpen.Set(act != "")
+	ui.Watch(func() bool {
+		return pendingNavAction.Get() != "" || st.PendingLeave.Get()
+	}, func(on, _ bool) {
+		unsavedOpen.Set(on)
 	})
 
 	runNavAction := func(act string) {
@@ -72,7 +74,7 @@ func View(st *state.SettingsState, opts Options) {
 		runNavAction(act)
 	}
 
-	// Unsaved defaults guard dialog
+	// Unsaved defaults guard dialog (handles both in-page Back/Refresh and external exits)
 	ui.Dialog(unsavedOpen, func(panel ui.Element) {
 		panel.Style(s.Width(440), s.MaxWidth(s.Percent(92)), s.Padding(22), s.Gap(14))
 		ui.Text("有尚未保存的默认配置更改").Style(theme.TypeTitle)
@@ -80,18 +82,41 @@ func View(st *state.SettingsState, opts Options) {
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8), s.Wrap(true)).Children(func() {
 			components.ActionButton("取消", components.VariantSecondary, func() {
 				pendingNavAction.Set("")
+				st.ClearLeaveAction()
 			})
 			components.ActionButton("放弃更改", components.VariantDanger, func() {
 				act := pendingNavAction.Peek()
+				extFn := st.TakeLeaveAction()
 				st.DiscardDefaults()
 				pendingNavAction.Set("")
+				if extFn != nil {
+					extFn()
+					return
+				}
 				runNavAction(act)
 			})
 			components.ActionButton("保存更改", components.VariantPrimary, func() {
 				act := pendingNavAction.Peek()
-				st.SaveDefaults()
-				pendingNavAction.Set("")
-				runNavAction(act)
+				if st.Saving.Peek() {
+					return
+				}
+				st.SaveDefaultsWithDone(func(ok bool) {
+					if !ok {
+						pendingNavAction.Set("")
+						st.ClearLeaveAction()
+						return
+					}
+					extFn := st.TakeLeaveAction()
+					if extFn != nil {
+						pendingNavAction.Set("")
+						extFn()
+						return
+					}
+					if pendingNavAction.Peek() == act {
+						pendingNavAction.Set("")
+						runNavAction(act)
+					}
+				})
 			})
 		})
 	})

@@ -282,6 +282,11 @@ func viewWithOptions(
 		}
 		sidebarOpts.OnToggleSidebar = toggleSidebar
 		sidebarOpts.OnAfterNavigate = closeOverlay
+		sidebarOpts.ExternalDialogs = true
+
+		// Mount global search, pending approvals, delete, and missing-cwd dialogs
+		// once at the stable shell root so they stay alive when sidebar is hidden.
+		sidebar.RenderGlobalDialogs(appStore.Sidebar, getWin, sidebarOpts)
 
 		ui.Dialog(diagOpen, func(panel ui.Element) {
 			panel.Style(s.Width(640), s.MaxWidth(760), s.Gap(12))

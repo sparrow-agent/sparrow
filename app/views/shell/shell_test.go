@@ -280,6 +280,17 @@ func TestShellResponsiveInspectorAndNarrowOverlays(t *testing.T) {
 	// Resize to 800×600 (sidebar auto-collapses: 800 - 256 = 544 < 648).
 	tt.Resize(800, 600)
 	tt.Frame()
+	// Global search modal (Cmd+K) MUST work even when sidebar is hidden/unmounted.
+	tt.Key(ui.Cmd, ui.KeyK)
+	tt.Frame()
+	if !tt.HasText("范围：项目名、目录路径、会话标题、服务商、模型与标识（不含消息正文）") {
+		t.Fatalf("expected root-mounted search modal reachable at 800×600 with hidden sidebar, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("关闭搜索"); err != nil {
+		t.Fatalf("close search modal at 800×600: %v", err)
+	}
+	tt.Frame()
+
 	if err := tt.Click("显示侧栏"); err != nil {
 		t.Fatalf("open sidebar overlay at 800x600: %v", err)
 	}

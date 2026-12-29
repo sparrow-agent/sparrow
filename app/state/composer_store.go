@@ -1152,17 +1152,59 @@ func (s *ComposerState) AddImageBytes(name, mimeType string, raw []byte) {
 	}()
 }
 
+// ImageTarget identifies the originating session or cold-launch draft slot
+// captured when an asynchronous image picker starts.
+type ImageTarget struct {
+	target decodeTarget
+}
+
+// CaptureTarget returns the active session/draft target synchronously on the UI thread.
+func (s *ComposerState) CaptureTarget() ImageTarget {
+	return ImageTarget{target: s.currentDecodeTarget()}
+}
+
+// CaptureDraftEpoch returns the current cold-launch draft epoch on the UI thread.
+func (s *ComposerState) CaptureDraftEpoch() uint64 {
+	return s.coldDraftEpoch
+}
+
+// SetDraftCwdIfEpoch updates DraftCwd only when the composer is still on the
+// same cold-launch draft epoch that opened the directory picker.
+func (s *ComposerState) SetDraftCwdIfEpoch(epoch uint64, cwd string) bool {
+	if s.currentSessionID != "" || s.coldDraftEpoch != epoch {
+		return false
+	}
+	s.SetDraftCwd(cwd)
+	return true
+}
+
 // AddFiles validates dropped file paths, reserves slots synchronously on the UI
 // thread, reads image bytes off the UI thread, checks dimensions/pixels, and
 // decodes bounded thumbnails.
 func (s *ComposerState) AddFiles(paths []string) {
+	s.AddFilesToTarget(s.CaptureTarget(), paths)
+}
+
+// AddFilesToTarget attaches image paths to the exact session/draft target that
+// initiated the file picker, even if the user switched sessions while waiting.
+func (s *ComposerState) AddFilesToTarget(imgTarget ImageTarget, paths []string) {
 	if s.disposed.Load() || len(paths) == 0 {
 		return
 	}
-	target := s.currentDecodeTarget()
-	remaining := MaxImageAttachments - len(s.Attachments.Peek()) - s.reservedSlotsBySession[target.sessionID]
+	target := imgTarget.target
+	resolvedSID := s.resolveTarget(target)
+	if resolvedSID != "" && s.deletedSessions[resolvedSID] {
+		return
+	}
+	var curCount int
+	if resolvedSID == s.currentSessionID {
+		curCount = len(s.Attachments.Peek())
+	} else {
+		curCount = len(s.attachmentsBySession[resolvedSID])
+	}
+	remaining := MaxImageAttachments - curCount - s.reservedSlotsBySession[target.sessionID]
 	if remaining <= 0 {
-		s.ErrorMsg.Set(fmt.Sprintf("最多支持 %d 张图片附件", MaxImageAttachments))
+		s.setTargetErrorUI(resolvedSID, fmt.Sprintf("最多支持 %d 张图片附件", MaxImageAttachments))
 		return
 	}
 
@@ -1181,14 +1223,14 @@ func (s *ComposerState) AddFiles(paths []string) {
 			continue
 		}
 		if len(validPaths) >= remaining {
-			s.ErrorMsg.Set(fmt.Sprintf("最多支持 %d 张图片附件，多余文件已忽略", MaxImageAttachments))
+			s.setTargetErrorUI(resolvedSID, fmt.Sprintf("最多支持 %d 张图片附件，多余文件已忽略", MaxImageAttachments))
 			break
 		}
 		validPaths = append(validPaths, pendingFile{path: p, mime: mime, name: filepath.Base(p)})
 	}
 
 	if len(rejected) > 0 {
-		s.ErrorMsg.Set("不支持的文件格式：" + strings.Join(rejected, ", ") + "（仅支持 PNG/JPG/GIF）")
+		s.setTargetErrorUI(resolvedSID, "不支持的文件格式："+strings.Join(rejected, ", ")+"（仅支持 PNG/JPG/GIF）")
 	}
 	if len(validPaths) == 0 {
 		return
@@ -1251,12 +1293,15 @@ func (s *ComposerState) releaseSlot(target decodeTarget) {
 	})
 }
 
+func (s *ComposerState) setTargetErrorUI(targetSID, msg string) {
+	if s.currentSessionID == targetSID {
+		s.ErrorMsg.Set(msg)
+	}
+}
+
 func (s *ComposerState) setTargetError(target decodeTarget, msg string) {
 	s.postUI(func() {
-		targetSID := s.resolveTarget(target)
-		if s.currentSessionID == targetSID {
-			s.ErrorMsg.Set(msg)
-		}
+		s.setTargetErrorUI(s.resolveTarget(target), msg)
 	})
 }
 

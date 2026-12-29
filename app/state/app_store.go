@@ -129,17 +129,29 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 		},
 		OnNewDraft: app.StartNewDraft,
 		OnOpenSession: func(id string, opts runner.OpenOptions) {
-			app.ShowChat()
-			app.Chat.OpenAndBind(id, opts)
-		},
-		OnOpenPendingApproval: func(id string) {
-			app.ShowChat()
-			if app.Chat.SessionID.Peek() == id {
-				app.Chat.RequestScrollToApproval()
+			goFn := func() {
+				app.ShowChat()
+				app.Chat.OpenAndBind(id, opts)
+			}
+			if app.interceptSettingsLeave(goFn) {
 				return
 			}
-			app.Chat.DeferScrollToApproval()
-			app.Chat.OpenAndBind(id, runner.OpenOptions{})
+			goFn()
+		},
+		OnOpenPendingApproval: func(id, approvalID string) {
+			goFn := func() {
+				app.ShowChat()
+				if app.Chat.SessionID.Peek() == id {
+					app.Chat.RequestScrollToApprovalID(id, approvalID, false)
+					return
+				}
+				app.Chat.RequestScrollToApprovalID(id, approvalID, true)
+				app.Chat.OpenAndBind(id, runner.OpenOptions{})
+			}
+			if app.interceptSettingsLeave(goFn) {
+				return
+			}
+			goFn()
 		},
 		OnSessionCreated: func(snap *runner.SessionSnapshot) {
 			app.ShowChat()
@@ -254,24 +266,40 @@ func (a *AppStore) ShowChat() {
 	a.ActivePane.Set("chat")
 }
 
-// StartNewDraft switches to the cold-launch New Session draft view, preserving
-// the current session's working directory (when available) as the draft target.
+func (a *AppStore) interceptSettingsLeave(fn func()) bool {
+	if a.ActivePane.Peek() != "settings" || a.Settings == nil {
+		return false
+	}
+	return a.Settings.RequestLeave(fn)
+}
+
+// StartNewDraft switches to the cold-launch New Session draft view, invalidating
+// any in-flight Create/Open/Fork navigation so stale callbacks cannot hijack the
+// new draft, while preserving the current session's working directory as target.
 func (a *AppStore) StartNewDraft() {
 	if a.disposed.Load() {
 		return
 	}
-	prevID := a.prevSessionID
-	if curCwd := a.Chat.Cwd.Peek(); curCwd != "" {
-		a.Composer.SetDraftCwd(curCwd)
+	goFn := func() {
+		// Advance Sidebar.navGen AND cancel pending ChatState.OpenAndBind atomically.
+		a.Sidebar.NextNavigation()
+		prevID := a.prevSessionID
+		if curCwd := a.Chat.Cwd.Peek(); curCwd != "" {
+			a.Composer.SetDraftCwd(curCwd)
+		}
+		a.prevSessionID = ""
+		a.Chat.EnterNewDraft()
+		a.Sidebar.ActiveSessionID.Set("")
+		if prevID != "" {
+			a.Composer.OnSessionSwitching(prevID, "")
+		}
+		a.ShowChat()
+		a.Composer.FocusInput()
 	}
-	a.prevSessionID = ""
-	a.Chat.EnterNewDraft()
-	a.Sidebar.ActiveSessionID.Set("")
-	if prevID != "" {
-		a.Composer.OnSessionSwitching(prevID, "")
+	if a.interceptSettingsLeave(goFn) {
+		return
 	}
-	a.ShowChat()
-	a.Composer.FocusInput()
+	goFn()
 }
 
 // Bind attaches the UI context to all sub-stores.

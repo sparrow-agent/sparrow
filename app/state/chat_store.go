@@ -194,12 +194,14 @@ type ChatState struct {
 	BranchSwitching  *ui.Signal[bool]
 	EditingBranch    *ui.Signal[*BranchEditTarget]
 	EditWithSummary  *ui.Signal[bool]
-	ScrollToApproval *ui.Signal[uint64]
+	ScrollToApproval *ui.Signal[ApprovalScrollRequest]
 
-	runner                ChatRunner
-	opts                  ChatStateOptions
-	afterFunc             func(time.Duration, func()) flushTimer
-	pendingScrollApproval atomic.Bool
+	runner            ChatRunner
+	opts              ChatStateOptions
+	afterFunc         func(time.Duration, func()) flushTimer
+	approvalScrollMu  sync.Mutex
+	approvalScrollSeq uint64
+	pendingApproval   *ApprovalScrollRequest
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -272,7 +274,7 @@ func NewChatState(r ChatRunner, opts ChatStateOptions) *ChatState {
 		BranchSwitching:  ui.NewSignal(false),
 		EditingBranch:    ui.NewSignal[*BranchEditTarget](nil),
 		EditWithSummary:  ui.NewSignal(false),
-		ScrollToApproval: ui.NewSignal[uint64](0),
+		ScrollToApproval: ui.NewSignal(ApprovalScrollRequest{}),
 		runner:           r,
 		opts:             opts,
 		afterFunc:        func(d time.Duration, fn func()) flushTimer { return time.AfterFunc(d, fn) },
@@ -345,6 +347,7 @@ func (s *ChatState) CancelPendingOpen() {
 	if s == nil || s.disposed.Load() {
 		return
 	}
+	s.ClearPendingApprovalTarget()
 	s.bufMu.Lock()
 	s.openGen++
 	s.bufMu.Unlock()
@@ -382,6 +385,7 @@ func (s *ChatState) EnterNewDraft() {
 	}
 	s.pinMu.Unlock()
 
+	s.ClearPendingApprovalTarget()
 	s.submittingEdit = false
 	clear(s.rowIndex)
 	s.SessionID.Set("")
@@ -420,6 +424,7 @@ func (s *ChatState) OpenAndBind(sessionID string, opts runner.OpenOptions) {
 			if s.isOpenStale(myOpenGen) {
 				return
 			}
+			s.ClearPendingApprovalTarget()
 			var missingErr *session.MissingCwdError
 			if errors.As(err, &missingErr) {
 				s.postOpenUI(myOpenGen, func() {
@@ -651,20 +656,65 @@ func (s *ChatState) ReloadCurrent() {
 	}()
 }
 
+// ApprovalScrollRequest targets a specific pending approval card (or the first
+// pending card in the active session when ApprovalID is empty), bound to a
+// monotonic sequence and navigation generation.
+type ApprovalScrollRequest struct {
+	Seq        uint64
+	SessionID  string
+	ApprovalID string
+	OpenGen    uint64
+}
+
 // RequestScrollToApproval asks the chat view to scroll to the first pending
-// approval card. If the target session is still opening, the scroll request
-// is deferred until the session snapshot commits.
+// approval card in the currently displayed session.
 func (s *ChatState) RequestScrollToApproval() {
 	if s == nil || s.disposed.Load() {
 		return
 	}
-	if s.hasPendingApprovalRowPeek() {
-		s.pendingScrollApproval.Store(false)
-		s.ScrollToApproval.Update(func(n uint64) uint64 { return n + 1 })
+	sid := s.SessionID.Peek()
+	s.approvalScrollMu.Lock()
+	s.approvalScrollSeq++
+	seq := s.approvalScrollSeq
+	s.pendingApproval = nil
+	s.approvalScrollMu.Unlock()
+	s.bufMu.Lock()
+	gen := s.openGen
+	s.bufMu.Unlock()
+	s.ScrollToApproval.Set(ApprovalScrollRequest{
+		Seq:       seq,
+		SessionID: sid,
+		OpenGen:   gen,
+	})
+}
+
+// RequestScrollToApprovalID targets a specific approvalID in sessionID.
+// When deferToSnapshot is true, scrolling waits until sessionID's snapshot commits.
+func (s *ChatState) RequestScrollToApprovalID(sessionID, approvalID string, deferToSnapshot bool) {
+	if s == nil || s.disposed.Load() || sessionID == "" {
 		return
 	}
-	s.pendingScrollApproval.Store(true)
-	s.ScrollToApproval.Update(func(n uint64) uint64 { return n + 1 })
+	s.bufMu.Lock()
+	gen := s.openGen
+	s.bufMu.Unlock()
+	s.approvalScrollMu.Lock()
+	s.approvalScrollSeq++
+	seq := s.approvalScrollSeq
+	req := ApprovalScrollRequest{
+		Seq:        seq,
+		SessionID:  sessionID,
+		ApprovalID: approvalID,
+		OpenGen:    gen,
+	}
+	if deferToSnapshot {
+		cp := req
+		s.pendingApproval = &cp
+		s.approvalScrollMu.Unlock()
+		return
+	}
+	s.pendingApproval = nil
+	s.approvalScrollMu.Unlock()
+	s.ScrollToApproval.Set(req)
 }
 
 // DeferScrollToApproval marks that the next committed session snapshot should
@@ -673,7 +723,26 @@ func (s *ChatState) DeferScrollToApproval() {
 	if s == nil || s.disposed.Load() {
 		return
 	}
-	s.pendingScrollApproval.Store(true)
+	s.bufMu.Lock()
+	gen := s.openGen
+	s.bufMu.Unlock()
+	s.approvalScrollMu.Lock()
+	s.approvalScrollSeq++
+	s.pendingApproval = &ApprovalScrollRequest{
+		Seq:     s.approvalScrollSeq,
+		OpenGen: gen,
+	}
+	s.approvalScrollMu.Unlock()
+}
+
+// ClearPendingApprovalTarget discards any deferred scroll-to-approval target.
+func (s *ChatState) ClearPendingApprovalTarget() {
+	if s == nil {
+		return
+	}
+	s.approvalScrollMu.Lock()
+	s.pendingApproval = nil
+	s.approvalScrollMu.Unlock()
 }
 
 // RegisterBeforeSnapshot installs a UI-thread hook called right before a new
@@ -685,22 +754,30 @@ func (s *ChatState) RegisterBeforeSnapshot(fn func(prevSessionID, prevLeafID str
 	s.beforeSnapFn = fn
 }
 
-// ConsumePendingScrollApproval reports whether a deferred jump-to-approval
-// request is waiting and clears it when satisfied.
-func (s *ChatState) ConsumePendingScrollApproval() bool {
-	if s == nil {
-		return false
+// ConsumePendingApprovalTarget returns and clears a deferred approval scroll
+// request only when it matches sessionID (or has empty SessionID).
+func (s *ChatState) ConsumePendingApprovalTarget(sessionID string) (ApprovalScrollRequest, bool) {
+	if s == nil || sessionID == "" {
+		return ApprovalScrollRequest{}, false
 	}
-	return s.pendingScrollApproval.CompareAndSwap(true, false)
+	s.approvalScrollMu.Lock()
+	defer s.approvalScrollMu.Unlock()
+	if s.pendingApproval == nil {
+		return ApprovalScrollRequest{}, false
+	}
+	if s.pendingApproval.SessionID != "" && s.pendingApproval.SessionID != sessionID {
+		return ApprovalScrollRequest{}, false
+	}
+	req := *s.pendingApproval
+	s.pendingApproval = nil
+	return req, true
 }
 
-func (s *ChatState) hasPendingApprovalRowPeek() bool {
-	for _, r := range s.Items.Peek() {
-		if r.Kind == timeline.ItemApproval && r.Approval.Peek().Status == timeline.ApprovalPending {
-			return true
-		}
-	}
-	return false
+// ConsumePendingScrollApproval reports whether a deferred jump-to-approval
+// request is waiting for the current session and clears it when satisfied.
+func (s *ChatState) ConsumePendingScrollApproval() bool {
+	_, ok := s.ConsumePendingApprovalTarget(s.SessionID.Peek())
+	return ok
 }
 
 // ResolveApproval disables the approval buttons immediately on the UI thread
@@ -1235,6 +1312,7 @@ func (s *ChatState) clearSessionUI() {
 	s.CurrentLeafID.Set("")
 	s.Tree.Set(timeline.TreeSnapshot{})
 	s.BranchSwitching.Set(false)
+	s.ClearPendingApprovalTarget()
 	s.submittingEdit = false
 	if s.EditingBranch.Peek() != nil {
 		s.EditingBranch.Set(nil)
@@ -1283,6 +1361,7 @@ func (s *ChatState) applySnapshotUI(gen uint64, snap *runner.SessionSnapshot) {
 	if !isSameSession {
 		// Clear EditingBranch silently so OnSessionSynced -> Composer.OnSessionSwitching
 		// can preserve the previous session's stashed original draft and attachments.
+		s.ClearPendingApprovalTarget()
 		s.submittingEdit = false
 		s.EditingBranch.Set(nil)
 	} else if s.EditingBranch.Peek() != nil && !s.submittingEdit {

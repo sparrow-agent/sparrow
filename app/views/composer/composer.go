@@ -62,6 +62,7 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 		if opts.PickDirectory == nil || !pickingDir.CompareAndSwap(false, true) {
 			return
 		}
+		draftEpoch := composer.CaptureDraftEpoch()
 		go func() {
 			defer pickingDir.Store(false)
 			dir, err := opts.PickDirectory("选择项目目录")
@@ -79,7 +80,7 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 					return
 				}
 				if dir != "" {
-					composer.SetDraftCwd(dir)
+					composer.SetDraftCwdIfEpoch(draftEpoch, dir)
 				}
 			})
 		}()
@@ -89,6 +90,7 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 		if opts.PickImages == nil || !pickingImg.CompareAndSwap(false, true) {
 			return
 		}
+		imgTarget := composer.CaptureTarget()
 		go func() {
 			defer pickingImg.Store(false)
 			paths, err := opts.PickImages()
@@ -106,7 +108,7 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 					return
 				}
 				if len(paths) > 0 {
-					composer.AddFiles(paths)
+					composer.AddFilesToTarget(imgTarget, paths)
 				}
 			})
 		}()
