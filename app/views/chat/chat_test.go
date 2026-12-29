@@ -205,7 +205,7 @@ func TestChatViewStreamingDoesNotRebuildRow(t *testing.T) {
 	var mountedRow *state.TimelineRow
 
 	tt := ui.NewTester(func() {
-		viewWithOptions(cs, nil, NewMarkdownOptions(), nil, false, func(r *state.TimelineRow) {
+		viewWithOptions(cs, nil, Options{MarkdownOptions: NewMarkdownOptions()}, func(r *state.TimelineRow) {
 			if r.ID == "a1" {
 				mounts.Add(1)
 				mountedRow = r
@@ -526,20 +526,34 @@ func TestChatViewApprovalCardDoubleClickAndTerminalStates(t *testing.T) {
 		Patch:     &timeline.Patch{Op: timeline.OpAppend, Item: &apItem},
 	})
 	waitFrame(t, tt, time.Second, func() bool {
-		return tt.HasText("本次允许") && tt.HasText("本会话允许") && tt.HasText("信任该目录") && tt.HasText("拒绝")
-	}, "4 approval buttons visible")
+		return tt.HasText("仅允许本次") && tt.HasText("更多允许范围") && tt.HasText("拒绝") && tt.HasText("允许执行这条命令吗？")
+	}, "redesigned approval buttons visible")
 
-	if err := tt.Click("信任该目录"); err != nil {
-		t.Fatalf("click trust directory: %v", err)
+	// Open "更多允许范围" popover -> click "信任此目录…" -> opens secondary confirm modal.
+	if err := tt.Click("更多允许范围"); err != nil {
+		t.Fatalf("open scope popover: %v", err)
+	}
+	waitFrame(t, tt, time.Second, func() bool {
+		return tt.HasText("允许本会话") && tt.HasText("信任此目录…")
+	}, "scope popover items visible")
+	if err := tt.Click("信任此目录…"); err != nil {
+		t.Fatalf("click trust directory option: %v", err)
+	}
+	waitFrame(t, tt, time.Second, func() bool {
+		return tt.HasText("信任此项目目录？") && tt.HasText("确认信任此目录") && tt.HasText("取消")
+	}, "trust confirmation dialog visible")
+
+	if err := tt.Click("确认信任此目录"); err != nil {
+		t.Fatalf("click confirm trust directory: %v", err)
 	}
 	tt.Frame()
 	if !cs.Items.Peek()[0].Approval.Peek().Submitting {
-		t.Fatal("expected Submitting=true immediately after click")
+		t.Fatal("expected Submitting=true immediately after confirm")
 	}
 
 	// Second click while in-flight must NOT call ResolveApproval again.
-	_ = tt.Click("信任该目录")
-	_ = tt.Click("本次允许")
+	_ = tt.Click("确认信任此目录")
+	_ = tt.Click("仅允许本次")
 	select {
 	case <-enteredCh:
 	case <-time.After(time.Second):
@@ -549,8 +563,8 @@ func TestChatViewApprovalCardDoubleClickAndTerminalStates(t *testing.T) {
 	close(blockCh)
 
 	waitFrame(t, tt, time.Second, func() bool {
-		return !cs.Items.Peek()[0].Approval.Peek().Submitting
-	}, "Submitting reset on error")
+		return !cs.Items.Peek()[0].Approval.Peek().Submitting && tt.HasText("审批提交失败")
+	}, "Submitting reset with inline error on failure")
 
 	if got := fr.resolveCount(); got != 1 {
 		t.Fatalf("expected exactly 1 ResolveApproval call, got %d", got)
@@ -759,8 +773,8 @@ func TestMarkdownOnLinkAndImagePreviewAndThemeSwitch(t *testing.T) {
 		return len(imgs) == 1 && imgs[0].Decoded && !imgs[0].Failed
 	}, "user image decoded")
 
-	if !tt.HasText("Steer") {
-		t.Fatal("expected Steer badge on queued user bubble")
+	if !tt.HasText("插队引导") {
+		t.Fatal("expected 插队引导 badge on queued user bubble")
 	}
 	if err := tt.Click("预览图片"); err != nil {
 		t.Fatalf("open image preview dialog: %v", err)

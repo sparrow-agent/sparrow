@@ -97,6 +97,16 @@ func TestSettingsViewFourTabsSecretWipeAndTrustBanner(t *testing.T) {
 	}
 	draft.Name.Set("test_cred")
 	draft.SecretInput.Set("sk-top-secret-abc")
+	// Switching credential input mode wipes SecretInput BEFORE unmasking.
+	if err := tt.Click("密钥原文"); err == nil {
+		tt.Frame()
+		_ = tt.Click("环境变量 (env:)")
+		tt.Frame()
+		if got := draft.SecretInput.Peek(); got != "" {
+			t.Fatalf("expected SecretInput wiped on mode switch, got %q", got)
+		}
+	}
+	draft.SecretInput.Set("sk-top-secret-abc")
 	if err := tt.Click("取消"); err != nil {
 		t.Fatalf("click cancel credential modal: %v", err)
 	}
@@ -104,6 +114,15 @@ func TestSettingsViewFourTabsSecretWipeAndTrustBanner(t *testing.T) {
 	if got := draft.SecretInput.Peek(); got != "" {
 		t.Fatalf("expected SecretInput wiped after cancel, got %q", got)
 	}
+
+	// PendingBindRetry surfaces dedicated retry-binding banner.
+	st.PendingBindRetry.Set(&state.CredentialBindRetry{Provider: "anthropic", CredName: "my_key"})
+	tt.Frame()
+	if !tt.HasText("重试绑定") {
+		t.Fatalf("expected PendingBindRetry banner with 重试绑定 button, texts=%v", tt.Texts())
+	}
+	st.PendingBindRetry.Set(nil)
+	tt.Frame()
 
 	// Switch to Extensions tab: untrusted project shows skip banner.
 	if err := tt.Click("扩展"); err != nil {
@@ -113,7 +132,7 @@ func TestSettingsViewFourTabsSecretWipeAndTrustBanner(t *testing.T) {
 		return tt.HasText("当前项目目录尚未信任")
 	}, "trust skipped banner visible")
 
-	// Trust project via Trust tab -> banner clears.
+	// Trust project via Trust tab: picking directory opens policy confirmation dialog first.
 	if err := tt.Click("目录信任"); err != nil {
 		t.Fatalf("click trust tab: %v", err)
 	}
@@ -122,8 +141,26 @@ func TestSettingsViewFourTabsSecretWipeAndTrustBanner(t *testing.T) {
 		t.Fatalf("click add trusted dir: %v", err)
 	}
 	waitUntil(t, tt, time.Second, func() bool {
+		return tt.HasText("配置目录信任策略") && tt.HasText("确认保存策略") && tt.HasText(projDir)
+	}, "trust add confirmation dialog visible")
+	if err := tt.Click("确认保存策略"); err != nil {
+		t.Fatalf("confirm trust policy: %v", err)
+	}
+	waitUntil(t, tt, time.Second, func() bool {
 		return !st.Extensions.Peek().ProjectTrustSkipped && tt.HasText(projDir)
 	}, "project dir added as trusted")
+
+	// Revoking trusted directory triggers post-revocation instance-lifetime notice.
+	st.ForgetDirectoryTrust(projDir)
+	waitUntil(t, tt, time.Second, func() bool {
+		return tt.HasText("已授予的会话权限可能仍然有效")
+	}, "trust revoked restart notice visible")
+
+	// Re-trust before checking extensions banner cleared.
+	st.SetDirectoryTrust(projDir, trust.Trusted)
+	waitUntil(t, tt, time.Second, func() bool {
+		return !st.Extensions.Peek().ProjectTrustSkipped
+	}, "project dir re-trusted")
 
 	if err := tt.Click("扩展"); err != nil {
 		t.Fatalf("re-open extensions tab: %v", err)
@@ -133,18 +170,37 @@ func TestSettingsViewFourTabsSecretWipeAndTrustBanner(t *testing.T) {
 		t.Fatalf("expected trust skipped banner cleared after trusting")
 	}
 
+	// Responsive check: resize < 760pt switches to top tabs; resize back restores 192pt rail.
+	tt.Resize(680, 720)
+	tt.Frame()
+	tt.Resize(1200, 800)
+	tt.Frame()
+
+	// Unsaved defaults guard prompts on back navigation when dirty.
+	st.DefaultModel.Set("other-unsaved-model")
+	tt.Frame()
+	if !tt.HasText("默认配置有未保存的更改") {
+		t.Fatalf("expected sticky unsaved bar, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("← 返回对话"); err != nil {
+		t.Fatalf("click back while dirty: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("有尚未保存的默认配置更改") {
+		t.Fatalf("expected unsaved confirmation dialog, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("放弃更改"); err != nil {
+		t.Fatalf("click discard changes: %v", err)
+	}
+	tt.Frame()
+	if !backed {
+		t.Fatalf("expected OnBack invoked after discarding changes")
+	}
+
 	// Light/dark theme sweep.
 	for _, dark := range []bool{false, true, false} {
 		tt.SetDark(dark)
 		tt.Frame()
-	}
-
-	// Back button callback.
-	if err := tt.Click("← 返回对话"); err != nil {
-		t.Fatalf("click back: %v", err)
-	}
-	if !backed {
-		t.Fatalf("expected OnBack invoked")
 	}
 
 	if owns := tt.OwnedWrites(); len(owns) != 0 {

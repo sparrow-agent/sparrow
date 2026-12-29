@@ -96,9 +96,17 @@ func TestBranchSwitcherSummaryAndExportDialog(t *testing.T) {
 		t.Fatal("expected branch summary body visible after clicking expand")
 	}
 
-	// Export dialog opens and invokes saveFile callback.
+	// Export dialog opens, shows target summary, risk warnings, and invokes saveFile callback.
 	tt.Click("导出")
 	tt.Frame()
+	if !tt.HasText("Demo Branch") || !tt.HasText("共 2 条分支") {
+		t.Fatalf("expected target summary in export dialog, texts=%v", tt.Texts())
+	}
+	tt.Click("包含 System Prompt")
+	tt.Frame()
+	if !tt.HasText("• 导出文件将包含完整的系统提示词。") {
+		t.Fatalf("expected risk warning for system prompt, texts=%v", tt.Texts())
+	}
 	tt.Click("选择路径并导出")
 	select {
 	case opts := <-saveCalled:
@@ -212,5 +220,71 @@ func TestExportDialogBlocksEmptyRootCurrentBranchExport(t *testing.T) {
 	tt.Frame()
 	if called {
 		t.Fatal("current-branch-only export must NOT widen to all branches when LeafID is empty")
+	}
+	if !tt.HasText("当前分支尚无已落盘节点") {
+		t.Fatalf("expected inline empty-root error inside export dialog, texts=%v", tt.Texts())
+	}
+}
+
+func TestBranchTreeDialogPreviewAndSwitch(t *testing.T) {
+	fr := newFakeRunner()
+	fr.snaps = make(map[string]*runner.SessionSnapshot)
+	cs := state.NewChatState(fr, state.ChatStateOptions{})
+	defer cs.Dispose()
+
+	tt := ui.NewTester(func() {
+		View(cs, nil)
+	}, 960, 720)
+	defer tt.Close()
+
+	bindFake(cs, fr, &runner.SessionSnapshot{
+		SessionID: "s-tree",
+		Title:     "Tree Preview",
+		LeafID:    "leaf-2",
+		Status:    runner.SessionStatus{SessionID: "s-tree", State: runner.StateIdle},
+		Tree: timeline.TreeSnapshot{
+			CurrentLeafID: "leaf-2",
+			LeafCount:     2,
+			Nodes: []timeline.TreeNode{
+				{EntryID: "root-1", EntryType: "message", Role: "user", Preview: "first question", OnActivePath: true, Depth: 0},
+				{EntryID: "leaf-1", ParentID: "root-1", EntryType: "message", Role: "assistant", Preview: "old answer branch", IsLeaf: true, Depth: 1},
+				{EntryID: "leaf-2", ParentID: "root-1", EntryType: "message", Role: "assistant", Preview: "active answer branch", IsLeaf: true, OnActivePath: true, Depth: 1},
+			},
+		},
+	})
+	tt.Frame()
+
+	if err := tt.Click("分支树 (2)"); err != nil {
+		t.Fatalf("open branch tree: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("会话分支树") || !tt.HasText("active answer branch") {
+		t.Fatalf("expected branch tree dialog visible, texts=%v", tt.Texts())
+	}
+
+	// Clicking a non-current node previews it without switching yet.
+	if err := tt.Click("Assistant old answer branch"); err != nil {
+		t.Fatalf("click non-current node: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("跳转祖先 User") {
+		t.Fatalf("expected ancestor breadcrumb in preview pane, texts=%v", tt.Texts())
+	}
+	if cs.CurrentLeafID.Peek() != "leaf-2" {
+		t.Fatalf("preview click must not switch active leaf, got %q", cs.CurrentLeafID.Peek())
+	}
+
+	// Narrow width collapses to vertical stack cleanly.
+	tt.Resize(600, 720)
+	tt.Frame()
+	if !tt.HasText("切换到此处") {
+		t.Fatal("expected switch button accessible in narrow stacked layout")
+	}
+
+	if owns := tt.OwnedWrites(); len(owns) != 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", owns)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
 	}
 }

@@ -1,17 +1,21 @@
 package state
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/timeline"
 )
 
 // SidebarRunner is the minimal runner interface consumed by SidebarState.
@@ -39,25 +43,57 @@ var (
 type MissingCwdPrompt struct {
 	SessionID   string
 	OriginalCwd string
+	FallbackCwd string
 	Title       string
+}
+
+// RecentSessionItem flattens a session summary with its owning project info
+// for the sidebar "最近会话" section.
+type RecentSessionItem struct {
+	Summary       session.Summary
+	ProjectName   string
+	ProjectCwd    string
+	ProjectExists bool
+}
+
+// PendingApprovalItem represents an unresolved approval request aggregated
+// across open sessions for the global "待处理" overlay.
+type PendingApprovalItem struct {
+	SessionID    string
+	SessionTitle string
+	ProjectName  string
+	Cwd          string
+	ApprovalID   string
+	ToolName     string
+	Summary      string
+	WorkingDir   string
+	Timestamp    time.Time
 }
 
 // SidebarOptions configures SidebarState callbacks.
 type SidebarOptions struct {
 	OnNavigationStart         func()
+	OnNewDraft                func()
 	OnOpenSession             func(id string, opts runner.OpenOptions)
+	OnOpenPendingApproval     func(sessionID string)
 	OnSessionCreated          func(snap *runner.SessionSnapshot)
 	OnSessionDeleted          func(sessionID string)
 	OnGroupsLoaded            func(groups []projects.ProjectView)
 	ResolveNewSessionDefaults func() (ModelSelection, bool)
+	SnapshotSession           func(sessionID string) (*runner.SessionSnapshot, error)
 }
 
-// SidebarState manages project-grouped session listing, search filtering,
-// live status badges, deletion confirmation, and missing-cwd recovery.
+// SidebarState manages project-grouped session listing, recent sessions,
+// global pending approvals, search/pending modals, deletion confirmation,
+// and missing-cwd recovery.
 type SidebarState struct {
 	Groups          *ui.Signal[[]projects.ProjectView]
 	SearchQuery     *ui.Signal[string]
 	FilteredGroups  ui.Reader[[]projects.ProjectView]
+	RecentSessions  ui.Reader[[]RecentSessionItem]
+	PendingCount    ui.Reader[int]
+	SearchOpen      *ui.Signal[bool]
+	PendingOpen     *ui.Signal[bool]
 	ActiveSessionID *ui.Signal[string]
 	Statuses        *ui.Signal[map[string]runner.SessionStatus]
 	CollapsedCwds   map[string]*ui.Signal[bool]
@@ -97,13 +133,55 @@ func NewSidebarState(r SidebarRunner, proj SidebarProjects, opts SidebarOptions)
 			initialStatuses = maps.Clone(active)
 		}
 	}
+	statuses := ui.NewSignalFunc(initialStatuses, nil)
+
+	recent := ui.NewMemoFunc(func() []RecentSessionItem {
+		gs := groups.Get()
+		var flat []RecentSessionItem
+		for _, g := range gs {
+			for _, sess := range g.Sessions {
+				flat = append(flat, RecentSessionItem{
+					Summary:       sess,
+					ProjectName:   g.Name,
+					ProjectCwd:    g.Cwd,
+					ProjectExists: g.Exists,
+				})
+			}
+		}
+		slices.SortFunc(flat, func(a, b RecentSessionItem) int {
+			if c := b.Summary.UpdatedAt.Compare(a.Summary.UpdatedAt); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Summary.ID, b.Summary.ID)
+		})
+		if len(flat) > 6 {
+			flat = flat[:6]
+		}
+		return flat
+	}, nil)
+
+	pendingCount := ui.NewMemo(func() int {
+		total := 0
+		for _, st := range statuses.Get() {
+			n := st.PendingApprovals
+			if st.State == runner.StateAwaitingApproval && n < 1 {
+				n = 1
+			}
+			total += n
+		}
+		return total
+	})
 
 	return &SidebarState{
 		Groups:          groups,
 		SearchQuery:     query,
 		FilteredGroups:  filtered,
+		RecentSessions:  recent,
+		PendingCount:    pendingCount,
+		SearchOpen:      ui.NewSignal(false),
+		PendingOpen:     ui.NewSignal(false),
 		ActiveSessionID: ui.NewSignal(""),
-		Statuses:        ui.NewSignalFunc(initialStatuses, nil),
+		Statuses:        statuses,
 		CollapsedCwds:   make(map[string]*ui.Signal[bool]),
 		MissingCwdModal: ui.NewSignal[*MissingCwdPrompt](nil),
 		DeleteTarget:    ui.NewSignal[*session.Summary](nil),
@@ -377,21 +455,205 @@ func (s *SidebarState) OpenSession(id string) {
 	}
 }
 
+// OpenPendingApproval opens session id and requests scrolling to its pending
+// approval card.
+func (s *SidebarState) OpenPendingApproval(id string) {
+	if s.disposed.Load() || strings.TrimSpace(id) == "" {
+		return
+	}
+	s.nextNavGen()
+	if s.opts.OnOpenPendingApproval != nil {
+		s.opts.OnOpenPendingApproval(id)
+		return
+	}
+	if s.opts.OnOpenSession != nil {
+		s.opts.OnOpenSession(id, runner.OpenOptions{})
+	}
+}
+
+// StartNewDraft opens the new-session draft screen via the wired callback.
+func (s *SidebarState) StartNewDraft() {
+	if s.disposed.Load() {
+		return
+	}
+	if s.opts.OnNewDraft != nil {
+		s.opts.OnNewDraft()
+	}
+}
+
+// PendingApprovals returns unresolved approval requests aggregated across all
+// sessions reported in Statuses, tracking Statuses and Groups reactively.
+func (s *SidebarState) PendingApprovals() []PendingApprovalItem {
+	return s.collectPendingApprovals(s.Statuses.Get(), s.Groups.Get())
+}
+
+// PendingApprovalsPeek returns unresolved approval requests without creating
+// reactive signal subscriptions (safe inside DynamicOn build bodies and callbacks).
+func (s *SidebarState) PendingApprovalsPeek() []PendingApprovalItem {
+	return s.collectPendingApprovals(s.Statuses.Peek(), s.Groups.Peek())
+}
+
+func (s *SidebarState) collectPendingApprovals(statuses map[string]runner.SessionStatus, groups []projects.ProjectView) []PendingApprovalItem {
+	type sessMeta struct {
+		title       string
+		projectName string
+		cwd         string
+	}
+	metaByID := make(map[string]sessMeta)
+	for _, g := range groups {
+		pName := g.Name
+		if pName == "" {
+			pName = "未指定目录"
+		}
+		for _, sess := range g.Sessions {
+			metaByID[sess.ID] = sessMeta{
+				title:       sess.Title,
+				projectName: pName,
+				cwd:         g.Cwd,
+			}
+		}
+	}
+
+	seen := make(map[string]bool)
+	var out []PendingApprovalItem
+	for sid, st := range statuses {
+		count := st.PendingApprovals
+		if st.State == runner.StateAwaitingApproval && count < 1 {
+			count = 1
+		}
+		if count <= 0 {
+			continue
+		}
+		meta := metaByID[sid]
+		title := meta.title
+		if title == "" {
+			title = "新会话"
+		}
+		foundDetailed := false
+		if s.opts.SnapshotSession != nil {
+			if snap, err := s.opts.SnapshotSession(sid); err == nil && snap != nil {
+				for _, it := range snap.Timeline.Items {
+					if it.Kind != timeline.ItemApproval || it.Approval == nil || it.Approval.Status != timeline.ApprovalPending {
+						continue
+					}
+					key := sid + "\x00" + it.Approval.ApprovalID
+					if seen[key] {
+						continue
+					}
+					seen[key] = true
+					foundDetailed = true
+					out = append(out, PendingApprovalItem{
+						SessionID:    sid,
+						SessionTitle: title,
+						ProjectName:  meta.projectName,
+						Cwd:          firstNonEmptyStr(it.Approval.WorkingDir, snap.Cwd, meta.cwd),
+						ApprovalID:   it.Approval.ApprovalID,
+						ToolName:     it.Approval.ToolName,
+						Summary:      it.Approval.Summary,
+						WorkingDir:   firstNonEmptyStr(it.Approval.WorkingDir, snap.Cwd, meta.cwd),
+						Timestamp:    it.Timestamp,
+					})
+				}
+			}
+		}
+		if !foundDetailed {
+			key := sid + "\x00"
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, PendingApprovalItem{
+					SessionID:    sid,
+					SessionTitle: title,
+					ProjectName:  meta.projectName,
+					Cwd:          meta.cwd,
+					ToolName:     "待审批",
+					Summary:      "打开会话查看并确认工具请求",
+					WorkingDir:   meta.cwd,
+				})
+			}
+		}
+	}
+
+	slices.SortFunc(out, func(a, b PendingApprovalItem) int {
+		if !a.Timestamp.IsZero() && !b.Timestamp.IsZero() {
+			if c := a.Timestamp.Compare(b.Timestamp); c != 0 {
+				return c
+			}
+		} else if !a.Timestamp.IsZero() {
+			return -1
+		} else if !b.Timestamp.IsZero() {
+			return 1
+		}
+		if c := cmp.Compare(a.SessionID, b.SessionID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ApprovalID, b.ApprovalID)
+	})
+	return out
+}
+
+// RegisterDirectory registers a project directory on a background goroutine
+// and refreshes the sidebar list.
+func (s *SidebarState) RegisterDirectory(dir string) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" || s.disposed.Load() || s.projects == nil {
+		return
+	}
+	go func() {
+		if err := s.projects.RegisterProject(trimmed); err != nil {
+			errMsg := err.Error()
+			s.postUI(func() {
+				s.ErrorMsg.Set("添加项目目录失败：" + errMsg)
+				if c := s.uiContext(); c != nil {
+					c.Toast("添加项目目录失败：" + errMsg)
+				}
+			})
+			return
+		}
+		s.Refresh()
+	}()
+}
+
+// ProjectNameForSession returns the project display name owning sessionID.
+func (s *SidebarState) ProjectNameForSession(sessionID string) string {
+	for _, g := range s.Groups.Peek() {
+		for _, sess := range g.Sessions {
+			if sess.ID == sessionID {
+				return g.Name
+			}
+		}
+	}
+	return ""
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 // ShowMissingCwd opens the missing-directory modal for sessionID.
 func (s *SidebarState) ShowMissingCwd(sessionID string, err *session.MissingCwdError) {
 	if s.disposed.Load() || err == nil {
 		return
 	}
 	title := s.lookupTitle(sessionID)
+	fallback, homeErr := os.UserHomeDir()
+	if homeErr != nil || strings.TrimSpace(fallback) == "" {
+		fallback = "."
+	}
 	s.MissingCwdModal.Set(&MissingCwdPrompt{
 		SessionID:   sessionID,
 		OriginalCwd: err.OriginalCwd,
+		FallbackCwd: fallback,
 		Title:       title,
 	})
 }
 
-// ContinueMissingCwd reopens the missing-cwd session using the user's home
-// directory as fallback without altering Header.Cwd.
+// ContinueMissingCwd reopens the missing-cwd session using the shown fallback
+// directory without altering Header.Cwd.
 func (s *SidebarState) ContinueMissingCwd() {
 	prompt := s.MissingCwdModal.Peek()
 	if prompt == nil || s.disposed.Load() {
@@ -399,9 +661,13 @@ func (s *SidebarState) ContinueMissingCwd() {
 	}
 	s.MissingCwdModal.Set(nil)
 	s.nextNavGen()
-	fallback, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(fallback) == "" {
-		fallback = "."
+	fallback := prompt.FallbackCwd
+	if strings.TrimSpace(fallback) == "" {
+		var err error
+		fallback, err = os.UserHomeDir()
+		if err != nil || strings.TrimSpace(fallback) == "" {
+			fallback = "."
+		}
 	}
 	if s.opts.OnOpenSession != nil {
 		s.opts.OnOpenSession(prompt.SessionID, runner.OpenOptions{

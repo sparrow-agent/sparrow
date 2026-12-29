@@ -66,6 +66,7 @@ type ApprovalRowState struct {
 	Scope      agent.ApprovalScope
 	Reason     string
 	Submitting bool
+	ErrorMsg   string
 }
 
 // ToolRowState holds reactive fields for a tool call card.
@@ -177,26 +178,28 @@ func (g *gatedSub) cancel() {
 // ChatState bridges a single active runner session to MyGo reactive Signals
 // using c.Post and 16ms frame-level coalescing for high-frequency deltas.
 type ChatState struct {
-	SessionID       *ui.Signal[string]
-	Title           *ui.Signal[string]
-	Cwd             *ui.Signal[string]
-	Model           *ui.Signal[string]
-	Provider        *ui.Signal[string]
-	Thinking        *ui.Signal[string]
-	Status          *ui.Signal[runner.SessionStatus]
-	Usage           *ui.Signal[timeline.UsageSnapshot]
-	Queue           *ui.Signal[timeline.QueueState]
-	ConflictMsg     *ui.Signal[string]
-	Items           *ui.Signal[[]*TimelineRow]
-	CurrentLeafID   *ui.Signal[string]
-	Tree            *ui.Signal[timeline.TreeSnapshot]
-	BranchSwitching *ui.Signal[bool]
-	EditingBranch   *ui.Signal[*BranchEditTarget]
-	EditWithSummary *ui.Signal[bool]
+	SessionID        *ui.Signal[string]
+	Title            *ui.Signal[string]
+	Cwd              *ui.Signal[string]
+	Model            *ui.Signal[string]
+	Provider         *ui.Signal[string]
+	Thinking         *ui.Signal[string]
+	Status           *ui.Signal[runner.SessionStatus]
+	Usage            *ui.Signal[timeline.UsageSnapshot]
+	Queue            *ui.Signal[timeline.QueueState]
+	ConflictMsg      *ui.Signal[string]
+	Items            *ui.Signal[[]*TimelineRow]
+	CurrentLeafID    *ui.Signal[string]
+	Tree             *ui.Signal[timeline.TreeSnapshot]
+	BranchSwitching  *ui.Signal[bool]
+	EditingBranch    *ui.Signal[*BranchEditTarget]
+	EditWithSummary  *ui.Signal[bool]
+	ScrollToApproval *ui.Signal[uint64]
 
-	runner    ChatRunner
-	opts      ChatStateOptions
-	afterFunc func(time.Duration, func()) flushTimer
+	runner                ChatRunner
+	opts                  ChatStateOptions
+	afterFunc             func(time.Duration, func()) flushTimer
+	pendingScrollApproval atomic.Bool
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -205,6 +208,7 @@ type ChatState struct {
 	rowIndex       map[string]*TimelineRow
 	expandedCache  map[string]bool
 	submittingEdit bool
+	beforeSnapFn   func(prevSessionID, prevLeafID string)
 
 	disposed atomic.Bool
 
@@ -268,6 +272,7 @@ func NewChatState(r ChatRunner, opts ChatStateOptions) *ChatState {
 		BranchSwitching:  ui.NewSignal(false),
 		EditingBranch:    ui.NewSignal[*BranchEditTarget](nil),
 		EditWithSummary:  ui.NewSignal(false),
+		ScrollToApproval: ui.NewSignal[uint64](0),
 		runner:           r,
 		opts:             opts,
 		afterFunc:        func(d time.Duration, fn func()) flushTimer { return time.AfterFunc(d, fn) },
@@ -343,6 +348,57 @@ func (s *ChatState) CancelPendingOpen() {
 	s.bufMu.Lock()
 	s.openGen++
 	s.bufMu.Unlock()
+}
+
+// EnterNewDraft detaches from the current session and resets the timeline view
+// to the clean cold-launch draft state without disposing ChatState or losing
+// any saved drafts in ComposerState.
+func (s *ChatState) EnterNewDraft() {
+	if s == nil || s.disposed.Load() {
+		return
+	}
+	s.bufMu.Lock()
+	s.openGen++
+	s.sessionGen++
+	s.activeSessionID = ""
+	s.displayedSessionID = ""
+	s.displayedGen = s.sessionGen
+	s.baselineEpoch = 0
+	s.baselineSeq = 0
+	unsub := s.unsub
+	s.unsub = nil
+	s.stopTimerLocked()
+	s.clearPendingLocked()
+	s.bufMu.Unlock()
+
+	if unsub != nil {
+		unsub()
+	}
+
+	s.pinMu.Lock()
+	if s.runner != nil && s.pinnedSessionID != "" {
+		s.runner.SetPinnedSession("")
+		s.pinnedSessionID = ""
+	}
+	s.pinMu.Unlock()
+
+	s.submittingEdit = false
+	clear(s.rowIndex)
+	s.SessionID.Set("")
+	s.Title.Set("")
+	s.Cwd.Set("")
+	s.Model.Set("")
+	s.Provider.Set("")
+	s.Thinking.Set("")
+	s.Status.Set(runner.SessionStatus{State: runner.StateIdle})
+	s.Usage.Set(timeline.UsageSnapshot{})
+	s.Queue.Set(timeline.QueueState{})
+	s.ConflictMsg.Set("")
+	s.Items.Set(nil)
+	s.CurrentLeafID.Set("")
+	s.Tree.Set(timeline.TreeSnapshot{})
+	s.BranchSwitching.Set(false)
+	s.EditingBranch.Set(nil)
 }
 
 // OpenAndBind switches to sessionID asynchronously. The currently active
@@ -595,6 +651,58 @@ func (s *ChatState) ReloadCurrent() {
 	}()
 }
 
+// RequestScrollToApproval asks the chat view to scroll to the first pending
+// approval card. If the target session is still opening, the scroll request
+// is deferred until the session snapshot commits.
+func (s *ChatState) RequestScrollToApproval() {
+	if s == nil || s.disposed.Load() {
+		return
+	}
+	if s.hasPendingApprovalRowPeek() {
+		s.pendingScrollApproval.Store(false)
+		s.ScrollToApproval.Update(func(n uint64) uint64 { return n + 1 })
+		return
+	}
+	s.pendingScrollApproval.Store(true)
+	s.ScrollToApproval.Update(func(n uint64) uint64 { return n + 1 })
+}
+
+// DeferScrollToApproval marks that the next committed session snapshot should
+// scroll to its first pending approval card (used when jumping across sessions).
+func (s *ChatState) DeferScrollToApproval() {
+	if s == nil || s.disposed.Load() {
+		return
+	}
+	s.pendingScrollApproval.Store(true)
+}
+
+// RegisterBeforeSnapshot installs a UI-thread hook called right before a new
+// session or branch snapshot replaces Items so views can capture scroll anchors.
+func (s *ChatState) RegisterBeforeSnapshot(fn func(prevSessionID, prevLeafID string)) {
+	if s == nil {
+		return
+	}
+	s.beforeSnapFn = fn
+}
+
+// ConsumePendingScrollApproval reports whether a deferred jump-to-approval
+// request is waiting and clears it when satisfied.
+func (s *ChatState) ConsumePendingScrollApproval() bool {
+	if s == nil {
+		return false
+	}
+	return s.pendingScrollApproval.CompareAndSwap(true, false)
+}
+
+func (s *ChatState) hasPendingApprovalRowPeek() bool {
+	for _, r := range s.Items.Peek() {
+		if r.Kind == timeline.ItemApproval && r.Approval.Peek().Status == timeline.ApprovalPending {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveApproval disables the approval buttons immediately on the UI thread
 // and submits the user's decision on a background goroutine.
 func (s *ChatState) ResolveApproval(approvalID string, dec agent.ApprovalDecision) {
@@ -620,6 +728,7 @@ func (s *ChatState) ResolveApproval(approvalID string, dec agent.ApprovalDecisio
 			return
 		}
 		ap.Submitting = true
+		ap.ErrorMsg = ""
 		row.Approval.Set(ap)
 	}
 
@@ -632,6 +741,7 @@ func (s *ChatState) ResolveApproval(approvalID string, dec agent.ApprovalDecisio
 					ap := r.Approval.Peek()
 					if ap.Status == timeline.ApprovalPending {
 						ap.Submitting = false
+						ap.ErrorMsg = "审批提交失败：" + errText
 						r.Approval.Set(ap)
 					}
 				}
@@ -1137,7 +1247,12 @@ func (s *ChatState) clearSessionUI() {
 }
 
 func (s *ChatState) applySnapshotUI(gen uint64, snap *runner.SessionSnapshot) {
-	isSameSession := s.SessionID.Peek() == snap.SessionID
+	prevSID := s.SessionID.Peek()
+	prevLeaf := s.CurrentLeafID.Peek()
+	if s.beforeSnapFn != nil && prevSID != "" && (prevSID != snap.SessionID || prevLeaf != snap.LeafID) {
+		s.beforeSnapFn(prevSID, prevLeaf)
+	}
+	isSameSession := prevSID == snap.SessionID
 	s.bufMu.Lock()
 	if s.sessionGen == gen {
 		s.displayedSessionID = snap.SessionID
@@ -1308,8 +1423,11 @@ func (s *ChatState) populateRow(gen uint64, row *TimelineRow, item timeline.Item
 		}
 		ap := item.Approval
 		submitting := false
+		errMsg := ""
 		if isUpdate && ap.Status == timeline.ApprovalPending {
-			submitting = row.Approval.Peek().Submitting
+			prev := row.Approval.Peek()
+			submitting = prev.Submitting
+			errMsg = prev.ErrorMsg
 		}
 		row.Approval.Set(ApprovalRowState{
 			ApprovalID: ap.ApprovalID,
@@ -1322,6 +1440,7 @@ func (s *ChatState) populateRow(gen uint64, row *TimelineRow, item timeline.Item
 			Scope:      ap.Scope,
 			Reason:     ap.Reason,
 			Submitting: submitting,
+			ErrorMsg:   errMsg,
 		})
 
 	case timeline.ItemNotice:

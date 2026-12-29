@@ -73,7 +73,7 @@ func renderModelsTab(st *state.SettingsState) {
 			ui.Button("关闭").OnClick(st.CloseModelDialog)
 		})
 		ui.Show(func() bool { return draft.ErrorMsg.Get() != "" }, func() {
-			ui.Text(draft.ErrorMsg).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+			ui.Text(draft.ErrorMsg).Style(s.FontSize(12), s.TextColor(theme.Colors.StatusDanger))
 		})
 		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(460)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
@@ -124,12 +124,13 @@ func renderModelsTab(st *state.SettingsState) {
 								})
 							ui.TextInput(draft.SamplingTemp).Placeholder("temperature").Style(s.Width(110))
 							ui.TextInput(draft.SamplingTopP).Placeholder("top_p").Style(s.Width(110))
-							ui.Button("保存该等级").OnClick(func() {
+							ui.Button("应用到此等级").OnClick(func() {
 								if err := draft.ApplySamplingLevelDraft(); err != nil {
 									draft.ErrorMsg.Set(err.Error())
 								}
 							})
 						})
+						ui.Text("仅更新当前表单草稿，点击底部「保存模型」后统一落盘。").Style(theme.TypeCaption)
 						ui.Text(func() string {
 							sm := draft.SamplingMap.Get()
 							if len(sm) == 0 {
@@ -190,6 +191,15 @@ func renderModelsTab(st *state.SettingsState) {
 	ui.Watch(st.DiscoverOpen.Get, func(open, prev bool) {
 		if prev && !open {
 			st.CloseDiscoverDialog()
+		}
+	})
+
+	// Invalidate stale discovery results immediately whenever connection target or credential changes.
+	ui.Watch(func() string {
+		return st.DiscoverProvider.Get() + "\x00" + st.DiscoverBaseURL.Get() + "\x00" + st.DiscoverProtocol.Get() + "\x00" + st.DiscoverCredential.Get()
+	}, func(_, prev string) {
+		if prev != "" {
+			st.ClearDiscoveredResults()
 		}
 	})
 
@@ -275,7 +285,7 @@ func renderModelsTab(st *state.SettingsState) {
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
 			ui.Button("取消").OnClick(st.CloseDiscoverDialog)
 			ui.PrimaryButton("导入选中项").
-				Disabled(st.Saving.Get).
+				Disabled(func() bool { return st.Saving.Get() || st.DiscoverSelectedCount.Get() == 0 }).
 				OnClick(st.ImportSelectedModels)
 		})
 	})

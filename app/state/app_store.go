@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"os"
 	"sync"
 	"sync/atomic"
 
@@ -126,9 +127,19 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 		OnNavigationStart: func() {
 			app.Chat.CancelPendingOpen()
 		},
+		OnNewDraft: app.StartNewDraft,
 		OnOpenSession: func(id string, opts runner.OpenOptions) {
 			app.ShowChat()
 			app.Chat.OpenAndBind(id, opts)
+		},
+		OnOpenPendingApproval: func(id string) {
+			app.ShowChat()
+			if app.Chat.SessionID.Peek() == id {
+				app.Chat.RequestScrollToApproval()
+				return
+			}
+			app.Chat.DeferScrollToApproval()
+			app.Chat.OpenAndBind(id, runner.OpenOptions{})
 		},
 		OnSessionCreated: func(snap *runner.SessionSnapshot) {
 			app.ShowChat()
@@ -142,7 +153,16 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 		ResolveNewSessionDefaults: func() (ModelSelection, bool) {
 			return app.Composer.DefaultNewSessionSelection()
 		},
+		SnapshotSession: r.Snapshot,
 	})
+
+	var statDir func(dir string) bool
+	if _, isReal := proj.(*projects.Service); isReal {
+		statDir = func(dir string) bool {
+			info, err := os.Stat(dir)
+			return err == nil && info.IsDir()
+		}
+	}
 
 	app.Composer.SetDraftLauncher(&DraftSessionLauncher{
 		BeginNavigation:    app.Sidebar.NextNavigation,
@@ -169,6 +189,7 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 			app.Chat.BindExisting(snap)
 			app.Composer.FocusInput()
 		},
+		StatDir: statDir,
 	})
 
 	if settingsSvc != nil {
@@ -231,6 +252,26 @@ func (a *AppStore) ShowChat() {
 		return
 	}
 	a.ActivePane.Set("chat")
+}
+
+// StartNewDraft switches to the cold-launch New Session draft view, preserving
+// the current session's working directory (when available) as the draft target.
+func (a *AppStore) StartNewDraft() {
+	if a.disposed.Load() {
+		return
+	}
+	prevID := a.prevSessionID
+	if curCwd := a.Chat.Cwd.Peek(); curCwd != "" {
+		a.Composer.SetDraftCwd(curCwd)
+	}
+	a.prevSessionID = ""
+	a.Chat.EnterNewDraft()
+	a.Sidebar.ActiveSessionID.Set("")
+	if prevID != "" {
+		a.Composer.OnSessionSwitching(prevID, "")
+	}
+	a.ShowChat()
+	a.Composer.FocusInput()
 }
 
 // Bind attaches the UI context to all sub-stores.

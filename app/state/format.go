@@ -243,6 +243,46 @@ func FormatCostUSD(cost float64) string {
 	return fmt.Sprintf("$%.3f", cost)
 }
 
+// FormatCostDisplay returns a formatted USD cost when positive, or "" when
+// unknown/unpriced so UI chrome does not mislabel missing pricing as $0.00.
+func FormatCostDisplay(cost float64) string {
+	if cost <= 0 {
+		return ""
+	}
+	return FormatCostUSD(cost)
+}
+
+// FormatContextCompact formats context window utilization concisely for the
+// redesigned composer footer ("上下文 24%", "上下文 54k", or "上下文 暂无统计").
+func FormatContextCompact(u timeline.UsageSnapshot) (string, UsageLevel) {
+	if u.ContextWindowTokens > 0 {
+		ratio := u.ContextUsageRatio
+		if ratio == 0 && u.ContextUsedTokens > 0 {
+			ratio = float64(u.ContextUsedTokens) / float64(u.ContextWindowTokens)
+		}
+		if ratio < 0 {
+			ratio = 0
+		}
+		if ratio > 1 {
+			ratio = 1
+		}
+		pct := int(math.Round(ratio * 100))
+		text := fmt.Sprintf("上下文 %d%%", pct)
+		switch {
+		case ratio >= 0.95:
+			return text, UsageDanger
+		case ratio >= 0.80:
+			return text, UsageWarning
+		default:
+			return text, UsageNormal
+		}
+	}
+	if u.ContextUsedTokens > 0 {
+		return fmt.Sprintf("上下文 %s", FormatTokenCount(u.ContextUsedTokens)), UsageNormal
+	}
+	return "上下文 —", UsageNormal
+}
+
 // FormatCompactToast formats the completion toast message for manual compaction.
 func FormatCompactToast(res *agent.CompactionResult) string {
 	if res == nil {

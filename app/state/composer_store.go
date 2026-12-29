@@ -94,6 +94,9 @@ type DraftSessionLauncher struct {
 	CreateSession      func(ctx context.Context, cwd string, sel ModelSelection) (*runner.SessionSnapshot, error)
 	OnSessionReady     func(snap *runner.SessionSnapshot, navGen uint64)
 	RefreshList        func()
+	// StatDir optionally verifies that a draft working directory exists on disk.
+	// When nil, only empty or $HOME-fallback directories prompt confirmation.
+	StatDir func(dir string) bool
 }
 
 // decodeTarget identifies the draft/session slot that initiated an attachment
@@ -103,19 +106,29 @@ type decodeTarget struct {
 	coldEpoch uint64
 }
 
+// DraftDirConfirmPrompt asks the user to confirm the target directory before
+// creating a new session when DraftCwd is missing or fell back to $HOME.
+type DraftDirConfirmPrompt struct {
+	TargetDir  string
+	Reason     string
+	IsFallback bool
+}
+
 // ComposerState manages draft text, image attachments, per-session draft
 // persistence, serialized model/thinking hot-switching, compact, abort, and send actions.
 type ComposerState struct {
-	Draft             *ui.Signal[string]
-	DraftCwd          *ui.Signal[string]
-	Attachments       *ui.Signal[[]*ImageAttachment]
-	AvailableModels   *ui.Signal[[]config.ModelEntry]
-	ModelOptionLabels ui.Reader[[]string]
-	SelectedModel     *ui.Signal[string]
-	SelectedThinking  *ui.Signal[string]
-	Submitting        *ui.Signal[bool]
-	ConfigPending     *ui.Signal[bool]
-	ErrorMsg          *ui.Signal[string]
+	Draft                  *ui.Signal[string]
+	DraftCwd               *ui.Signal[string]
+	DraftCwdIsFallback     *ui.Signal[bool]
+	PendingDraftDirConfirm *ui.Signal[*DraftDirConfirmPrompt]
+	Attachments            *ui.Signal[[]*ImageAttachment]
+	AvailableModels        *ui.Signal[[]config.ModelEntry]
+	ModelOptionLabels      ui.Reader[[]string]
+	SelectedModel          *ui.Signal[string]
+	SelectedThinking       *ui.Signal[string]
+	Submitting             *ui.Signal[bool]
+	ConfigPending          *ui.Signal[bool]
+	ErrorMsg               *ui.Signal[string]
 
 	runner          ComposerRunner
 	chat            *ChatState
@@ -322,6 +335,8 @@ func NewComposerStateWithConfig(r ComposerRunner, chat *ChatState, appCfg config
 	return &ComposerState{
 		Draft:                  ui.NewSignal(""),
 		DraftCwd:               ui.NewSignal(""),
+		DraftCwdIsFallback:     ui.NewSignal(false),
+		PendingDraftDirConfirm: ui.NewSignal[*DraftDirConfirmPrompt](nil),
 		Attachments:            ui.NewSignalFunc([]*ImageAttachment(nil), nil),
 		AvailableModels:        avail,
 		ModelOptionLabels:      modelOptionLabels,
@@ -443,10 +458,13 @@ func (s *ComposerState) SetDraftLauncher(l *DraftSessionLauncher) {
 // SetDraftCwd updates the target working directory for cold-launch draft mode.
 func (s *ComposerState) SetDraftCwd(cwd string) {
 	s.DraftCwd.Set(strings.TrimSpace(cwd))
+	s.DraftCwdIsFallback.Set(false)
+	s.PendingDraftDirConfirm.Set(nil)
 }
 
 // SeedDefaultDraftCwd selects the first existing project directory from groups
-// (or the user's home directory) if no draft directory has been picked yet.
+// (or the user's home directory, marked as a fallback requiring confirmation
+// before first send) if no draft directory has been picked yet.
 func (s *ComposerState) SeedDefaultDraftCwd(groups []projects.ProjectView) {
 	if strings.TrimSpace(s.DraftCwd.Peek()) != "" {
 		return
@@ -454,12 +472,26 @@ func (s *ComposerState) SeedDefaultDraftCwd(groups []projects.ProjectView) {
 	for _, g := range groups {
 		if strings.TrimSpace(g.Cwd) != "" && g.Exists {
 			s.DraftCwd.Set(g.Cwd)
+			s.DraftCwdIsFallback.Set(false)
 			return
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		s.DraftCwd.Set(home)
+		s.DraftCwdIsFallback.Set(true)
 	}
+}
+
+// ConfirmDraftDirAndSend clears the directory confirmation prompt and proceeds
+// with submitting the cold-launch draft into the confirmed directory.
+func (s *ComposerState) ConfirmDraftDirAndSend() {
+	prompt := s.PendingDraftDirConfirm.Peek()
+	if prompt == nil {
+		return
+	}
+	s.PendingDraftDirConfirm.Set(nil)
+	s.DraftCwdIsFallback.Set(false)
+	s.submitDraftConfirmed(true)
 }
 
 // DefaultNewSessionSelection returns the preferred provider-qualified model
@@ -865,6 +897,10 @@ func (s *ComposerState) submitBranchEdit(sid string) {
 }
 
 func (s *ComposerState) submitDraft() {
+	s.submitDraftConfirmed(false)
+}
+
+func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 	s.mu.Lock()
 	launcher := s.draftLauncher
 	s.mu.Unlock()
@@ -883,8 +919,34 @@ func (s *ComposerState) submitDraft() {
 	cwd := strings.TrimSpace(s.DraftCwd.Peek())
 	if cwd == "" {
 		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			if !skipDirConfirm {
+				s.PendingDraftDirConfirm.Set(&DraftDirConfirmPrompt{
+					TargetDir:  home,
+					Reason:     "尚未选择项目目录，是否改为在用户主目录中发起会话？",
+					IsFallback: true,
+				})
+				return
+			}
 			cwd = home
 			s.DraftCwd.Set(home)
+			s.DraftCwdIsFallback.Set(false)
+		}
+	} else if !skipDirConfirm {
+		if s.DraftCwdIsFallback.Peek() {
+			s.PendingDraftDirConfirm.Set(&DraftDirConfirmPrompt{
+				TargetDir:  cwd,
+				Reason:     "当前未登记可用项目目录，将回退到用户主目录发起会话。请确认目标目录。",
+				IsFallback: true,
+			})
+			return
+		}
+		if launcher.StatDir != nil && !launcher.StatDir(cwd) {
+			s.PendingDraftDirConfirm.Set(&DraftDirConfirmPrompt{
+				TargetDir:  cwd,
+				Reason:     "所选工作目录当前不存在或不可访问，请重新选择目录。",
+				IsFallback: false,
+			})
+			return
 		}
 	}
 	if cwd == "" {

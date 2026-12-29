@@ -243,18 +243,29 @@ func TestComposerPasteDropFailureRetentionAndUsageBar(t *testing.T) {
 		{ID: "claude-sonnet-4", Label: "Sonnet 4", Provider: "anthropic"},
 	}))
 
+	var pickedImgs int
+	var trustOpened bool
 	tt := ui.NewTester(func() {
 		chat.Bind(ui.Current())
 		ui.OnCleanup(func() {
 			cs.Dispose()
 			chat.Dispose()
 		})
-		View(cs, chat)
+		ViewWithOptions(cs, chat, Options{
+			PickImages: func() ([]string, error) {
+				pickedImgs++
+				return nil, nil
+			},
+			OnManageTrust: func() {
+				trustOpened = true
+			},
+		})
 	}, 960, 360)
 	defer tt.Close()
 
 	chat.ApplySnapshot(&runner.SessionSnapshot{
 		SessionID: "s1",
+		Cwd:       "/work/demo",
 		Status:    runner.SessionStatus{SessionID: "s1", State: runner.StateIdle},
 		Timeline: timeline.Snapshot{
 			Usage: timeline.UsageSnapshot{
@@ -269,8 +280,39 @@ func TestComposerPasteDropFailureRetentionAndUsageBar(t *testing.T) {
 	})
 	cs.OnSessionSwitching("", "s1")
 	waitFrame(t, tt, time.Second, func() bool {
-		return tt.HasText("Ctx 42% (54k/128k)") && tt.HasText("Cache 78%") && tt.HasText("$0.042")
-	}, "usage bar formatted")
+		return tt.HasText("上下文 42%") && tt.HasText("$0.042") && tt.HasText("/work/demo")
+	}, "compact usage bar and cwd formatted")
+
+	// Native image picker button works off UI thread.
+	if err := tt.Click("添加图片"); err != nil {
+		t.Fatalf("click add image: %v", err)
+	}
+	waitFrame(t, tt, time.Second, func() bool { return pickedImgs == 1 }, "PickImages invoked")
+
+	// Honest tool approval info popover (no mode switcher) links to directory trust settings.
+	if err := tt.Click("工具审批"); err != nil {
+		t.Fatalf("click tool approval info: %v", err)
+	}
+	waitFrame(t, tt, time.Second, func() bool {
+		return tt.HasText("工具审批说明") && tt.HasText("管理目录信任…")
+	}, "tool approval info popover open")
+	if err := tt.Click("管理目录信任…"); err != nil {
+		t.Fatalf("click manage trust: %v", err)
+	}
+	if !trustOpened {
+		t.Fatal("expected OnManageTrust invoked")
+	}
+	tt.Frame()
+
+	// Read-only active session directory popover displays full cwd.
+	if err := tt.Click("查看工作目录"); err != nil {
+		t.Fatalf("click dir info: %v", err)
+	}
+	waitFrame(t, tt, time.Second, func() bool {
+		return tt.HasText("当前会话工作目录") && tt.HasText("复制目录路径")
+	}, "dir info popover open")
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
 
 	// Paste PNG from clipboard -> thumbnail preview appears.
 	pngBytes := makePNGBytes(t)
@@ -319,16 +361,11 @@ func TestComposerPasteDropFailureRetentionAndUsageBar(t *testing.T) {
 		t.Fatal("expected attachment removed")
 	}
 
-	// Compact button invokes runner.Compact.
-	if err := tt.Click("Compact"); err != nil {
-		t.Fatalf("click compact: %v", err)
-	}
+	// Waiting-approval reminder strip appears above composer.
+	chat.Status.Set(runner.SessionStatus{SessionID: "s1", State: runner.StateAwaitingApproval, PendingApprovals: 2})
 	waitFrame(t, tt, time.Second, func() bool {
-		fr.mu.Lock()
-		defer fr.mu.Unlock()
-		return len(fr.compacts) == 1
-	}, "compact called")
-
+		return tt.HasText("等待你确认 2 项操作") && tt.HasText("查看下一项")
+	}, "waiting approval reminder visible")
 	if owns := tt.OwnedWrites(); len(owns) != 0 {
 		t.Fatalf("unexpected OwnedWrites: %v", owns)
 	}
@@ -384,25 +421,22 @@ func TestComposerColdLaunchControlsEnabledAndDirectSend(t *testing.T) {
 	defer tt.Close()
 
 	// Directory bar is visible in cold-launch draft mode.
-	if !tt.HasText("目标目录：/work/alpha") {
+	if !tt.HasText("/work/alpha") {
 		t.Fatalf("expected draft directory bar, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("切换目录…"); err != nil {
 		t.Fatalf("click switch dir: %v", err)
 	}
 	waitFrame(t, tt, time.Second, func() bool {
-		return cs.DraftCwd.Peek() == "/work/beta" && tt.HasText("目标目录：/work/beta")
+		return cs.DraftCwd.Peek() == "/work/beta" && tt.HasText("/work/beta")
 	}, "draft directory updated")
 
-	// Model and thinking selectors are enabled; Compact is disabled while no session is open.
+	// Model and thinking selectors are enabled while no session is open.
 	if info, ok := tt.AccessNamed("选择模型"); !ok || info.Disabled {
 		t.Fatalf("expected model selector enabled on cold launch, ok=%v info=%+v", ok, info)
 	}
 	if info, ok := tt.AccessNamed("思考等级"); !ok || info.Disabled {
 		t.Fatalf("expected thinking selector enabled on cold launch, ok=%v info=%+v", ok, info)
-	}
-	if info, ok := tt.AccessNamed("Compact"); !ok || !info.Disabled {
-		t.Fatalf("expected Compact disabled without open session, ok=%v info=%+v", ok, info)
 	}
 
 	// Typing enables Send and pressing Enter auto-creates session + sends.
@@ -472,19 +506,19 @@ func TestComposerBranchEditBannerAndCancel(t *testing.T) {
 
 	chat.StartEditFrom(chat.Items.Peek()[0])
 	tt.Frame()
-	if !tt.HasText("正在从历史节点编辑新分支（提交将保留原分支）") {
+	if !tt.HasText("正在从历史节点编辑新分支（原分支保留，原图需按需重新添加）") {
 		t.Fatal("expected branch edit banner visible")
 	}
-	if !tt.HasText("发送新分支") {
-		t.Fatal("expected send button renamed to '发送新分支'")
+	if info, ok := tt.AccessNamed("发送新分支"); !ok || info.Disabled {
+		t.Fatalf("expected send button labeled '发送新分支' and enabled, ok=%v info=%+v", ok, info)
 	}
 	if cs.Draft.Peek() != "orig msg" {
 		t.Fatalf("expected draft populated with original message, got %q", cs.Draft.Peek())
 	}
 
-	tt.Click("取消")
+	tt.Click("取消编辑")
 	tt.Frame()
-	if tt.HasText("正在从历史节点编辑新分支（提交将保留原分支）") {
+	if tt.HasText("正在从历史节点编辑新分支（原分支保留，原图需按需重新添加）") {
 		t.Fatal("expected branch edit banner dismissed after cancel")
 	}
 	if cs.Draft.Peek() != "my draft" {

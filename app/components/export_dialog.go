@@ -1,6 +1,7 @@
 package components
 
 import (
+	"fmt"
 	"strings"
 	"sync/atomic"
 
@@ -43,13 +44,26 @@ func exportFormatExt(v string) (string, string) {
 }
 
 // ExportDialog configures session export format, branch scope, and redaction,
-// then prompts for a destination path using saveFile off the UI thread.
+// resetting to safe defaults on each open, surfacing risk warnings and inline
+// errors, and capturing an immutable ExportTarget before opening the async
+// native Save dialog.
 func ExportDialog(open *ui.Signal[bool], chat *state.ChatState, saveFile func(mygo.SaveDialogOptions) (string, error)) {
 	c := ui.Current()
 	format := ui.NewSignal(string(session.FormatMarkdown))
 	currentBranchOnly := ui.NewSignal(true)
 	redact := ui.NewSignal(true)
 	includeSystem := ui.NewSignal(false)
+	panelError := ui.NewSignal("")
+
+	// Always reset to safest defaults each time the dialog opens.
+	ui.Watch(open.Get, func(on, prev bool) {
+		if on && !prev {
+			currentBranchOnly.Set(true)
+			redact.Set(true)
+			includeSystem.Set(false)
+			panelError.Set("")
+		}
+	})
 
 	var saving atomic.Bool
 	var unmounted atomic.Bool
@@ -61,9 +75,11 @@ func ExportDialog(open *ui.Signal[bool], chat *state.ChatState, saveFile func(my
 		if saveFile == nil || !saving.CompareAndSwap(false, true) {
 			return
 		}
+		panelError.Set("")
 		target, ok := chat.CaptureExportTarget()
 		if !ok {
 			saving.Store(false)
+			panelError.Set("当前没有可导出的活跃会话。")
 			return
 		}
 		fmtStr := format.Peek()
@@ -81,7 +97,7 @@ func ExportDialog(open *ui.Signal[bool], chat *state.ChatState, saveFile func(my
 		if currentBranchOnly.Peek() {
 			if strings.TrimSpace(target.LeafID) == "" {
 				saving.Store(false)
-				c.Toast("当前分支尚无已落盘节点，请等待本轮完成后再导出")
+				panelError.Set("当前分支尚无已落盘节点，请等待本轮完成后再导出，或取消勾选“仅导出当前活跃分支”。")
 				return
 			}
 			opts.LeafID = target.LeafID
@@ -105,7 +121,7 @@ func ExportDialog(open *ui.Signal[bool], chat *state.ChatState, saveFile func(my
 					return
 				}
 				if err != nil {
-					c.Toast("选择导出路径失败：" + err.Error())
+					panelError.Set("选择导出路径失败：" + err.Error())
 					return
 				}
 				if strings.TrimSpace(outPath) == "" {
@@ -118,13 +134,46 @@ func ExportDialog(open *ui.Signal[bool], chat *state.ChatState, saveFile func(my
 	}
 
 	ui.Dialog(open, func(panel ui.Element) {
-		panel.Style(s.Width(440), s.MaxWidth(520), s.Gap(12))
+		panel.Style(s.Width(480), s.MaxWidth(s.Percent(92)), s.Padding(22), s.Gap(14))
 
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("导出会话").Style(theme.Title)
-			ui.Button("关闭").OnClick(func() {
+			ui.Text("导出会话").Style(theme.TypeTitle)
+			IconButton(theme.IconClose, "关闭", func() {
 				open.Set(false)
 			})
+		})
+
+		// Target session & branch summary box
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Padding(10, 12),
+			s.Gap(4),
+			s.Radius(theme.RadiusList),
+			s.Background(theme.Colors.SurfaceGroup),
+			s.BorderWidth(1),
+			s.BorderColor(theme.Colors.BorderSubtle),
+		).Children(func() {
+			ui.Text(func() string {
+				if t := strings.TrimSpace(chat.Title.Get()); t != "" {
+					return t
+				}
+				return "新会话"
+			}).Style(theme.TypeLabel, s.SingleLine(true))
+			ui.Text(func() string {
+				leaf := strings.TrimSpace(chat.CurrentLeafID.Get())
+				branches := chat.Tree.Get().LeafCount
+				if branches < 1 {
+					branches = 1
+				}
+				if leaf == "" {
+					return fmt.Sprintf("尚无已落盘节点 · 共 %d 条分支", branches)
+				}
+				shortLeaf := leaf
+				if len(shortLeaf) > 10 {
+					shortLeaf = shortLeaf[:10]
+				}
+				return fmt.Sprintf("当前节点：%s · 共 %d 条分支", shortLeaf, branches)
+			}).Style(theme.TypeCaption)
 		})
 
 		ui.Form(func() {
@@ -139,13 +188,43 @@ func ExportDialog(open *ui.Signal[bool], chat *state.ChatState, saveFile func(my
 			ui.Checkbox(includeSystem, "包含 System Prompt")
 		})
 
+		// Risk warning banner when scope is widened or sensitive content exposed
+		ui.Show(func() bool {
+			return !currentBranchOnly.Get() || !redact.Get() || includeSystem.Get()
+		}, func() {
+			ui.Column().Style(theme.BannerWarning, s.Gap(4)).Children(func() {
+				ui.Show(func() bool { return !currentBranchOnly.Get() }, func() {
+					ui.Text("• 将导出全部历史分支，可能包含已放弃的探索内容。").Style(s.FontSize(12.5), s.TextColor(theme.Colors.StatusWarning))
+				})
+				ui.Show(func() bool { return !redact.Get() }, func() {
+					ui.Text("• 已关闭脱敏，导出文件可能暴露密钥、Token 或敏感路径。").Style(s.FontSize(12.5), s.TextColor(theme.Colors.StatusWarning))
+				})
+				ui.Show(func() bool { return includeSystem.Get() }, func() {
+					ui.Text("• 导出文件将包含完整的系统提示词。").Style(s.FontSize(12.5), s.TextColor(theme.Colors.StatusWarning))
+				})
+			})
+		})
+
+		// Inline panel error above action buttons
+		ui.Show(func() bool { return panelError.Get() != "" }, func() {
+			ui.Row().Style(theme.BannerError, s.Align(s.Center), s.Gap(6)).Children(func() {
+				ui.Icon(theme.IconAlertCircle).Style(s.Width(15), s.Height(15), s.TextColor(theme.Colors.StatusDanger), s.NoShrink(true))
+				ui.Text(panelError).Style(s.FontSize(12.5), s.TextColor(theme.Colors.StatusDanger), s.Grow(1), s.MinWidth(0))
+			})
+		})
+
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
-			ui.Button("取消").OnClick(func() {
+			ActionButton("取消", VariantSecondary, func() {
 				open.Set(false)
 			})
-			ui.PrimaryButton("选择路径并导出").
+			ui.ButtonBase().
+				Label("选择路径并导出").
+				Style(theme.BtnPrimary).
 				Disabled(func() bool { return saveFile == nil || len(chat.Items.Get()) == 0 }).
-				OnClick(startExport)
+				OnClick(startExport).
+				Children(func() {
+					ui.Text("选择路径并导出").Style(s.NoWrap(true))
+				})
 		})
 	})
 }

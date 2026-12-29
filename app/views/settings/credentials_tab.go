@@ -75,6 +75,9 @@ func renderCredentialsTab(st *state.SettingsState) {
 					[]string{string(state.CredModeLiteral), string(state.CredModeEnv), string(state.CredModeCommand)},
 					credModeLabel,
 				).OnChange(func() {
+					// Always wipe sensitive input BEFORE changing mode/mask so a literal
+					// secret can never be exposed as plaintext in env: or !cmd mode.
+					draft.SecretInput.Set("")
 					m := state.CredInputMode(modeStr.Peek())
 					draft.Mode.Set(m)
 					draft.MaskSecret.Set(m == state.CredModeLiteral)
@@ -103,7 +106,7 @@ func renderCredentialsTab(st *state.SettingsState) {
 		ui.Text("密钥仅写入 ~/.sparrow/.credentials.yaml（权限 0600），界面永不回显明文。").Style(theme.Muted)
 
 		ui.Show(func() bool { return draft.ErrorMsg.Get() != "" }, func() {
-			ui.Text(draft.ErrorMsg).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+			ui.Text(draft.ErrorMsg).Style(s.FontSize(12), s.TextColor(theme.Colors.StatusDanger))
 		})
 
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
@@ -133,13 +136,33 @@ func renderCredentialsTab(st *state.SettingsState) {
 
 	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(4, 0, 16, 0)).Children(func() {
+			// Retry Provider binding only (without re-entering the saved secret)
+			ui.Show(func() bool { return st.PendingBindRetry.Get() != nil }, func() {
+				ui.Row().Style(theme.BannerWarning, s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+					ui.Text(func() string {
+						if p := st.PendingBindRetry.Get(); p != nil {
+							return "凭证“" + p.CredName + "”已保存，但绑定到 Provider " + p.Provider + " 失败。"
+						}
+						return ""
+					}).Style(s.FontSize(12.5), s.TextColor(theme.Colors.StatusWarning), s.Grow(1), s.MinWidth(0))
+					ui.Row().Style(s.Gap(6), s.NoShrink(true)).Children(func() {
+						ui.Button("重试绑定").
+							Disabled(st.Saving.Get).
+							OnClick(st.RetryBindProviderCredential)
+						ui.Button("忽略").OnClick(func() {
+							st.PendingBindRetry.Set(nil)
+						})
+					})
+				})
+			})
+
 			// Legacy inline api_key migration banner
 			ui.Show(func() bool { return st.CredOverview.Get().HasInlineAPIKey }, func() {
 				ui.Row().Style(theme.BannerWarning, s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text("检测到 config.toml 中存在顶层明文 api_key（界面不回显），建议迁移至命名凭证。").
-						Style(s.FontSize(12), s.TextColor(s.Palette.Warning), s.Grow(1), s.MinWidth(0))
+						Style(s.FontSize(12), s.TextColor(theme.Colors.StatusWarning), s.Grow(1), s.MinWidth(0))
 					ui.Button("移除内联 api_key").
-						Style(s.TextColor(s.Palette.Danger), s.NoShrink(true)).
+						Style(s.TextColor(theme.Colors.StatusDanger), s.NoShrink(true)).
 						OnClick(func() {
 							clearConfirmOpen.Set(true)
 						})
