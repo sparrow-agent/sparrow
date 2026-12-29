@@ -341,30 +341,41 @@ func TestSidebarStateDisposeSafetyUnderRace(t *testing.T) {
 		ui.OnCleanup(sb.Dispose)
 	}, 400, 600)
 
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
+	// Frame drains posts until the queue is empty. Pause producers after
+	// their first event so returning from Frame never depends on scheduling.
+	st := runner.SessionStatus{SessionID: "s1", State: runner.StateRunning}
+	ev := runner.GlobalEvent{SessionID: "s1", Status: &st, ListDirty: true}
+	var ready, workers sync.WaitGroup
+	resume := make(chan struct{})
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				st := runner.SessionStatus{SessionID: "s1", State: runner.StateRunning}
-				fr.emitGlobal(runner.GlobalEvent{SessionID: "s1", Status: &st, ListDirty: true})
+		ready.Add(1)
+		workers.Go(func() {
+			fr.emitGlobal(ev)
+			ready.Done()
+			<-resume
+			for range 64 {
+				fr.emitGlobal(ev)
 			}
-		}()
+		})
 	}
-	time.Sleep(15 * time.Millisecond)
+	ready.Wait()
 	tt.Frame()
+	if got := sb.Statuses.Peek()["s1"].State; got != runner.StateRunning {
+		t.Errorf("status before close = %v, want running", got)
+	}
+
+	// Race a bounded burst with cleanup, then verify Close itself unsubscribed.
+	close(resume)
 	tt.Close()
+	workers.Wait()
+	fr.mu.Lock()
+	for _, fn := range fr.globalSubs {
+		if fn != nil {
+			t.Error("global subscription still active after Close")
+		}
+	}
+	fr.mu.Unlock()
 	sb.Dispose() // idempotent
-	time.Sleep(15 * time.Millisecond)
-	close(stop)
-	wg.Wait()
 }
 
 func TestSidebarStateLateCreateAndForkDoNotOverrideNewerNavigation(t *testing.T) {
