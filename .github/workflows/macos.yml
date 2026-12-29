@@ -1,0 +1,82 @@
+name: macOS regression
+
+on:
+  schedule:
+    - cron: "17 19 * * *" # 03:17 Asia/Shanghai
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-regression
+  cancel-in-progress: false
+
+env:
+  GOWORK: "off"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      skip: ${{ steps.history.outputs.skip }}
+    steps:
+      - name: Check previous native results on main
+        id: history
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A skipped native job also yields a green workflow. Inspect the job itself.
+          api="repos/$GITHUB_REPOSITORY/actions"
+          runs=$(gh api "$api/workflows/macos.yml/runs?branch=main&head_sha=$GITHUB_SHA&status=completed&per_page=100" \
+            --jq '.workflow_runs[].id') || exit 0
+          for id in $runs; do
+            result=$(gh api "$api/runs/$id/jobs" \
+              --jq '.jobs[] | select(.name == "macos-check") | .conclusion') || break
+            case "$result" in
+              skipped|"") continue ;;
+              success) echo "skip=true" >> "$GITHUB_OUTPUT" ;;
+            esac
+            # Retry after failure or cancellation. Missing history also triggers a run.
+            break
+          done
+
+  macos-check:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go build ./...
+      - run: go test -race ./...
+
+  notify:
+    needs: [plan, macos-check]
+    if: failure() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Report failure to repository maintainers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          title="macOS 回归失败（main @ ${GITHUB_SHA:0:12}）"
+          body="提交 $GITHUB_SHA 的 macOS 工作流失败，请查看 [Actions 日志]($url)。"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "in:title ${GITHUB_SHA:0:12}" --json number,title |
+            jq -r --arg title "$title" 'map(select(.title == $title))[0].number // empty')
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
