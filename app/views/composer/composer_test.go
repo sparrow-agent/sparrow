@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -243,7 +244,7 @@ func TestComposerPasteDropFailureRetentionAndUsageBar(t *testing.T) {
 		{ID: "claude-sonnet-4", Label: "Sonnet 4", Provider: "anthropic"},
 	}))
 
-	var pickedImgs int
+	var pickedImgs atomic.Int64
 	var trustOpened bool
 	tt := ui.NewTester(func() {
 		chat.Bind(ui.Current())
@@ -253,7 +254,7 @@ func TestComposerPasteDropFailureRetentionAndUsageBar(t *testing.T) {
 		})
 		ViewWithOptions(cs, chat, Options{
 			PickImages: func() ([]string, error) {
-				pickedImgs++
+				pickedImgs.Add(1)
 				return nil, nil
 			},
 			OnManageTrust: func() {
@@ -287,7 +288,7 @@ func TestComposerPasteDropFailureRetentionAndUsageBar(t *testing.T) {
 	if err := tt.Click("添加图片"); err != nil {
 		t.Fatalf("click add image: %v", err)
 	}
-	waitFrame(t, tt, time.Second, func() bool { return pickedImgs == 1 }, "PickImages invoked")
+	waitFrame(t, tt, time.Second, func() bool { return pickedImgs.Load() == 1 }, "PickImages invoked")
 
 	// Honest tool approval info popover (no mode switcher) links to directory trust settings.
 	if err := tt.Click("工具审批"); err != nil {
