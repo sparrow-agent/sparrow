@@ -333,3 +333,32 @@ func TestForkToNewCwdPreservesHistory(t *testing.T) {
 		t.Fatalf("unexpected empty fork: %+v entries=%d", emptyFork, len(emptyTr.Entries))
 	}
 }
+
+func TestRegisterBroadcastAfterCommit(t *testing.T) {
+	svc, err := NewService(session.NewMemoryStore(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	calls := 0
+	var off func()
+	off = svc.Subscribe(func() {
+		calls++
+		off()
+		groups, err := svc.List(context.Background())
+		if err != nil || len(groups) != 1 || groups[0].Cwd != dir {
+			t.Fatalf("post-commit list %v, %v", groups, err)
+		}
+	})
+	if svc.RegisterProject("") == nil || calls != 0 {
+		t.Fatal("invalid registration broadcast")
+	}
+	for range 2 {
+		if err := svc.RegisterProject(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("got %d broadcasts", calls)
+	}
+}

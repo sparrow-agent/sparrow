@@ -36,6 +36,7 @@ type Service struct {
 
 	// Ordered FIFO broadcast queue guaranteeing subscribers observe events in
 	// strict write revision order without holding writeMu across callbacks.
+	latest      ConfigSnapshot
 	dispatchMu  sync.Mutex
 	dispatching bool
 	eventQ      []ChangeEvent
@@ -187,6 +188,7 @@ func (s *Service) updateConfigWithExtraDiags(mut func(*config.Config) ([]config.
 	s.rev++
 	snap := buildSnapshot(s.rev, savedRaw, diags, cat, s.configStore.Path())
 	s.dispatchMu.Lock()
+	s.latest = snap
 	s.eventQ = append(s.eventQ, ChangeEvent{Snapshot: snap})
 	shouldDispatch := !s.dispatching
 	if shouldDispatch {
@@ -219,6 +221,7 @@ func (s *Service) emitCredentialsChanged() {
 	}
 	snap := buildSnapshot(s.rev, res.Config, res.Diagnostics, cat, path)
 	s.dispatchMu.Lock()
+	s.latest = snap
 	s.eventQ = append(s.eventQ, ChangeEvent{Snapshot: snap})
 	shouldDispatch := !s.dispatching
 	if shouldDispatch {
@@ -230,6 +233,17 @@ func (s *Service) emitCredentialsChanged() {
 	if shouldDispatch {
 		s.flushEvents()
 	}
+}
+
+// LatestChange returns the last published settings without disk IO, even if
+// callbacks are still queued. Subscribe before reading to avoid a delivery gap.
+func (s *Service) LatestChange() ConfigSnapshot {
+	s.dispatchMu.Lock()
+	defer s.dispatchMu.Unlock()
+	snap := s.latest
+	snap.Config = cloneConfig(snap.Config)
+	snap.Diagnostics = slices.Clone(snap.Diagnostics)
+	return snap
 }
 
 func (s *Service) flushEvents() {

@@ -26,13 +26,15 @@ var _ AppRunner = (*runner.SessionManager)(nil)
 // AppStore wires together SidebarState, ChatState, and ComposerState
 // for the desktop shell window.
 type AppStore struct {
-	Runner   AppRunner
-	Projects SidebarProjects
-	Catalog  *config.Catalog
-	Sidebar  *SidebarState
-	Chat     *ChatState
-	Composer *ComposerState
+	CanBindCreated func(string) bool
+	Runner         AppRunner
+	Projects       SidebarProjects
+	Catalog        *config.Catalog
+	Sidebar        *SidebarState
+	Chat           *ChatState
+	Composer       *ComposerState
 
+	unsubProjects func()
 	unsubSettings func()
 	mu            sync.Mutex
 	ctx           *ui.Context
@@ -40,6 +42,7 @@ type AppStore struct {
 
 	prevSessionID string
 	lastConfigRev uint64
+	pendingConfig *settings.ChangeEvent
 }
 
 // NewAppStore constructs and cross-wires the application-level reactive stores
@@ -65,6 +68,7 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 	}
 
 	onSessionDeleted := func(sessionID string) {
+		app.Chat.cancelOpening(sessionID)
 		if app.prevSessionID == sessionID {
 			app.prevSessionID = ""
 		}
@@ -170,16 +174,31 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 				return
 			}
 
+			if app.CanBindCreated != nil && !app.CanBindCreated(snap.SessionID) {
+				return
+			}
 			app.Chat.BindExisting(snap)
-			app.Composer.FocusInput()
+			if app.Chat.SessionID.Peek() == snap.SessionID {
+				app.Composer.FocusInput()
+			}
 		},
 		StatDir: statDir,
 	})
 
+	if svc, ok := proj.(*projects.Service); ok {
+		app.unsubProjects = svc.Subscribe(app.Sidebar.Refresh)
+	}
 	if settingsSvc != nil {
 		app.unsubSettings = settingsSvc.Subscribe(func(ev settings.ChangeEvent) {
 			app.handleSettingsChange(ev)
 		})
+		if source, ok := settingsSvc.(interface {
+			LatestChange() settings.ConfigSnapshot
+		}); ok {
+			if snap := source.LatestChange(); snap.Revision > 0 {
+				app.handleSettingsChange(settings.ChangeEvent{Snapshot: snap})
+			}
+		}
 	}
 
 	return app
@@ -191,6 +210,9 @@ func (a *AppStore) handleSettingsChange(ev settings.ChangeEvent) {
 	}
 	a.mu.Lock()
 	c := a.ctx
+	if c == nil && (a.pendingConfig == nil || a.pendingConfig.Snapshot.Revision <= ev.Snapshot.Revision) {
+		a.pendingConfig = &ev
+	}
 	a.mu.Unlock()
 	if c == nil {
 		return
@@ -240,7 +262,12 @@ func (a *AppStore) Bind(c *ui.Context) {
 	}
 	a.mu.Lock()
 	a.ctx = c
+	pending := a.pendingConfig
+	a.pendingConfig = nil
 	a.mu.Unlock()
+	if pending != nil {
+		a.handleSettingsChange(*pending)
+	}
 	a.Chat.Bind(c)
 	a.Composer.Bind(c)
 	a.Sidebar.Bind(c)
@@ -258,6 +285,9 @@ func (a *AppStore) Dispose() {
 	a.mu.Unlock()
 	if unsub != nil {
 		unsub()
+	}
+	if a.unsubProjects != nil {
+		a.unsubProjects()
 	}
 	a.Composer.Dispose()
 	a.Sidebar.Dispose()

@@ -62,7 +62,8 @@ func (r *stubRunner) Subscribe(string, func(runner.SessionEvent)) func()        
 func (r *stubRunner) SubscribeSnapshot(string, func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
 	return nil, nil, runner.ErrSessionNotOpen
 }
-func (r *stubRunner) SetPinnedSession(string) {}
+func (r *stubRunner) UnpinOwner(string)         {}
+func (r *stubRunner) PinSession(string, string) {}
 func (r *stubRunner) Send(_ context.Context, _ string, req runner.SendRequest) error {
 	r.mu.Lock()
 	r.sends = append(r.sends, req)

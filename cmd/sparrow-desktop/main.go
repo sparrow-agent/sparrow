@@ -20,6 +20,9 @@ import (
 )
 
 func main() {
+	if !mygo.App.RequestSingleInstanceLock() {
+		return
+	}
 	// 1. Merge user login shell PATH so bash tool can invoke git/go/node when launched from Finder.
 	envRes := shellenv.Apply(context.Background(), shellenv.ProbeOptions{})
 	if envRes.Warning != "" {

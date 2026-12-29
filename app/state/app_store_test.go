@@ -52,7 +52,8 @@ func (r *stubFullAppRunner) Subscribe(string, func(runner.SessionEvent)) func() 
 func (r *stubFullAppRunner) SubscribeSnapshot(sid string, _ func(runner.SessionEvent)) (*runner.SessionSnapshot, func(), error) {
 	return &runner.SessionSnapshot{SessionID: sid, Status: runner.SessionStatus{SessionID: sid, State: runner.StateIdle}}, func() {}, nil
 }
-func (r *stubFullAppRunner) SetPinnedSession(string) {}
+func (r *stubFullAppRunner) UnpinOwner(string)         {}
+func (r *stubFullAppRunner) PinSession(string, string) {}
 func (r *stubFullAppRunner) CreateSession(_ context.Context, opts runner.CreateOptions) (*runner.SessionSnapshot, error) {
 	return &runner.SessionSnapshot{SessionID: "created", Cwd: opts.Cwd, Model: opts.Model, Provider: opts.Provider}, nil
 }
@@ -165,7 +166,8 @@ func (r *interleavedConfigRunner) SubscribeSnapshot(sid string, fn func(runner.S
 	return snap, func() {}, nil
 }
 
-func (r *interleavedConfigRunner) SetPinnedSession(sid string) {
+func (r *interleavedConfigRunner) UnpinOwner(string) {}
+func (r *interleavedConfigRunner) PinSession(_ string, sid string) {
 	if r.onPin != nil {
 		r.onPin(sid)
 	}
@@ -255,7 +257,7 @@ func TestAppStoreSetModelCompletionDuringSnapshotCommitWindow(t *testing.T) {
 	app.Composer.ApplySelectedModel()
 	<-modelStarted
 
-	// Switch to T, then re-open S with stale gw-a snapshot, pausing inside SetPinnedSession.
+	// Switch to T, then re-open S with stale gw-a snapshot, pausing inside PinSession.
 	app.Chat.ApplySnapshot(fr.openSnap["T"])
 	reopenIntercept.Lock()
 	interceptReopen = true
@@ -956,4 +958,82 @@ func TestAppStorePendingApprovalOnActiveCancelsInFlightOpen(t *testing.T) {
 	waitFor(t, tt, time.Second, func() bool {
 		return observedReq.SessionID == "sess-A" && observedReq.ApprovalID == "ap-1" && observedReq.FromSnapshot
 	}, "re-opened sess-A via snapshot when activeSessionID diverged from displayedSessionID")
+}
+
+func TestNewWorkspaceReplaysSettingsBeforeBind(t *testing.T) {
+	models := []config.ModelEntry{{ID: "old", Provider: "p"}, {ID: "saved", Provider: "p"}, {ID: "latest", Provider: "p"}}
+	cfg := config.Config{Models: models, Model: "old", Provider: "p"}
+	svc, err := coresettings.NewService(coresettings.Options{ConfigStore: config.NewMemoryStore(cfg)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := func(id string) {
+		cfg.Model = id
+		if _, err := svc.SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stale := cfg
+	save("saved")
+	a := NewAppStoreWithSettings(&stubFullAppRunner{}, nil, stale, config.NewCatalog(models), svc)
+	save("latest")
+	b := NewAppStoreWithSettings(&stubFullAppRunner{}, nil, stale, config.NewCatalog(models), svc)
+	tt := ui.NewTester(func() {
+		for _, app := range []*AppStore{a, b} {
+			app.Bind(ui.Current())
+			ui.OnCleanup(app.Dispose)
+		}
+	}, 600, 400)
+	defer tt.Close()
+	for _, app := range []*AppStore{a, b} {
+		waitFor(t, tt, time.Second, func() bool { sel, ok := app.Composer.DefaultNewSessionSelection(); return ok && sel.ID == "latest" }, "latest config")
+	}
+}
+
+func TestFirstSendRacedByOtherWorkspace(t *testing.T) {
+	for _, fail := range []bool{true, false} {
+		t.Run(map[bool]string{true: "failure", false: "success"}[fail], func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			r := &draftFirstRunner{interleavedConfigRunner: *newInterleavedConfigRunner(), sendFn: func(ctx context.Context, _ string, _ runner.SendRequest) error {
+				close(started)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-release:
+				}
+				if fail {
+					return errors.New("failed")
+				}
+				return nil
+			}}
+			models := []config.ModelEntry{{ID: "model", Provider: "p"}}
+			makeStore := func() *AppStore {
+				return NewAppStoreWithConfig(r, nil, config.Config{Model: "model", Models: models}, config.NewCatalog(models))
+			}
+			a, b := makeStore(), makeStore()
+			a.CanBindCreated = func(id string) bool { return !b.Chat.OwnsSession(id) }
+			tt := ui.NewTester(func() { a.Bind(ui.Current()); b.Bind(ui.Current()); ui.OnCleanup(a.Dispose); ui.OnCleanup(b.Dispose) }, 600, 400)
+			defer tt.Close()
+			a.Composer.SetDraftCwd("/work")
+			a.Composer.Draft.Set("retry")
+			a.Composer.SubmitSend()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("send did not start")
+			}
+			b.Chat.BindExisting(&runner.SessionSnapshot{SessionID: "auto-1"})
+			want := "retry"
+			if !fail {
+				want = "remaining"
+				a.Composer.Draft.Set(want)
+			}
+			a.Composer.Attachments.Set([]*ImageAttachment{{ID: "new"}})
+			close(release)
+			waitFor(t, tt, time.Second, func() bool { return !a.Composer.Submitting.Peek() }, "send finished")
+			if a.Composer.Draft.Peek() != want || len(a.Composer.Attachments.Peek()) != 1 || a.Chat.OwnsSession("auto-1") || !b.Chat.OwnsSession("auto-1") {
+				t.Fatal("draft or owner lost")
+			}
+		})
+	}
 }

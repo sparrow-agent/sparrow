@@ -61,7 +61,7 @@ type SessionManager struct {
 	closed          bool
 	catalogRev      uint64
 	configRev       uint64
-	pinnedSessionID string
+	pinnedByOwner   map[string]string
 	sessions        map[string]*managedSession
 	deleting        map[string]bool
 	sessionGen      map[string]uint64
@@ -170,11 +170,20 @@ func NewManager(opts Options) (*SessionManager, error) {
 	return m, nil
 }
 
-// SetPinnedSession marks sessionID as immune to idle TTL reaping. Pass "" to unpin.
-func (m *SessionManager) SetPinnedSession(sessionID string) {
+// PinSession replaces one window's idle-reaper protection.
+func (m *SessionManager) PinSession(ownerID, sessionID string) {
 	m.mu.Lock()
-	m.pinnedSessionID = sessionID
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if m.pinnedByOwner == nil {
+		m.pinnedByOwner = make(map[string]string)
+	}
+	m.pinnedByOwner[ownerID] = sessionID
+}
+
+func (m *SessionManager) UnpinOwner(ownerID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.pinnedByOwner, ownerID)
 }
 
 // UpdateCatalog atomically replaces the catalog used for new sessions, context
@@ -1263,7 +1272,7 @@ func (m *SessionManager) DeleteSession(ctx context.Context, sessionID string) er
 	}
 
 	m.emitSession(SessionEvent{SessionID: sessionID, Kind: SessionEventDeleted})
-	m.emitGlobal(GlobalEvent{SessionID: sessionID, ListDirty: true})
+	m.emitGlobal(GlobalEvent{SessionID: sessionID, ListDirty: true, Deleted: true})
 	return nil
 }
 
@@ -2242,3 +2251,6 @@ func truncateTitle(s string, maxRunes int) string {
 	}
 	return string(runes[:maxRunes-1]) + "…"
 }
+
+// CancelAll signals shutdown without waiting for workers during system logout.
+func (m *SessionManager) CancelAll() { m.baseCancel() }

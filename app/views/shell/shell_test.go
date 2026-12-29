@@ -64,7 +64,8 @@ func (r stubAppRunner) SubscribeSnapshot(string, func(runner.SessionEvent)) (*ru
 	}
 	return nil, nil, runner.ErrSessionNotOpen
 }
-func (stubAppRunner) SetPinnedSession(string)                                    {}
+func (stubAppRunner) UnpinOwner(string)                                          {}
+func (stubAppRunner) PinSession(string, string)                                  {}
 func (stubAppRunner) DeleteSession(context.Context, string) error                { return nil }
 func (stubAppRunner) SubscribeGlobal(func(runner.GlobalEvent)) func()            { return func() {} }
 func (stubAppRunner) ActiveStatuses() map[string]runner.SessionStatus            { return nil }

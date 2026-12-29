@@ -87,6 +87,10 @@ type SidebarOptions struct {
 // global pending approvals, search/pending modals, deletion confirmation,
 // and missing-cwd recovery.
 type SidebarState struct {
+	// HostStatuses is fixed before Bind. Desktop windows consume the same snapshot.
+	HostStatuses    bool
+	OpenWindow      func(string)
+	RouteDelete     func(*session.Summary) bool
 	Groups          *ui.Signal[[]projects.ProjectView]
 	SearchQuery     *ui.Signal[string]
 	FilteredGroups  ui.Reader[[]projects.ProjectView]
@@ -160,17 +164,7 @@ func NewSidebarState(r SidebarRunner, proj SidebarProjects, opts SidebarOptions)
 		return flat
 	}, nil)
 
-	pendingCount := ui.NewMemo(func() int {
-		total := 0
-		for _, st := range statuses.Get() {
-			n := st.PendingApprovals
-			if st.State == runner.StateAwaitingApproval && n < 1 {
-				n = 1
-			}
-			total += n
-		}
-		return total
-	})
+	pendingCount := ui.NewMemo(func() int { return CountPending(statuses.Get()) })
 
 	return &SidebarState{
 		Groups:          groups,
@@ -255,7 +249,22 @@ func (s *SidebarState) handleGlobalEvent(ev runner.GlobalEvent) {
 	if s.disposed.Load() {
 		return
 	}
-	if ev.Status != nil {
+	if ev.Deleted {
+		s.postUI(func() {
+			if !s.HostStatuses {
+				next := maps.Clone(s.Statuses.Peek())
+				delete(next, ev.SessionID)
+				s.Statuses.Set(next)
+			}
+			if target := s.DeleteTarget.Peek(); target != nil && target.ID == ev.SessionID {
+				s.DeleteTarget.Set(nil)
+			}
+			if s.opts.OnSessionDeleted != nil {
+				s.opts.OnSessionDeleted(ev.SessionID)
+			}
+		})
+	}
+	if ev.Status != nil && !s.HostStatuses {
 		sid := ev.SessionID
 		st := *ev.Status
 		s.postUI(func() {
@@ -749,6 +758,9 @@ func isBusyRunState(st runner.RunState) bool {
 func (s *SidebarState) ConfirmDelete(summary *session.Summary) {
 	s.DeleteTarget.Set(nil)
 	if summary == nil || s.disposed.Load() || s.runner == nil {
+		return
+	}
+	if s.RouteDelete != nil && s.RouteDelete(summary) {
 		return
 	}
 	if s.IsSessionBusyPeek(summary.ID) {

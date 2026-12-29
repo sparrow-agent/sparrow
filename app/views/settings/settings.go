@@ -16,6 +16,8 @@ type VersionInfo struct{ Version, Commit, Date string }
 
 // Options configures host integrations for the Settings view.
 type Options struct {
+	Resident          *ui.Signal[bool]
+	SetResident       func(bool)
 	OnBack            func()
 	OnReady           func(Navigation)
 	Version           VersionInfo
@@ -67,7 +69,7 @@ func View(st *state.SettingsState, opts Options) {
 		ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
 			ui.TabPanels(
 				selected,
-				func() { renderGeneralTab(st) },
+				func() { renderGeneralTab(st, opts) },
 				func() { renderModelsTab(st) },
 				func() { renderCredentialsTab(st) },
 				func() { renderTrustTab(st, opts) },
@@ -264,14 +266,17 @@ func scrollPage(body func()) {
 	})
 }
 
-func renderGeneralTab(st *state.SettingsState) {
+func renderGeneralTab(st *state.SettingsState, opts Options) {
 	scrollPage(func() {
 		ui.Text("当前项目").Style(theme.TypeSection)
 		ui.Text(func() string { return projectLabel(st.ActiveCwd.Get()) }).Selectable().Style(theme.Body)
 		ui.Text("配置文件").Style(theme.TypeSection)
 		ui.Text(func() string { return st.ConfigSnap.Get().ConfigPath }).Selectable().Style(theme.Body)
 		ui.Text("桌面集成").Style(theme.TypeSection)
-		ui.Text("当前版本关闭工作窗会退出 Sparrow。托盘常驻、开机自启、系统通知和全局快捷键尚未启用。").Style(theme.TypeMeta)
+		if opts.Resident != nil && opts.SetResident != nil {
+			ui.Switch(opts.Resident, "关闭最后一个工作窗后继续运行").Disabled(st.Saving.Get).OnChange(func() { opts.SetResident(opts.Resident.Peek()) })
+			ui.Text("可从 Dock 恢复窗口。关闭此选项后，关闭最后一个工作窗将请求退出。").Style(theme.TypeMeta)
+		}
 	})
 }
 

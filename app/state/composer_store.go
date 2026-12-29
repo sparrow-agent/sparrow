@@ -154,6 +154,7 @@ type ComposerState struct {
 	currentSessionID       string
 	coldDraftEpoch         uint64
 	draftDirEpoch          uint64
+	confirmProject         bool
 	migratedDrafts         map[uint64]string
 	draftsBySession        map[string]string
 	attachmentsBySession   map[string][]*ImageAttachment
@@ -459,6 +460,7 @@ func (s *ComposerState) SetDraftLauncher(l *DraftSessionLauncher) {
 // SetDraftCwd updates the target working directory for cold-launch draft mode.
 func (s *ComposerState) SetDraftCwd(cwd string) {
 	s.draftDirEpoch++
+	s.confirmProject = false
 	s.DraftCwd.Set(strings.TrimSpace(cwd))
 	s.DraftCwdIsFallback.Set(false)
 	s.PendingDraftDirConfirm.Set(nil)
@@ -493,6 +495,7 @@ func (s *ComposerState) ConfirmDraftDirAndSend() {
 	}
 	s.PendingDraftDirConfirm.Set(nil)
 	s.DraftCwdIsFallback.Set(false)
+	s.confirmProject = false
 	s.submitDraftConfirmed(true)
 }
 
@@ -944,12 +947,8 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 			})
 			return
 		}
-		if launcher.StatDir != nil && !launcher.StatDir(cwd) {
-			s.PendingDraftDirConfirm.Set(&DraftDirConfirmPrompt{
-				TargetDir:  cwd,
-				Reason:     "所选工作目录当前不存在或不可访问，请重新选择目录。",
-				IsFallback: false,
-			})
+		if s.confirmProject {
+			s.PendingDraftDirConfirm.Set(&DraftDirConfirmPrompt{TargetDir: cwd, Reason: "将在新窗口所选的项目目录中发起会话。请确认目标目录。", IsFallback: true})
 			return
 		}
 	}
@@ -957,7 +956,6 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 		s.ErrorMsg.Set("请先选择项目目录后再发送")
 		return
 	}
-
 	sel, ok := s.DefaultNewSessionSelection()
 	if !ok || strings.TrimSpace(sel.ID) == "" {
 		msg := "请先配置默认模型后再发送"
@@ -988,6 +986,16 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 	s.ErrorMsg.Set("")
 
 	go func() {
+		if launcher.StatDir != nil && !launcher.StatDir(cwd) {
+			s.postUI(func() {
+				delete(s.submittingBySession, "")
+				s.Submitting.Set(s.submittingBySession[s.currentSessionID])
+				if s.currentSessionID == "" && s.DraftCwd.Peek() == cwd && (launcher.IsLatestNavigation == nil || launcher.IsLatestNavigation(navGen)) {
+					s.PendingDraftDirConfirm.Set(&DraftDirConfirmPrompt{TargetDir: cwd, Reason: "所选工作目录当前不存在或不可访问，请重新选择目录。"})
+				}
+			})
+			return
+		}
 		snap, err := launcher.CreateSession(s.baseCtx, cwd, sel)
 		if err != nil {
 			s.postUI(func() {
@@ -1026,21 +1034,9 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 							remAtts = append(remAtts, a)
 						}
 					}
-					if isLatest {
-						s.migrateColdDraftTo(snap.SessionID)
-						if remDraft != "" {
-							s.draftsBySession[snap.SessionID] = remDraft
-						}
-						if len(remAtts) > 0 {
-							s.attachmentsBySession[snap.SessionID] = remAtts
-						}
-						s.Draft.Set("")
-						s.Attachments.Set(nil)
-						s.ErrorMsg.Set("")
-					} else {
-						s.Draft.Set(remDraft)
-						s.Attachments.Set(remAtts)
-					}
+					s.Draft.Set(remDraft)
+					s.Attachments.Set(remAtts)
+					s.ErrorMsg.Set("")
 				} else {
 					if s.draftsBySession[""] == text {
 						delete(s.draftsBySession, "")
@@ -1059,35 +1055,31 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 						}
 					}
 				}
-				if launcher.OnSessionReady != nil {
-					launcher.OnSessionReady(snap, navGen)
-				}
-				return
 			}
-
-			msg := "发送失败：" + sendErr.Error()
-			if errors.Is(sendErr, runner.ErrExternalConflict) {
-				msg = "会话在外部被修改，请先重新加载后再发送（草稿已保留）。"
+			// Bind first. OnSessionSwitching caches the cold draft. Only move it
+			// (including outstanding attachment decodes) after we actually own
+			// the new session. Otherwise it stays editable in this window.
+			if isLatest && s.currentSessionID == "" && launcher.OnSessionReady != nil {
+				launcher.OnSessionReady(snap, navGen)
+				if s.currentSessionID == snap.SessionID && snap.SessionID != "" {
+					s.migrateColdDraftTo(snap.SessionID)
+					s.Draft.Set(s.draftsBySession[""])
+					s.Attachments.Set(s.attachmentsBySession[""])
+					delete(s.draftsBySession, "")
+					delete(s.attachmentsBySession, "")
+				}
 			}
-			if c := s.uiContext(); c != nil {
-				c.Toast(msg)
-			}
-			if isLatest && s.currentSessionID == "" {
-				// Move the unsent draft, attachments, and in-flight decode target
-				// onto the newly created session so the user can retry with one click.
-				s.migrateColdDraftTo(snap.SessionID)
-				if curDraft := s.Draft.Peek(); curDraft != "" {
-					s.draftsBySession[snap.SessionID] = curDraft
+			if sendErr != nil {
+				msg := "发送失败：" + sendErr.Error()
+				if errors.Is(sendErr, runner.ErrExternalConflict) {
+					msg = "会话在外部被修改，请先重新加载后再发送（草稿已保留）。"
 				}
-				if curAtts := s.Attachments.Peek(); len(curAtts) > 0 {
-					s.attachmentsBySession[snap.SessionID] = slices.Clone(curAtts)
+				if c := s.uiContext(); c != nil {
+					c.Toast(msg)
 				}
-				s.Draft.Set("")
-				s.Attachments.Set(nil)
-				if launcher.OnSessionReady != nil {
-					launcher.OnSessionReady(snap, navGen)
+				if isLatest && (s.currentSessionID == "" || s.currentSessionID == snap.SessionID) {
+					s.ErrorMsg.Set(msg)
 				}
-				s.ErrorMsg.Set(msg)
 			}
 		})
 	}()

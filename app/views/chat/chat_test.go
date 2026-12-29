@@ -150,7 +150,8 @@ func (f *fakeRunner) SubscribeSnapshot(sid string, fn func(runner.SessionEvent))
 	return snap, unsub, nil
 }
 
-func (f *fakeRunner) SetPinnedSession(string) {}
+func (f *fakeRunner) UnpinOwner(string)         {}
+func (f *fakeRunner) PinSession(string, string) {}
 
 func (f *fakeRunner) emit(sid string, ev runner.SessionEvent) {
 	f.mu.Lock()

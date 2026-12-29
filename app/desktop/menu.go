@@ -39,6 +39,7 @@ func (d *desktop) menu() *mygo.Menu {
 			{Role: mygo.RoleHide}, {Role: mygo.RoleHideOthers}, {Role: mygo.RoleUnhide}, mygo.Separator(), {Role: mygo.RoleQuit},
 		}},
 		{Label: "文件", Submenu: []*mygo.MenuItem{
+			{Label: "新建窗口", Accelerator: "CmdOrCtrl+Shift+N", Click: func(*mygo.MenuItem, *mygo.Window) { d.newWork("") }},
 			{Label: "新建会话", Accelerator: "CmdOrCtrl+N", Click: func(_ *mygo.MenuItem, w *mygo.Window) {
 				if e := d.editor; e != nil && w == e.win && e.ctx != nil && e.ctx.FocusInOverlay() {
 					return
