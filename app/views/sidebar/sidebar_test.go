@@ -2,6 +2,7 @@ package sidebar
 
 import (
 	"context"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/sparrow-agent/sparrow/app/theme"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/timeline"
 )
 
 type stubRunner struct {
@@ -110,7 +112,7 @@ func waitFrame(t *testing.T, tt *ui.Tester, timeout time.Duration, cond func() b
 	}
 }
 
-func TestSidebarSearchEmptyProjectCollapseAndTheme(t *testing.T) {
+func TestSidebarProjectCollapseSearchModalAndNewDraft(t *testing.T) {
 	fr := &stubRunner{}
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	fp := &stubProjects{
@@ -131,75 +133,179 @@ func TestSidebarSearchEmptyProjectCollapseAndTheme(t *testing.T) {
 		},
 	}
 
+	newDraftCalled := false
+	var openedID string
 	sb := state.NewSidebarState(fr, fp, state.SidebarOptions{
+		OnNewDraft:    func() { newDraftCalled = true },
+		OnOpenSession: func(id string, _ runner.OpenOptions) { openedID = id },
 		ResolveNewSessionDefaults: func() (state.ModelSelection, bool) {
 			return state.ModelSelection{ID: "claude-sonnet-4", Provider: "anthropic", ThinkingLevel: "medium"}, true
 		},
 	})
-	var pickedTheme theme.Mode
 	tt := ui.NewTester(func() {
 		ui.OnCleanup(sb.Dispose)
 		View(sb, nil, Options{
 			PickDirectory: func(string) (string, error) { return "/work/picked", nil },
-			ApplyTheme: func(m theme.Mode, sig *ui.Signal[theme.Mode]) {
-				pickedTheme = m
-				sig.Set(m)
-			},
-			Now: func() time.Time { return now },
+			Now:           func() time.Time { return now },
 		})
-	}, 320, 720)
+	}, 640, 720)
 	defer tt.Close()
 
 	waitFrame(t, tt, time.Second, func() bool {
-		return tt.HasText("Refactor router") && tt.HasText("empty-proj") && tt.HasText("暂无会话")
-	}, "groups and empty project rendered")
+		return tt.HasText("Refactor router") && tt.HasText("empty-proj") && tt.HasText("最近会话")
+	}, "groups and recent sessions rendered")
 
-	// Collapse and expand group.
+	// Global new session enters draft screen rather than opening directory picker.
+	if err := tt.Click("新建会话"); err != nil {
+		t.Fatalf("click new session: %v", err)
+	}
+	if !newDraftCalled {
+		t.Fatal("expected OnNewDraft called")
+	}
+
+	// Project-level "+" creates a session directly in that project's cwd.
+	if err := tt.Click("在 alpha 新建会话"); err != nil {
+		t.Fatalf("click project plus: %v", err)
+	}
+	waitFrame(t, tt, time.Second, func() bool {
+		fr.mu.Lock()
+		defer fr.mu.Unlock()
+		return len(fr.createCalls) == 1 && fr.createCalls[0].Cwd == "/work/alpha"
+	}, "new session created directly in alpha")
+
+	// Collapse project group hides its row under project tree (recent section still shows it).
 	if err := tt.Click("alpha"); err != nil {
 		t.Fatalf("collapse alpha: %v", err)
 	}
 	tt.Frame()
-	if tt.HasText("Refactor router") {
-		t.Fatal("expected session hidden when collapsed")
-	}
-	if err := tt.Click("alpha"); err != nil {
-		t.Fatalf("expand alpha: %v", err)
-	}
-	tt.Frame()
-	if !tt.HasText("Refactor router") {
-		t.Fatal("expected session visible after expand")
+	if !sb.CollapsedSignal("/work/alpha").Peek() {
+		t.Fatal("expected alpha collapsed")
 	}
 
-	// Search by model keyword and clear.
+	// Search modal filters by model keyword, opens on click, and clears cleanly.
+	if err := tt.Click("搜索会话"); err != nil {
+		t.Fatalf("open search modal: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("范围：项目名、目录路径、会话标题、服务商、模型与标识（不含消息正文）") {
+		t.Fatalf("expected search scope hint, texts=%v", tt.Texts())
+	}
 	sb.SearchQuery.Set("sonnet")
 	tt.Frame()
-	if !tt.HasText("Refactor router") || tt.HasText("empty-proj") {
-		t.Fatalf("unexpected search results: %v", tt.Texts())
+	if !tt.HasText("Refactor router") {
+		t.Fatalf("expected search match in modal, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("清空搜索"); err != nil {
 		t.Fatalf("clear search: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("empty-proj") {
-		t.Fatal("expected empty-proj restored after clearing search")
+	if err := tt.Click("关闭搜索"); err != nil {
+		t.Fatalf("close search: %v", err)
+	}
+	tt.Frame()
+
+	// Re-open search and click result to navigate.
+	sb.SearchOpen.Set(true)
+	tt.Frame()
+	sb.SearchQuery.Set("router")
+	tt.Frame()
+	if err := tt.Click("Refactor router"); err != nil {
+		t.Fatalf("click search result: %v", err)
+	}
+	tt.Frame()
+	if openedID != "s1" || sb.SearchOpen.Peek() {
+		t.Fatalf("expected openedID=s1 and search closed, got id=%q open=%v", openedID, sb.SearchOpen.Peek())
 	}
 
-	// New session via directory picker.
-	if err := tt.Click("新建会话"); err != nil {
-		t.Fatalf("click new session: %v", err)
+	for _, dark := range []bool{false, true, false} {
+		tt.SetDark(dark)
+		tt.Frame()
+	}
+
+	if owns := tt.OwnedWrites(); len(owns) != 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", owns)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}
+
+func TestSidebarPendingApprovalsSurviveCollapseAndJump(t *testing.T) {
+	fr := &stubRunner{}
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	fp := &stubProjects{
+		groups: []projects.ProjectView{
+			{
+				Cwd:    "/work/alpha",
+				Name:   "alpha",
+				Exists: true,
+				Sessions: []session.Summary{
+					{ID: "s1", Title: "Verify restore", UpdatedAt: now.Add(-2 * time.Minute)},
+				},
+			},
+		},
+	}
+
+	var openedID string
+	sb := state.NewSidebarState(fr, fp, state.SidebarOptions{
+		OnOpenSession: func(id string, _ runner.OpenOptions) { openedID = id },
+		SnapshotSession: func(sid string) (*runner.SessionSnapshot, error) {
+			if sid != "s1" {
+				return nil, runner.ErrSessionNotOpen
+			}
+			return &runner.SessionSnapshot{
+				SessionID: "s1",
+				Cwd:       "/work/alpha",
+				Timeline: timeline.Snapshot{
+					Items: []timeline.Item{
+						{
+							ID:        "approval:a1",
+							Kind:      timeline.ItemApproval,
+							Timestamp: now.Add(-30 * time.Second),
+							Approval: &timeline.ApprovalItem{
+								ApprovalID: "a1",
+								ToolName:   "bash",
+								Summary:    "go test ./session/...",
+								WorkingDir: "/work/alpha",
+								Status:     timeline.ApprovalPending,
+							},
+						},
+					},
+				},
+			}, nil
+		},
+	})
+	tt := ui.NewTester(func() {
+		ui.OnCleanup(sb.Dispose)
+		View(sb, nil, Options{
+			Now: func() time.Time { return now },
+		})
+	}, 640, 720)
+	defer tt.Close()
+
+	waitFrame(t, tt, time.Second, func() bool { return tt.HasText("Verify restore") }, "session rendered")
+
+	// Collapse project first, then emit awaiting_approval -> global count still visible.
+	if err := tt.Click("alpha"); err != nil {
+		t.Fatalf("collapse alpha: %v", err)
+	}
+	ap := runner.SessionStatus{SessionID: "s1", State: runner.StateAwaitingApproval, PendingApprovals: 1}
+	fr.emitGlobal(runner.GlobalEvent{SessionID: "s1", Status: &ap})
+	waitFrame(t, tt, time.Second, func() bool { return sb.PendingCount.Get() == 1 && tt.HasText("待审批") }, "pending count updated")
+
+	if err := tt.Click("待处理 1"); err != nil {
+		t.Fatalf("open pending modal: %v", err)
 	}
 	waitFrame(t, tt, time.Second, func() bool {
-		fr.mu.Lock()
-		defer fr.mu.Unlock()
-		return len(fr.createCalls) == 1 && fr.createCalls[0].Cwd == "/work/picked"
-	}, "new session created from picked dir")
+		return tt.HasText("待审批操作") && tt.HasText("go test ./session/...")
+	}, "pending modal lists approval")
 
-	// Theme button triggers injected ApplyTheme (never touches mygo.Theme.SetSource).
-	if err := tt.Click("Dark"); err != nil {
-		t.Fatalf("click Dark theme: %v", err)
+	if err := tt.Click("Verify restore bash"); err != nil {
+		t.Fatalf("click pending approval item: %v", err)
 	}
-	if pickedTheme != theme.ModeDark {
-		t.Fatalf("expected ModeDark, got %v", pickedTheme)
+	tt.Frame()
+	if openedID != "s1" || sb.PendingOpen.Peek() {
+		t.Fatalf("expected jump to s1 and modal closed, got id=%q open=%v", openedID, sb.PendingOpen.Peek())
 	}
 
 	if owns := tt.OwnedWrites(); len(owns) != 0 {
@@ -236,31 +342,30 @@ func TestSidebarDeleteConfirmAndBusyDisable(t *testing.T) {
 
 	waitFrame(t, tt, time.Second, func() bool { return tt.HasText("Idle chat") }, "session rendered")
 
-	// Mark running -> shows spinner & blocks delete.
+	// Mark running -> shows spinner & blocks confirm delete.
 	st := runner.SessionStatus{SessionID: "s1", State: runner.StateRunning}
 	fr.emitGlobal(runner.GlobalEvent{SessionID: "s1", Status: &st})
 	waitFrame(t, tt, time.Second, func() bool { return sb.IsSessionBusyPeek("s1") }, "s1 marked running")
-	_ = tt.Click("删除会话 s1")
+	target := fp.groups[0].Sessions[0]
+	sb.ConfirmDelete(&target)
 	tt.Frame()
-	if tt.HasText("删除后无法恢复磁盘上的会话记录。") {
-		t.Fatal("delete dialog must not open while session is running")
+	fr.mu.Lock()
+	delWhileBusy := len(fr.deleteCalls)
+	fr.mu.Unlock()
+	if delWhileBusy != 0 {
+		t.Fatal("must not delete while session is running")
 	}
 
-	// Mark awaiting approval -> badge visible.
-	ap := runner.SessionStatus{SessionID: "s1", State: runner.StateAwaitingApproval, PendingApprovals: 1}
-	fr.emitGlobal(runner.GlobalEvent{SessionID: "s1", Status: &ap})
-	waitFrame(t, tt, time.Second, func() bool { return tt.HasText("待审批") }, "awaiting approval badge")
-
-	// Return to idle -> delete confirm Cancel does not delete.
+	// Return to idle -> delete confirm dialog shows project + irreversible warning.
 	idle := runner.SessionStatus{SessionID: "s1", State: runner.StateIdle}
 	fr.emitGlobal(runner.GlobalEvent{SessionID: "s1", Status: &idle})
 	waitFrame(t, tt, time.Second, func() bool { return !sb.IsSessionBusyPeek("s1") }, "s1 idle")
 
-	if err := tt.Click("删除会话 s1"); err != nil {
-		t.Fatalf("click delete: %v", err)
-	}
-	waitFrame(t, tt, time.Second, func() bool { return tt.HasText("Cancel") && tt.HasText("Delete") }, "alert dialog open")
-	if err := tt.Click("Cancel"); err != nil {
+	sb.DeleteTarget.Set(&target)
+	waitFrame(t, tt, time.Second, func() bool {
+		return tt.HasText("取消") && tt.HasText("删除") && tt.HasText("项目：alpha · 将删除磁盘上的会话记录，无法恢复。")
+	}, "delete alert dialog open")
+	if err := tt.Click("取消"); err != nil {
 		t.Fatalf("click cancel: %v", err)
 	}
 	tt.Frame()
@@ -268,15 +373,13 @@ func TestSidebarDeleteConfirmAndBusyDisable(t *testing.T) {
 	delAfterCancel := len(fr.deleteCalls)
 	fr.mu.Unlock()
 	if delAfterCancel != 0 {
-		t.Fatalf("expected 0 deletes after Cancel, got %d", delAfterCancel)
+		t.Fatalf("expected 0 deletes after cancel, got %d", delAfterCancel)
 	}
 
-	// Open again and click Delete -> invokes DeleteSession.
-	if err := tt.Click("删除会话 s1"); err != nil {
-		t.Fatalf("click delete again: %v", err)
-	}
-	waitFrame(t, tt, time.Second, func() bool { return tt.HasText("Delete") }, "alert dialog reopened")
-	if err := tt.Click("Delete"); err != nil {
+	// Open again and confirm delete.
+	sb.DeleteTarget.Set(&target)
+	waitFrame(t, tt, time.Second, func() bool { return tt.HasText("删除") }, "delete alert dialog reopened")
+	if err := tt.Click("删除"); err != nil {
 		t.Fatalf("click confirm delete: %v", err)
 	}
 	waitFrame(t, tt, time.Second, func() bool {
@@ -293,11 +396,12 @@ func TestSidebarDeleteConfirmAndBusyDisable(t *testing.T) {
 	}
 }
 
-func TestSidebarMissingCwdDialogBranches(t *testing.T) {
+func TestSidebarMissingCwdDialogBranchesAndFallbackPath(t *testing.T) {
 	fr := &stubRunner{}
 	fp := &stubProjects{}
 	var openedID string
 	var openedOpts runner.OpenOptions
+	homeDir, _ := os.UserHomeDir()
 
 	sb := state.NewSidebarState(fr, fp, state.SidebarOptions{
 		OnOpenSession: func(id string, opts runner.OpenOptions) {
@@ -309,16 +413,15 @@ func TestSidebarMissingCwdDialogBranches(t *testing.T) {
 		ui.OnCleanup(sb.Dispose)
 		View(sb, nil, Options{
 			PickDirectory: func(string) (string, error) { return "/work/fork-target", nil },
-			ApplyTheme:    func(m theme.Mode, sig *ui.Signal[theme.Mode]) { sig.Set(m) },
 		})
 	}, 640, 640)
 	defer tt.Close()
 
-	// Cancel branch.
+	// Cancel branch shows BOTH original and fallback paths.
 	sb.ShowMissingCwd("old-1", &session.MissingCwdError{SessionID: "old-1", OriginalCwd: "/deleted/repo"})
 	waitFrame(t, tt, time.Second, func() bool {
-		return tt.HasText("/deleted/repo") && tt.HasText("继续打开（Continue）")
-	}, "missing cwd modal open")
+		return tt.HasText("/deleted/repo") && tt.HasText("继续打开将回退至") && (homeDir == "" || tt.HasText(homeDir))
+	}, "missing cwd modal shows both original and fallback paths")
 	if err := tt.Click("取消"); err != nil {
 		t.Fatalf("click cancel: %v", err)
 	}
@@ -340,8 +443,8 @@ func TestSidebarMissingCwdDialogBranches(t *testing.T) {
 
 	// Fork branch.
 	sb.ShowMissingCwd("old-2", &session.MissingCwdError{SessionID: "old-2", OriginalCwd: "/deleted/repo2"})
-	waitFrame(t, tt, time.Second, func() bool { return tt.HasText("Fork 到新目录…") }, "modal open for fork")
-	if err := tt.Click("Fork 到新目录…"); err != nil {
+	waitFrame(t, tt, time.Second, func() bool { return tt.HasText("选择其他目录分叉…") }, "modal open for fork")
+	if err := tt.Click("选择其他目录分叉…"); err != nil {
 		t.Fatalf("click fork: %v", err)
 	}
 	waitFrame(t, tt, time.Second, func() bool {

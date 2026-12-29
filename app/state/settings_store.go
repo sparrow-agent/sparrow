@@ -118,7 +118,14 @@ type TemplatePreview struct {
 	Body    string
 }
 
-// SettingsState manages reactive state for the 4-tab Settings & Extensions center.
+// CredentialBindRetry tracks a credential that was saved successfully while
+// its Provider binding failed, so the user can retry only the binding step.
+type CredentialBindRetry struct {
+	Provider string
+	CredName string
+}
+
+// SettingsState manages reactive state for the Settings & Extensions center.
 type SettingsState struct {
 	ActiveTab *ui.Signal[int]
 	Loading   *ui.Signal[bool]
@@ -128,36 +135,43 @@ type SettingsState struct {
 	ActiveCwd *ui.Signal[string]
 
 	// Tab 1: Models & Provider.
-	ConfigSnap          *ui.Signal[settings.ConfigSnapshot]
-	Models              *ui.Signal[[]config.ModelEntry]
-	Diagnostics         *ui.Signal[[]config.Diagnostic]
-	DefaultModel        *ui.Signal[string]
-	DefaultThinking     *ui.Signal[string]
-	DefaultProvider     *ui.Signal[string]
-	DefaultProtocol     *ui.Signal[string]
-	DefaultBaseURL      *ui.Signal[string]
-	DefaultCredential   *ui.Signal[string]
-	DefaultModelOptions ui.Reader[[]string]
-	EditingModel        *ui.Signal[*ModelDraft]
-	DiscoverOpen        *ui.Signal[bool]
-	Discovering         *ui.Signal[bool]
-	DiscoverProvider    *ui.Signal[string]
-	DiscoverBaseURL     *ui.Signal[string]
-	DiscoverProtocol    *ui.Signal[string]
-	DiscoverCredential  *ui.Signal[string]
-	Discovered          *ui.Signal[[]config.ModelEntry]
-	DiscoverSelected    *ui.Signal[map[string]bool]
-	DiscoverError       *ui.Signal[string]
+	ConfigSnap            *ui.Signal[settings.ConfigSnapshot]
+	Models                *ui.Signal[[]config.ModelEntry]
+	Diagnostics           *ui.Signal[[]config.Diagnostic]
+	DefaultModel          *ui.Signal[string]
+	DefaultThinking       *ui.Signal[string]
+	DefaultProvider       *ui.Signal[string]
+	DefaultProtocol       *ui.Signal[string]
+	DefaultBaseURL        *ui.Signal[string]
+	DefaultCredential     *ui.Signal[string]
+	DefaultModelOptions   ui.Reader[[]string]
+	DefaultsDirty         ui.Reader[bool]
+	EditingModel          *ui.Signal[*ModelDraft]
+	DiscoverOpen          *ui.Signal[bool]
+	Discovering           *ui.Signal[bool]
+	DiscoverProvider      *ui.Signal[string]
+	DiscoverBaseURL       *ui.Signal[string]
+	DiscoverProtocol      *ui.Signal[string]
+	DiscoverCredential    *ui.Signal[string]
+	Discovered            *ui.Signal[[]config.ModelEntry]
+	DiscoverSelected      *ui.Signal[map[string]bool]
+	DiscoverSelectedCount ui.Reader[int]
+	DiscoverError         *ui.Signal[string]
 
 	// Tab 2: Credentials.
-	CredOverview *ui.Signal[settings.CredentialOverview]
-	CredModal    *ui.Signal[*CredentialDraft]
+	CredOverview     *ui.Signal[settings.CredentialOverview]
+	CredModal        *ui.Signal[*CredentialDraft]
+	PendingBindRetry *ui.Signal[*CredentialBindRetry]
 
 	// Tab 3: Directory Trust.
-	TrustedDirs  *ui.Signal[[]trust.Entry]
-	TrustPending *ui.Signal[map[string]bool]
+	TrustedDirs        *ui.Signal[[]trust.Entry]
+	TrustPending       *ui.Signal[map[string]bool]
+	TrustRevokedNotice *ui.Signal[string]
 
-	// Tab 4: Extensions.
+	// Unsaved navigation guard for external exits (⌘N, sidebar clicks, pending jump).
+	PendingLeave     *ui.Signal[bool]
+	leaveFn          func()
+	leaveSeq         atomic.Uint64
 	Extensions       *ui.Signal[settings.ExtensionsSnapshot]
 	ExtSubTab        *ui.Signal[int]
 	SelectedSkill    *ui.Signal[*config.SkillDetail]
@@ -184,6 +198,7 @@ type SettingsState struct {
 	discoverGen       atomic.Uint64
 	discoverCancelGen uint64
 	discoverCancel    context.CancelFunc
+	discoverReqKey    string
 	probeCancelByID   map[string]context.CancelFunc
 
 	// UI-thread only monotonic revision guard for ConfigSnapshot.
@@ -203,6 +218,40 @@ func NewSettingsState(svc SettingsService) *SettingsState {
 	configSnap := ui.NewSignalFunc(settings.ConfigSnapshot{}, nil)
 	models := ui.NewSignalFunc([]config.ModelEntry(nil), nil)
 	defaultModel := ui.NewSignal("")
+	defaultThinking := ui.NewSignal("off")
+	defaultProvider := ui.NewSignal("")
+	defaultProtocol := ui.NewSignal("")
+	defaultBaseURL := ui.NewSignal("")
+	defaultCredential := ui.NewSignal("")
+	discoverSelected := ui.NewSignalFunc(map[string]bool(nil), nil)
+
+	defaultsDirty := ui.NewMemo(func() bool {
+		cfg := configSnap.Get().Config
+		wantThink := strings.TrimSpace(cfg.ThinkingLevel)
+		if wantThink == "" {
+			wantThink = "off"
+		}
+		gotThink := strings.TrimSpace(defaultThinking.Get())
+		if gotThink == "" {
+			gotThink = "off"
+		}
+		return strings.TrimSpace(defaultModel.Get()) != strings.TrimSpace(cfg.Model) ||
+			gotThink != wantThink ||
+			strings.TrimSpace(defaultProvider.Get()) != strings.TrimSpace(cfg.Provider) ||
+			strings.TrimSpace(defaultProtocol.Get()) != strings.TrimSpace(cfg.Protocol) ||
+			strings.TrimSpace(defaultBaseURL.Get()) != strings.TrimSpace(cfg.BaseURL) ||
+			strings.TrimSpace(defaultCredential.Get()) != strings.TrimSpace(cfg.Credential)
+	})
+
+	discoverSelectedCount := ui.NewMemo(func() int {
+		n := 0
+		for _, v := range discoverSelected.Get() {
+			if v {
+				n++
+			}
+		}
+		return n
+	})
 
 	defaultModelOptions := ui.NewMemoFunc(func() []string {
 		seen := make(map[string]bool)
@@ -230,49 +279,54 @@ func NewSettingsState(svc SettingsService) *SettingsState {
 	})
 
 	return &SettingsState{
-		ActiveTab:           ui.NewSignal(0),
-		Loading:             ui.NewSignal(false),
-		Saving:              ui.NewSignal(false),
-		ErrorMsg:            ui.NewSignal(""),
-		NoticeMsg:           ui.NewSignal(""),
-		ActiveCwd:           ui.NewSignal(""),
-		ConfigSnap:          configSnap,
-		Models:              models,
-		Diagnostics:         ui.NewSignalFunc([]config.Diagnostic(nil), nil),
-		DefaultModel:        defaultModel,
-		DefaultThinking:     ui.NewSignal("off"),
-		DefaultProvider:     ui.NewSignal(""),
-		DefaultProtocol:     ui.NewSignal(""),
-		DefaultBaseURL:      ui.NewSignal(""),
-		DefaultCredential:   ui.NewSignal(""),
-		DefaultModelOptions: defaultModelOptions,
-		EditingModel:        ui.NewSignal[*ModelDraft](nil),
-		DiscoverOpen:        ui.NewSignal(false),
-		Discovering:         ui.NewSignal(false),
-		DiscoverProvider:    ui.NewSignal("openrouter"),
-		DiscoverBaseURL:     ui.NewSignal("https://openrouter.ai/api/v1"),
-		DiscoverProtocol:    ui.NewSignal("openai"),
-		DiscoverCredential:  ui.NewSignal(""),
-		Discovered:          ui.NewSignalFunc([]config.ModelEntry(nil), nil),
-		DiscoverSelected:    ui.NewSignalFunc(map[string]bool(nil), nil),
-		DiscoverError:       ui.NewSignal(""),
-		CredOverview:        ui.NewSignalFunc(settings.CredentialOverview{}, nil),
-		CredModal:           ui.NewSignal[*CredentialDraft](nil),
-		TrustedDirs:         ui.NewSignalFunc([]trust.Entry(nil), nil),
-		TrustPending:        ui.NewSignalFunc(map[string]bool(nil), nil),
-		Extensions:          ui.NewSignalFunc(settings.ExtensionsSnapshot{}, nil),
-		ExtSubTab:           ui.NewSignal(0),
-		SelectedSkill:       ui.NewSignal[*config.SkillDetail](nil),
-		LoadingSkill:        ui.NewSignal(false),
-		SelectedTemplate:    ui.NewSignal[*TemplatePreview](nil),
-		LoadingTemplate:     ui.NewSignal(false),
-		ProbedPlugins:       ui.NewSignalFunc(map[string]config.PluginDetail(nil), nil),
-		ProbingPlugin:       ui.NewSignal(""),
-		svc:                 svc,
-		baseCtx:             baseCtx,
-		baseCancel:          baseCancel,
-		probeCancelByID:     make(map[string]context.CancelFunc),
-		trustPendingCnts:    make(map[string]int),
+		ActiveTab:             ui.NewSignal(0),
+		Loading:               ui.NewSignal(false),
+		Saving:                ui.NewSignal(false),
+		ErrorMsg:              ui.NewSignal(""),
+		NoticeMsg:             ui.NewSignal(""),
+		ActiveCwd:             ui.NewSignal(""),
+		ConfigSnap:            configSnap,
+		Models:                models,
+		Diagnostics:           ui.NewSignalFunc([]config.Diagnostic(nil), nil),
+		DefaultModel:          defaultModel,
+		DefaultThinking:       defaultThinking,
+		DefaultProvider:       defaultProvider,
+		DefaultProtocol:       defaultProtocol,
+		DefaultBaseURL:        defaultBaseURL,
+		DefaultCredential:     defaultCredential,
+		DefaultModelOptions:   defaultModelOptions,
+		DefaultsDirty:         defaultsDirty,
+		EditingModel:          ui.NewSignal[*ModelDraft](nil),
+		DiscoverOpen:          ui.NewSignal(false),
+		Discovering:           ui.NewSignal(false),
+		DiscoverProvider:      ui.NewSignal("openrouter"),
+		DiscoverBaseURL:       ui.NewSignal("https://openrouter.ai/api/v1"),
+		DiscoverProtocol:      ui.NewSignal("openai"),
+		DiscoverCredential:    ui.NewSignal(""),
+		Discovered:            ui.NewSignalFunc([]config.ModelEntry(nil), nil),
+		DiscoverSelected:      discoverSelected,
+		DiscoverSelectedCount: discoverSelectedCount,
+		DiscoverError:         ui.NewSignal(""),
+		CredOverview:          ui.NewSignalFunc(settings.CredentialOverview{}, nil),
+		CredModal:             ui.NewSignal[*CredentialDraft](nil),
+		PendingBindRetry:      ui.NewSignal[*CredentialBindRetry](nil),
+		TrustedDirs:           ui.NewSignalFunc([]trust.Entry(nil), nil),
+		TrustPending:          ui.NewSignalFunc(map[string]bool(nil), nil),
+		TrustRevokedNotice:    ui.NewSignal(""),
+		PendingLeave:          ui.NewSignal(false),
+		Extensions:            ui.NewSignalFunc(settings.ExtensionsSnapshot{}, nil),
+		ExtSubTab:             ui.NewSignal(0),
+		SelectedSkill:         ui.NewSignal[*config.SkillDetail](nil),
+		LoadingSkill:          ui.NewSignal(false),
+		SelectedTemplate:      ui.NewSignal[*TemplatePreview](nil),
+		LoadingTemplate:       ui.NewSignal(false),
+		ProbedPlugins:         ui.NewSignalFunc(map[string]config.PluginDetail(nil), nil),
+		ProbingPlugin:         ui.NewSignal(""),
+		svc:                   svc,
+		baseCtx:               baseCtx,
+		baseCancel:            baseCancel,
+		probeCancelByID:       make(map[string]context.CancelFunc),
+		trustPendingCnts:      make(map[string]int),
 	}
 }
 
@@ -398,9 +452,115 @@ func (s *SettingsState) applyConfigSnapshot(snap settings.ConfigSnapshot) bool {
 	return true
 }
 
+// RequestLeave triggers the unsaved-defaults dialog when DefaultsDirty is true,
+// storing fn to run only after the user explicitly discards or successfully saves.
+// Returns true if leaving was intercepted, false if caller may proceed immediately.
+func (s *SettingsState) RequestLeave(fn func()) bool {
+	if s == nil || !s.DefaultsDirty.Peek() {
+		return false
+	}
+	s.mu.Lock()
+	s.leaveFn = fn
+	s.leaveSeq.Add(1)
+	s.mu.Unlock()
+	s.PendingLeave.Set(true)
+	return true
+}
+
+// LeaveSeq returns the monotonic sequence number of the latest external leave intent.
+func (s *SettingsState) LeaveSeq() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.leaveSeq.Load()
+}
+
+// TakeLeaveAction retrieves and clears the queued leave callback.
+func (s *SettingsState) TakeLeaveAction() func() {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	fn := s.leaveFn
+	s.leaveFn = nil
+	s.mu.Unlock()
+	s.PendingLeave.Set(false)
+	return fn
+}
+
+// ClearLeaveAction cancels any queued leave callback.
+func (s *SettingsState) ClearLeaveAction() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.leaveFn = nil
+	s.mu.Unlock()
+	s.PendingLeave.Set(false)
+}
+
+// DiscardDefaults reverts unsaved top-level default edits back to the last
+// loaded ConfigSnapshot.
+func (s *SettingsState) DiscardDefaults() {
+	if s.disposed.Load() {
+		return
+	}
+	cfg := s.ConfigSnap.Peek().Config
+	s.DefaultModel.Set(strings.TrimSpace(cfg.Model))
+	th := strings.TrimSpace(cfg.ThinkingLevel)
+	if th == "" {
+		th = "off"
+	}
+	s.DefaultThinking.Set(th)
+	s.DefaultProvider.Set(strings.TrimSpace(cfg.Provider))
+	s.DefaultProtocol.Set(strings.TrimSpace(cfg.Protocol))
+	s.DefaultBaseURL.Set(strings.TrimSpace(cfg.BaseURL))
+	s.DefaultCredential.Set(strings.TrimSpace(cfg.Credential))
+}
+
+// ClearDiscoveredResults immediately invalidates stale discovery results,
+// advances discoverGen, and cancels any in-flight discovery request when the
+// target provider, endpoint, protocol, or credential reference changes.
+func (s *SettingsState) ClearDiscoveredResults() {
+	if s.disposed.Load() {
+		return
+	}
+	s.discoverGen.Add(1)
+	s.mu.Lock()
+	cancel := s.discoverCancel
+	s.discoverCancel = nil
+	s.discoverCancelGen = 0
+	s.discoverReqKey = ""
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.Discovering.Set(false)
+	s.Discovered.Set(nil)
+	s.DiscoverSelected.Set(map[string]bool{})
+	s.DiscoverError.Set("")
+}
+
+func (s *SettingsState) currentDiscoverKey() string {
+	return strings.TrimSpace(s.DiscoverProvider.Peek()) + "\x00" +
+		strings.TrimSpace(s.DiscoverBaseURL.Peek()) + "\x00" +
+		strings.TrimSpace(s.DiscoverProtocol.Peek()) + "\x00" +
+		strings.TrimSpace(s.DiscoverCredential.Peek())
+}
+
 // SaveDefaults validates and persists top-level default connection/model fields.
 func (s *SettingsState) SaveDefaults() {
+	s.SaveDefaultsWithDone(nil)
+}
+
+// SaveDefaultsWithDone persists top-level default fields and reports actual
+// success/failure via onDone on the UI thread (calling onDone(false) immediately
+// if another save is already in progress).
+func (s *SettingsState) SaveDefaultsWithDone(onDone func(ok bool)) {
 	if s.disposed.Load() || s.svc == nil || s.Saving.Peek() {
+		if onDone != nil {
+			onDone(false)
+		}
 		return
 	}
 	cfg := config.Config{
@@ -411,9 +571,9 @@ func (s *SettingsState) SaveDefaults() {
 		BaseURL:       strings.TrimSpace(s.DefaultBaseURL.Peek()),
 		Credential:    strings.TrimSpace(s.DefaultCredential.Peek()),
 	}
-	s.runConfigSave("已保存默认设置", func() (settings.ConfigSnapshot, error) {
+	s.runConfigSaveWithDone("已保存默认设置", func() (settings.ConfigSnapshot, error) {
 		return s.svc.SaveConfig(cfg)
-	})
+	}, onDone)
 }
 
 // SetDefaultModel sets the active default model and provider.
@@ -551,6 +711,7 @@ func (s *SettingsState) RunDiscoverModels() {
 		Protocol:   strings.TrimSpace(s.DiscoverProtocol.Peek()),
 		Credential: strings.TrimSpace(s.DiscoverCredential.Peek()),
 	}
+	reqKey := s.currentDiscoverKey()
 	gen := s.discoverGen.Add(1)
 	ctx, cancel := context.WithTimeout(s.baseCtx, discoverTimeout)
 	s.mu.Lock()
@@ -559,6 +720,7 @@ func (s *SettingsState) RunDiscoverModels() {
 	}
 	s.discoverCancel = cancel
 	s.discoverCancelGen = gen
+	s.discoverReqKey = reqKey
 	s.mu.Unlock()
 
 	s.Discovering.Set(true)
@@ -571,6 +733,9 @@ func (s *SettingsState) RunDiscoverModels() {
 		found, err := s.svc.DiscoverModels(ctx, req)
 		s.postUI(func() {
 			if s.discoverGen.Load() != gen {
+				return
+			}
+			if s.currentDiscoverKey() != reqKey {
 				return
 			}
 			s.mu.Lock()
@@ -616,9 +781,18 @@ func (s *SettingsState) SelectAllDiscovered(selected bool) {
 	s.DiscoverSelected.Set(next)
 }
 
-// ImportSelectedModels writes all checked discovered models into [[models]].
+// ImportSelectedModels writes all checked discovered models into [[models]]
+// only if they still match the active discovery connection configuration.
 func (s *SettingsState) ImportSelectedModels() {
 	if s.disposed.Load() || s.svc == nil || s.Saving.Peek() {
+		return
+	}
+	s.mu.Lock()
+	reqKey := s.discoverReqKey
+	s.mu.Unlock()
+	if reqKey != "" && reqKey != s.currentDiscoverKey() {
+		s.ClearDiscoveredResults()
+		s.DiscoverError.Set("连接配置已变更，请重新拉取模型后再导入。")
 		return
 	}
 	sel := s.DiscoverSelected.Peek()
@@ -779,10 +953,13 @@ func (s *SettingsState) SaveCredential() {
 			}
 			switch {
 			case bindProvider != "" && bindErr != nil:
+				s.PendingBindRetry.Set(&CredentialBindRetry{Provider: bindProvider, CredName: name})
 				s.ErrorMsg.Set("凭证已保存，但绑定 Provider 失败：" + bindErr.Error())
 			case bindProvider != "" && bound:
+				s.PendingBindRetry.Set(nil)
 				s.setNotice("已保存并绑定 Provider " + bindProvider + " 凭证：" + name)
 			case bindProvider != "" && !bound:
+				s.PendingBindRetry.Set(nil)
 				s.setNotice("已保存命名凭证 " + name + "；当前默认 Provider 为其他服务商，请在模型配置中将 Credential 设为 " + name + " 完成绑定")
 			default:
 				s.setNotice("已保存凭证：" + name)
@@ -852,6 +1029,41 @@ func (s *SettingsState) ClearInlineAPIKey() {
 	}()
 }
 
+// RetryBindProviderCredential retries only BindProviderCredential for a
+// credential that already succeeded saving, without asking for the secret again.
+func (s *SettingsState) RetryBindProviderCredential() {
+	pending := s.PendingBindRetry.Peek()
+	if pending == nil || s.disposed.Load() || s.svc == nil || s.Saving.Peek() {
+		return
+	}
+	s.Saving.Set(true)
+	s.ErrorMsg.Set("")
+	prov, name := pending.Provider, pending.CredName
+	go func() {
+		snap, bound, bindErr := s.svc.BindProviderCredential(prov, name)
+		ov, ovErr := s.svc.CredentialOverview()
+		s.postUI(func() {
+			s.Saving.Set(false)
+			if bindErr != nil {
+				s.ErrorMsg.Set("重试绑定 Provider 失败：" + bindErr.Error())
+				return
+			}
+			s.PendingBindRetry.Set(nil)
+			if s.applyConfigSnapshot(snap) {
+				s.configEpoch.Add(1)
+			}
+			if ovErr == nil {
+				s.CredOverview.Set(ov)
+			}
+			if bound {
+				s.setNotice("已绑定 Provider " + prov + " 凭证：" + name)
+			} else {
+				s.setNotice("未找到需更新绑定的 Provider " + prov + " 配置项")
+			}
+		})
+	}()
+}
+
 // SetDirectoryTrust enqueues a serialized trust update for dir so rapid
 // grant-then-revoke actions cannot persist out of order.
 func (s *SettingsState) SetDirectoryTrust(dir string, dec trust.Decision) {
@@ -877,6 +1089,15 @@ func (s *SettingsState) ForgetDirectoryTrust(dir string) {
 		forget:    true,
 		activeCwd: s.ActiveCwd.Peek(),
 	})
+}
+
+func isDirTrustedInList(dirs []trust.Entry, dir string) bool {
+	for _, e := range dirs {
+		if e.Path == dir && e.Decision == trust.Trusted {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *SettingsState) enqueueTrustOp(op trustOp) {
@@ -917,6 +1138,8 @@ func (s *SettingsState) drainTrustQueue() {
 		s.trustQ = s.trustQ[1:]
 		s.trustMu.Unlock()
 
+		beforeDirs := s.svc.ListTrustedDirs()
+		wasTrusted := isDirTrustedInList(beforeDirs, op.dir)
 		var err error
 		if op.forget {
 			err = s.svc.ForgetDirectoryTrust(op.dir)
@@ -924,6 +1147,7 @@ func (s *SettingsState) drainTrustQueue() {
 			err = s.svc.SetDirectoryTrust(op.dir, op.dec)
 		}
 		dirs := s.svc.ListTrustedDirs()
+		nowTrusted := isDirTrustedInList(dirs, op.dir)
 		extEpoch := s.extEpoch.Add(1)
 		extSnap, extErr := s.svc.ListExtensions(op.activeCwd)
 
@@ -950,6 +1174,19 @@ func (s *SettingsState) drainTrustQueue() {
 				} else {
 					s.ErrorMsg.Set("更新目录信任失败：" + err.Error())
 				}
+				if strings.Contains(s.TrustRevokedNotice.Peek(), op.dir) {
+					s.TrustRevokedNotice.Set("")
+				}
+			} else if nowTrusted {
+				if strings.Contains(s.TrustRevokedNotice.Peek(), op.dir) {
+					s.TrustRevokedNotice.Set("")
+				}
+			} else if wasTrusted && (op.forget || op.dec != trust.Trusted) {
+				action := "已撤销"
+				if op.forget {
+					action = "记录已移除"
+				}
+				s.TrustRevokedNotice.Set("目录 " + op.dir + " 信任" + action + "，已授予的会话权限可能仍然有效。如需终止当前实例权限，请先中止相关任务、确认目录不再受信任、保存草稿并完全退出重启应用。")
 			}
 			if extErr == nil && s.extEpoch.Load() == extEpoch && extSnap.ActiveCwd == s.ActiveCwd.Peek() {
 				s.Extensions.Set(extSnap)
@@ -1111,6 +1348,10 @@ func (s *SettingsState) ProbePlugin(pluginPath string) {
 }
 
 func (s *SettingsState) runConfigSave(okMsg string, fn func() (settings.ConfigSnapshot, error)) {
+	s.runConfigSaveWithDone(okMsg, fn, nil)
+}
+
+func (s *SettingsState) runConfigSaveWithDone(okMsg string, fn func() (settings.ConfigSnapshot, error), onDone func(ok bool)) {
 	s.Saving.Set(true)
 	s.ErrorMsg.Set("")
 	s.NoticeMsg.Set("")
@@ -1123,6 +1364,9 @@ func (s *SettingsState) runConfigSave(okMsg string, fn func() (settings.ConfigSn
 			}
 			if err != nil {
 				s.ErrorMsg.Set("保存失败：" + err.Error())
+				if onDone != nil {
+					onDone(false)
+				}
 				return
 			}
 			if s.applyConfigSnapshot(snap) {
@@ -1130,6 +1374,9 @@ func (s *SettingsState) runConfigSave(okMsg string, fn func() (settings.ConfigSn
 			}
 			if okMsg != "" {
 				s.setNotice(okMsg)
+			}
+			if onDone != nil {
+				onDone(true)
 			}
 		})
 	}()

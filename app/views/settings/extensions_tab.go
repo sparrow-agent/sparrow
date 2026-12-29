@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow/app/components"
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/app/theme"
 )
@@ -17,6 +18,39 @@ import (
 func renderExtensionsTab(st *state.SettingsState) {
 	shadowedOpen := ui.NewSignal(false)
 	warningsOpen := ui.NewSignal(false)
+	confirmProbePlugin := ui.NewSignal[*config.PluginSummary](nil)
+
+	// Explicit confirmation dialog before executing a plugin binary to read its manifest.
+	ui.DialogFor(confirmProbePlugin, func(pl *config.PluginSummary, panel ui.Element) {
+		panel.Style(s.Width(480), s.MaxWidth(s.Percent(92)), s.Padding(22), s.Gap(14))
+		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Icon(theme.IconAlertCircle).Style(s.Width(18), s.Height(18), s.TextColor(theme.Colors.StatusWarning))
+			ui.Text("运行插件并读取清单？").Style(theme.TypeTitle)
+		})
+		ui.Text("将启动以下可执行文件以读取其 Manifest（5 秒超时），请确认来源可信：").Style(theme.Body)
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Padding(10, 12),
+			s.Gap(4),
+			s.Radius(theme.RadiusList),
+			s.Background(theme.Colors.SurfaceGroup),
+			s.BorderWidth(1),
+			s.BorderColor(theme.Colors.BorderSubtle),
+		).Children(func() {
+			ui.Text(pl.Name).Style(theme.TypeLabel)
+			ui.Text(pl.Path).Selectable().Style(theme.TypeMonoSmall, s.BreakAll(true))
+		})
+		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
+			components.ActionButton("取消", components.VariantSecondary, func() {
+				confirmProbePlugin.Set(nil)
+			})
+			components.ActionButton("确认运行并读取", components.VariantPrimary, func() {
+				path := pl.Path
+				confirmProbePlugin.Set(nil)
+				st.ProbePlugin(path)
+			})
+		})
+	})
 
 	// Skill detail preview dialog
 	ui.DialogFor(st.SelectedSkill, func(detail *config.SkillDetail, panel ui.Element) {
@@ -71,8 +105,8 @@ func renderExtensionsTab(st *state.SettingsState) {
 		{Title: "Name", Width: 150},
 		{Title: "可执行", Width: 70},
 		{Title: "启用", Width: 70},
-		{Title: "路径", MinWidth: 200},
-		{Title: "操作", Width: 120, Fixed: true},
+		{Title: "路径", MinWidth: 180},
+		{Title: "操作", Width: 170, Fixed: true},
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(10), s.Padding(4, 0)).Children(func() {
@@ -201,13 +235,18 @@ func renderExtensionsTab(st *state.SettingsState) {
 							case 3:
 								ui.Text(state.ShortenPath(pl.Path)).Style(theme.Mono, s.SingleLine(true))
 							case 4:
-								ui.Button("探测 Manifest").
+								ui.Button("运行插件并读取清单…").
 									Disabled(func() bool { return st.ProbingPlugin.Get() != "" }).
 									OnClick(func() {
-										st.ProbePlugin(plCopy.Path)
+										target := plCopy
+										confirmProbePlugin.Set(&target)
 									})
 							}
 						}).Label("Plugins 列表").Style(s.Grow(1), s.MinHeight(160), s.Width(s.Fill))
+
+						ui.Show(func() bool { return len(st.Extensions.Get().Plugins) == 0 }, func() {
+							ui.Text("当前范围内未发现插件（浏览不会执行任何文件）。").Style(theme.TypeCaption)
+						})
 
 						ui.Show(func() bool { return len(st.ProbedPlugins.Get()) > 0 }, func() {
 							ui.Column().Style(theme.Card, s.Width(s.Fill), s.MaxHeight(160)).Children(func() {

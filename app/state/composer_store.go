@@ -94,6 +94,9 @@ type DraftSessionLauncher struct {
 	CreateSession      func(ctx context.Context, cwd string, sel ModelSelection) (*runner.SessionSnapshot, error)
 	OnSessionReady     func(snap *runner.SessionSnapshot, navGen uint64)
 	RefreshList        func()
+	// StatDir optionally verifies that a draft working directory exists on disk.
+	// When nil, only empty or $HOME-fallback directories prompt confirmation.
+	StatDir func(dir string) bool
 }
 
 // decodeTarget identifies the draft/session slot that initiated an attachment
@@ -103,19 +106,29 @@ type decodeTarget struct {
 	coldEpoch uint64
 }
 
+// DraftDirConfirmPrompt asks the user to confirm the target directory before
+// creating a new session when DraftCwd is missing or fell back to $HOME.
+type DraftDirConfirmPrompt struct {
+	TargetDir  string
+	Reason     string
+	IsFallback bool
+}
+
 // ComposerState manages draft text, image attachments, per-session draft
 // persistence, serialized model/thinking hot-switching, compact, abort, and send actions.
 type ComposerState struct {
-	Draft             *ui.Signal[string]
-	DraftCwd          *ui.Signal[string]
-	Attachments       *ui.Signal[[]*ImageAttachment]
-	AvailableModels   *ui.Signal[[]config.ModelEntry]
-	ModelOptionLabels ui.Reader[[]string]
-	SelectedModel     *ui.Signal[string]
-	SelectedThinking  *ui.Signal[string]
-	Submitting        *ui.Signal[bool]
-	ConfigPending     *ui.Signal[bool]
-	ErrorMsg          *ui.Signal[string]
+	Draft                  *ui.Signal[string]
+	DraftCwd               *ui.Signal[string]
+	DraftCwdIsFallback     *ui.Signal[bool]
+	PendingDraftDirConfirm *ui.Signal[*DraftDirConfirmPrompt]
+	Attachments            *ui.Signal[[]*ImageAttachment]
+	AvailableModels        *ui.Signal[[]config.ModelEntry]
+	ModelOptionLabels      ui.Reader[[]string]
+	SelectedModel          *ui.Signal[string]
+	SelectedThinking       *ui.Signal[string]
+	Submitting             *ui.Signal[bool]
+	ConfigPending          *ui.Signal[bool]
+	ErrorMsg               *ui.Signal[string]
 
 	runner          ComposerRunner
 	chat            *ChatState
@@ -140,6 +153,7 @@ type ComposerState struct {
 	// UI-thread only state.
 	currentSessionID       string
 	coldDraftEpoch         uint64
+	draftDirEpoch          uint64
 	migratedDrafts         map[uint64]string
 	draftsBySession        map[string]string
 	attachmentsBySession   map[string][]*ImageAttachment
@@ -322,6 +336,8 @@ func NewComposerStateWithConfig(r ComposerRunner, chat *ChatState, appCfg config
 	return &ComposerState{
 		Draft:                  ui.NewSignal(""),
 		DraftCwd:               ui.NewSignal(""),
+		DraftCwdIsFallback:     ui.NewSignal(false),
+		PendingDraftDirConfirm: ui.NewSignal[*DraftDirConfirmPrompt](nil),
 		Attachments:            ui.NewSignalFunc([]*ImageAttachment(nil), nil),
 		AvailableModels:        avail,
 		ModelOptionLabels:      modelOptionLabels,
@@ -442,11 +458,15 @@ func (s *ComposerState) SetDraftLauncher(l *DraftSessionLauncher) {
 
 // SetDraftCwd updates the target working directory for cold-launch draft mode.
 func (s *ComposerState) SetDraftCwd(cwd string) {
+	s.draftDirEpoch++
 	s.DraftCwd.Set(strings.TrimSpace(cwd))
+	s.DraftCwdIsFallback.Set(false)
+	s.PendingDraftDirConfirm.Set(nil)
 }
 
 // SeedDefaultDraftCwd selects the first existing project directory from groups
-// (or the user's home directory) if no draft directory has been picked yet.
+// (or the user's home directory, marked as a fallback requiring confirmation
+// before first send) if no draft directory has been picked yet.
 func (s *ComposerState) SeedDefaultDraftCwd(groups []projects.ProjectView) {
 	if strings.TrimSpace(s.DraftCwd.Peek()) != "" {
 		return
@@ -454,12 +474,26 @@ func (s *ComposerState) SeedDefaultDraftCwd(groups []projects.ProjectView) {
 	for _, g := range groups {
 		if strings.TrimSpace(g.Cwd) != "" && g.Exists {
 			s.DraftCwd.Set(g.Cwd)
+			s.DraftCwdIsFallback.Set(false)
 			return
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		s.DraftCwd.Set(home)
+		s.DraftCwdIsFallback.Set(true)
 	}
+}
+
+// ConfirmDraftDirAndSend clears the directory confirmation prompt and proceeds
+// with submitting the cold-launch draft into the confirmed directory.
+func (s *ComposerState) ConfirmDraftDirAndSend() {
+	prompt := s.PendingDraftDirConfirm.Peek()
+	if prompt == nil {
+		return
+	}
+	s.PendingDraftDirConfirm.Set(nil)
+	s.DraftCwdIsFallback.Set(false)
+	s.submitDraftConfirmed(true)
 }
 
 // DefaultNewSessionSelection returns the preferred provider-qualified model
@@ -539,6 +573,7 @@ func (s *ComposerState) OnSessionSwitching(prevID, nextID string) {
 		return
 	}
 	s.editOpGen++
+	s.draftDirEpoch++
 	if s.hasBranchStash {
 		s.draftsBySession[prevID] = s.stashedDraft
 		s.attachmentsBySession[prevID] = slices.Clone(s.stashedAttachments)
@@ -573,6 +608,7 @@ func (s *ComposerState) OnSessionDeleted(sessionID string) {
 	s.deletedSessions[sessionID] = true
 	if s.currentSessionID == sessionID {
 		s.editOpGen++
+		s.draftDirEpoch++
 		s.hasBranchStash = false
 		s.stashedDraft = ""
 		s.stashedAttachments = nil
@@ -865,6 +901,10 @@ func (s *ComposerState) submitBranchEdit(sid string) {
 }
 
 func (s *ComposerState) submitDraft() {
+	s.submitDraftConfirmed(false)
+}
+
+func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 	s.mu.Lock()
 	launcher := s.draftLauncher
 	s.mu.Unlock()
@@ -883,8 +923,34 @@ func (s *ComposerState) submitDraft() {
 	cwd := strings.TrimSpace(s.DraftCwd.Peek())
 	if cwd == "" {
 		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			if !skipDirConfirm {
+				s.PendingDraftDirConfirm.Set(&DraftDirConfirmPrompt{
+					TargetDir:  home,
+					Reason:     "尚未选择项目目录，是否改为在用户主目录中发起会话？",
+					IsFallback: true,
+				})
+				return
+			}
 			cwd = home
 			s.DraftCwd.Set(home)
+			s.DraftCwdIsFallback.Set(false)
+		}
+	} else if !skipDirConfirm {
+		if s.DraftCwdIsFallback.Peek() {
+			s.PendingDraftDirConfirm.Set(&DraftDirConfirmPrompt{
+				TargetDir:  cwd,
+				Reason:     "当前未登记可用项目目录，将回退到用户主目录发起会话。请确认目标目录。",
+				IsFallback: true,
+			})
+			return
+		}
+		if launcher.StatDir != nil && !launcher.StatDir(cwd) {
+			s.PendingDraftDirConfirm.Set(&DraftDirConfirmPrompt{
+				TargetDir:  cwd,
+				Reason:     "所选工作目录当前不存在或不可访问，请重新选择目录。",
+				IsFallback: false,
+			})
+			return
 		}
 	}
 	if cwd == "" {
@@ -1047,6 +1113,7 @@ func (s *ComposerState) migrateColdDraftTo(newSID string) {
 	}
 	s.migratedDrafts[s.coldDraftEpoch] = newSID
 	s.coldDraftEpoch++
+	s.draftDirEpoch++
 	if pending := s.reservedSlotsBySession[""]; pending > 0 {
 		s.reservedSlotsBySession[newSID] += pending
 		delete(s.reservedSlotsBySession, "")
@@ -1090,17 +1157,66 @@ func (s *ComposerState) AddImageBytes(name, mimeType string, raw []byte) {
 	}()
 }
 
+// ImageTarget identifies the originating session or cold-launch draft slot
+// captured when an asynchronous image picker starts.
+type ImageTarget struct {
+	target decodeTarget
+}
+
+// CaptureTarget returns the active session/draft target synchronously on the UI thread.
+func (s *ComposerState) CaptureTarget() ImageTarget {
+	return ImageTarget{target: s.currentDecodeTarget()}
+}
+
+// CaptureDraftEpoch returns the current draft directory epoch on the UI thread,
+// advancing on session switches (including A -> B -> A) and draft cwd changes.
+func (s *ComposerState) CaptureDraftEpoch() uint64 {
+	return s.draftDirEpoch
+}
+
+// IsDraftEpoch reports whether the composer is still on the same cold-launch
+// draft directory epoch.
+func (s *ComposerState) IsDraftEpoch(epoch uint64) bool {
+	return s.currentSessionID == "" && s.draftDirEpoch == epoch
+}
+
+// SetDraftCwdIfEpoch updates DraftCwd only when the composer is still on the
+// same cold-launch draft directory epoch that opened the directory picker.
+func (s *ComposerState) SetDraftCwdIfEpoch(epoch uint64, cwd string) bool {
+	if !s.IsDraftEpoch(epoch) {
+		return false
+	}
+	s.SetDraftCwd(cwd)
+	return true
+}
+
 // AddFiles validates dropped file paths, reserves slots synchronously on the UI
 // thread, reads image bytes off the UI thread, checks dimensions/pixels, and
 // decodes bounded thumbnails.
 func (s *ComposerState) AddFiles(paths []string) {
+	s.AddFilesToTarget(s.CaptureTarget(), paths)
+}
+
+// AddFilesToTarget attaches image paths to the exact session/draft target that
+// initiated the file picker, even if the user switched sessions while waiting.
+func (s *ComposerState) AddFilesToTarget(imgTarget ImageTarget, paths []string) {
 	if s.disposed.Load() || len(paths) == 0 {
 		return
 	}
-	target := s.currentDecodeTarget()
-	remaining := MaxImageAttachments - len(s.Attachments.Peek()) - s.reservedSlotsBySession[target.sessionID]
+	target := imgTarget.target
+	resolvedSID := s.resolveTarget(target)
+	if resolvedSID != "" && s.deletedSessions[resolvedSID] {
+		return
+	}
+	var curCount int
+	if resolvedSID == s.currentSessionID {
+		curCount = len(s.Attachments.Peek())
+	} else {
+		curCount = len(s.attachmentsBySession[resolvedSID])
+	}
+	remaining := MaxImageAttachments - curCount - s.reservedSlotsBySession[resolvedSID]
 	if remaining <= 0 {
-		s.ErrorMsg.Set(fmt.Sprintf("最多支持 %d 张图片附件", MaxImageAttachments))
+		s.setTargetErrorUI(resolvedSID, fmt.Sprintf("最多支持 %d 张图片附件", MaxImageAttachments))
 		return
 	}
 
@@ -1119,20 +1235,20 @@ func (s *ComposerState) AddFiles(paths []string) {
 			continue
 		}
 		if len(validPaths) >= remaining {
-			s.ErrorMsg.Set(fmt.Sprintf("最多支持 %d 张图片附件，多余文件已忽略", MaxImageAttachments))
+			s.setTargetErrorUI(resolvedSID, fmt.Sprintf("最多支持 %d 张图片附件，多余文件已忽略", MaxImageAttachments))
 			break
 		}
 		validPaths = append(validPaths, pendingFile{path: p, mime: mime, name: filepath.Base(p)})
 	}
 
 	if len(rejected) > 0 {
-		s.ErrorMsg.Set("不支持的文件格式：" + strings.Join(rejected, ", ") + "（仅支持 PNG/JPG/GIF）")
+		s.setTargetErrorUI(resolvedSID, "不支持的文件格式："+strings.Join(rejected, ", ")+"（仅支持 PNG/JPG/GIF）")
 	}
 	if len(validPaths) == 0 {
 		return
 	}
 
-	s.reservedSlotsBySession[target.sessionID] += len(validPaths)
+	s.reservedSlotsBySession[resolvedSID] += len(validPaths)
 	go func() {
 		for _, item := range validPaths {
 			if s.disposed.Load() {
@@ -1189,12 +1305,15 @@ func (s *ComposerState) releaseSlot(target decodeTarget) {
 	})
 }
 
+func (s *ComposerState) setTargetErrorUI(targetSID, msg string) {
+	if s.currentSessionID == targetSID {
+		s.ErrorMsg.Set(msg)
+	}
+}
+
 func (s *ComposerState) setTargetError(target decodeTarget, msg string) {
 	s.postUI(func() {
-		targetSID := s.resolveTarget(target)
-		if s.currentSessionID == targetSID {
-			s.ErrorMsg.Set(msg)
-		}
+		s.setTargetErrorUI(s.resolveTarget(target), msg)
 	})
 }
 

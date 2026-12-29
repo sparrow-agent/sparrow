@@ -766,3 +766,113 @@ func TestComposerApplySelectedModelInheritsProtocolWithoutExplicitBaseURL(t *tes
 		t.Fatalf("expected 0 explicit SetModelOption (no WithModelBaseURL/WithModelProvider override), got %d", gotOptCount)
 	}
 }
+
+func TestComposerDraftDirEpochRejectsABALatePicker(t *testing.T) {
+	fr := newFakeChatRunner()
+	chat := NewChatState(fr, ChatStateOptions{})
+	cs := NewComposerState(&fakeComposerRunner{}, chat, config.NewCatalog(nil))
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		cs.Bind(ui.Current())
+		ui.OnCleanup(func() {
+			cs.Dispose()
+			chat.Dispose()
+		})
+	}, 600, 400)
+	defer tt.Close()
+
+	cs.SetDraftCwd("/work/initial")
+	epochA := cs.CaptureDraftEpoch()
+	if !cs.IsDraftEpoch(epochA) {
+		t.Fatal("expected initial draft epoch active")
+	}
+
+	// Switch A -> B -> A.
+	cs.OnSessionSwitching("", "sess-B")
+	if cs.IsDraftEpoch(epochA) {
+		t.Fatal("epochA must be invalid while on sess-B")
+	}
+	cs.OnSessionSwitching("sess-B", "")
+	if cs.IsDraftEpoch(epochA) {
+		t.Fatal("epochA must stay invalid after returning to a new cold draft (A -> B -> A)")
+	}
+	if cs.SetDraftCwdIfEpoch(epochA, "/work/stale") {
+		t.Fatal("stale directory picker must not overwrite DraftCwd after A -> B -> A")
+	}
+	if cs.DraftCwd.Peek() != "/work/initial" {
+		t.Fatalf("expected DraftCwd preserved as /work/initial, got %q", cs.DraftCwd.Peek())
+	}
+}
+
+func TestComposerColdDraftMigrationPickerQuotaConservation(t *testing.T) {
+	dir := t.TempDir()
+	pngPath1 := filepath.Join(dir, "one.png")
+	pngPath2 := filepath.Join(dir, "two.png")
+	imgData := testPNGBytes(t)
+	if err := os.WriteFile(pngPath1, imgData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pngPath2, imgData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fr := newFakeChatRunner()
+	chat := NewChatState(fr, ChatStateOptions{})
+	cs := NewComposerState(&fakeComposerRunner{}, chat, config.NewCatalog(nil))
+	decodeBlock := make(chan struct{})
+	decodeEntered := make(chan struct{}, 4)
+	cs.decodeThumbFn = func(raw []byte, maxSide int) (ui.ImageSource, error) {
+		decodeEntered <- struct{}{}
+		<-decodeBlock
+		return ui.DecodeBitmapScaled(raw, maxSide)
+	}
+
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		cs.Bind(ui.Current())
+		ui.OnCleanup(func() {
+			cs.Dispose()
+			chat.Dispose()
+		})
+	}, 600, 400)
+	defer tt.Close()
+
+	// Capture picker target on cold draft (sessionID == "", coldEpoch == 0).
+	coldTarget := cs.CaptureTarget()
+	// Cold draft migrates to real session S before picker returns.
+	cs.migrateColdDraftTo("sess-S")
+	cs.OnSessionSwitching("", "sess-S")
+
+	// Start a real in-flight decode on S (reserves 1 slot on sess-S).
+	cs.AddImageBytes("s-own.png", "image/png", imgData)
+	<-decodeEntered
+	if got := cs.reservedSlotsBySession["sess-S"]; got != 1 {
+		t.Fatalf("expected 1 reserved slot on sess-S, got %d", got)
+	}
+
+	// Now blocked cold-draft picker returns 2 PNGs targeting migrated coldTarget.
+	cs.AddFilesToTarget(coldTarget, []string{pngPath1, pngPath2})
+	if got := cs.reservedSlotsBySession[""]; got != 0 {
+		t.Fatalf("expected 0 reserved slots on empty cold slot after migration, got %d", got)
+	}
+	if got := cs.reservedSlotsBySession["sess-S"]; got != 3 {
+		t.Fatalf("expected 3 reserved slots on sess-S (1 own + 2 migrated), got %d", got)
+	}
+	// Wait for the first migrated file to enter decode (validPaths decode sequentially in one goroutine).
+	<-decodeEntered
+
+	// Release all decodes and wait for UI post queue to drain.
+	close(decodeBlock)
+	waitFor(t, tt, time.Second, func() bool {
+		return cs.reservedSlotsBySession["sess-S"] == 0 && cs.reservedSlotsBySession[""] == 0
+	}, "all reserved slots balanced back to zero")
+
+	// Switch back to a fresh cold draft: full quota must be available.
+	cs.OnSessionSwitching("sess-S", "")
+	if len(cs.Attachments.Peek()) != 0 {
+		t.Fatalf("expected fresh cold draft empty, got %d", len(cs.Attachments.Peek()))
+	}
+	if cs.reservedSlotsBySession[""] != 0 {
+		t.Fatalf("expected empty cold slot quota unpolluted, got %d", cs.reservedSlotsBySession[""])
+	}
+}

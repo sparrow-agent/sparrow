@@ -77,14 +77,110 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// 4. Launch native window (1280×800).
+	// 4. Launch native window (1440×900, min 800×600, unified macOS title bar) and app menu.
 	mygo.App.WhenReady(func() {
 		var win *mygo.Window
+		var cmds shell.Commands
+		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
+			{Role: mygo.RoleAppMenu},
+			{
+				Label: "文件",
+				Submenu: []*mygo.MenuItem{
+					{
+						Label:       "新建会话",
+						Accelerator: "CmdOrCtrl+N",
+						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+							if cmds.OnNewSession != nil {
+								cmds.OnNewSession()
+							}
+						},
+					},
+					{
+						Label:       "搜索会话…",
+						Accelerator: "CmdOrCtrl+K",
+						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+							if cmds.OnOpenSearch != nil {
+								cmds.OnOpenSearch()
+							}
+						},
+					},
+					{
+						Label: "导出会话…",
+						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+							if cmds.OnOpenExport != nil {
+								cmds.OnOpenExport()
+							}
+						},
+					},
+					mygo.Separator(),
+					{
+						Label:       "设置…",
+						Accelerator: "CmdOrCtrl+,",
+						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+							if cmds.OnOpenSettings != nil {
+								cmds.OnOpenSettings()
+							}
+						},
+					},
+					mygo.Separator(),
+					{Role: mygo.RoleClose},
+				},
+			},
+			{Role: mygo.RoleEditMenu},
+			{
+				Label: "显示",
+				Submenu: []*mygo.MenuItem{
+					{
+						Label:       "切换侧栏",
+						Accelerator: "CmdOrCtrl+Alt+S",
+						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+							if cmds.OnToggleSidebar != nil {
+								cmds.OnToggleSidebar()
+							}
+						},
+					},
+					{
+						Label: "切换会话详情",
+						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+							if cmds.OnToggleInspector != nil {
+								cmds.OnToggleInspector()
+							}
+						},
+					},
+					mygo.Separator(),
+					{Role: mygo.RoleToggleFullScreen},
+				},
+			},
+			{Role: mygo.RoleWindowMenu},
+			{
+				Label: "帮助",
+				Submenu: []*mygo.MenuItem{
+					{
+						Label: "环境诊断…",
+						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+							if cmds.OnOpenDiagnostics != nil {
+								cmds.OnOpenDiagnostics()
+							}
+						},
+					},
+				},
+			},
+		}))
+
 		win = mygo.NewWindow(mygo.WindowOptions{
-			Title:   "Sparrow",
-			Width:   1280,
-			Height:  800,
-			Content: ui.View(shell.View(func() *mygo.Window { return win }, mgr, projSvc, loaded.Config, catalog, settingsSvc, envRes)),
+			Title:          "Sparrow",
+			Width:          1440,
+			Height:         900,
+			MinWidth:       800,
+			MinHeight:      600,
+			TitleBarStyle:  mygo.TitleBarHiddenInset,
+			TitleBarHeight: 46,
+			StateKey:       "sparrow-main",
+			Content: ui.View(shell.ViewWithCommands(
+				func() *mygo.Window { return win },
+				mgr, projSvc, loaded.Config, catalog, settingsSvc, envRes,
+				func(c shell.Commands) { cmds = c },
+			)),
 		})
 	})
 

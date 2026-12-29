@@ -10,12 +10,10 @@ import (
 	"github.com/sparrow-agent/sparrow/core/timeline"
 )
 
-// ToolCallCard renders a collapsible tool invocation card with status badge,
-// single-line summary, inline subagent progress, JSON argument copy, and
-// 8 KiB output truncation.
+// ToolCallCard renders a collapsible tool result row matching DESIGN-SYSTEM.md §01 & §04:
+// info spinner while running, hand icon while awaiting approval, green check on success,
+// red alert on error, inline copy for arguments and full output, and 8 KiB preview cap.
 func ToolCallCard(row *state.TimelineRow, onToggle func(*state.TimelineRow)) {
-	c := ui.Current()
-
 	headerLabel := func() string {
 		t := row.Tool.Get()
 		if t.Summary != "" {
@@ -24,7 +22,16 @@ func ToolCallCard(row *state.TimelineRow, onToggle func(*state.TimelineRow)) {
 		return t.ToolName
 	}
 
-	ui.Column().Style(theme.ToolCard).Children(func() {
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.MaxWidth(theme.ReadingMaxWidth),
+		s.Padding(10, 14),
+		s.Radius(theme.RadiusResult),
+		s.Background(theme.Colors.SurfaceGroup),
+		s.BorderWidth(1),
+		s.BorderColor(theme.Colors.BorderSubtle),
+		s.Gap(6),
+	).Children(func() {
 		ui.ButtonBase().
 			Label(headerLabel).
 			Style(
@@ -32,7 +39,9 @@ func ToolCallCard(row *state.TimelineRow, onToggle func(*state.TimelineRow)) {
 				s.Align(s.Center),
 				s.Gap(8),
 				s.Width(s.Fill),
+				s.MinHeight(28),
 				s.Cursor(s.CursorPointer),
+				theme.FocusRingStyle,
 			).
 			OnClick(func() {
 				if onToggle != nil {
@@ -40,50 +49,45 @@ func ToolCallCard(row *state.TimelineRow, onToggle func(*state.TimelineRow)) {
 				}
 			}).
 			Children(func() {
-				ui.Text(func() string {
-					if row.Expanded.Get() {
-						return "▾"
-					}
-					return "▸"
-				}).Style(theme.Muted)
-
 				ui.DynamicOn(func() timeline.ToolStatus {
 					return row.Tool.Get().Status
 				}, func(st timeline.ToolStatus) {
 					switch st {
 					case timeline.ToolRunning:
-						ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
 							ui.Spinner()
-							ui.Text("运行中").Style(theme.Muted)
+							ui.Text("运行中").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(theme.Colors.StatusInfo), s.NoWrap(true))
 						})
 					case timeline.ToolAwaitingApproval:
-						ui.Badge("待审批").Style(
-							s.Background(s.Palette.Surface),
-							s.BorderWidth(1),
-							s.BorderColor(s.Palette.Warning),
-							s.TextColor(s.Palette.Warning),
-						)
+						ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
+							ui.Icon(theme.IconHand).Style(s.Width(14), s.Height(14), s.TextColor(theme.Colors.StatusWarning))
+							ui.Text("待审批").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(theme.Colors.StatusWarning), s.NoWrap(true))
+						})
 					case timeline.ToolCompleted:
-						ui.Badge("完成").Style(
-							s.Background(s.Palette.Surface),
-							s.BorderWidth(1),
-							s.BorderColor(s.Palette.Success),
-							s.TextColor(s.Palette.Success),
-						)
+						ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
+							ui.Icon(theme.IconCheckCircle).Style(s.Width(14), s.Height(14), s.TextColor(theme.Colors.StatusSuccess))
+							ui.Text("完成").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(theme.Colors.StatusSuccess), s.NoWrap(true))
+						})
 					case timeline.ToolError:
-						ui.Badge("错误").Style(
-							s.Background(s.Palette.Surface),
-							s.BorderWidth(1),
-							s.BorderColor(s.Palette.Danger),
-							s.TextColor(s.Palette.Danger),
-						)
+						ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
+							ui.Icon(theme.IconAlertCircle).Style(s.Width(14), s.Height(14), s.TextColor(theme.Colors.StatusDanger))
+							ui.Text("错误").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(theme.Colors.StatusDanger), s.NoWrap(true))
+						})
 					}
 				})
 
-				ui.Badge(func() string { return row.Tool.Get().ToolName })
+				ui.Row().Style(
+					s.Padding(1, 6),
+					s.Radius(6),
+					s.Background(theme.Colors.SurfaceSelected),
+					s.NoShrink(true),
+				).Children(func() {
+					ui.Text(func() string { return row.Tool.Get().ToolName }).
+						Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(theme.Colors.TextSecondary), s.NoWrap(true))
+				})
 
 				ui.Text(func() string { return row.Tool.Get().Summary }).
-					Style(theme.Body, s.NoWrap(true), s.MaxLines(1), s.Grow(1))
+					Style(theme.TypeMonoSmall, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 
 				ui.Text(func() string {
 					t := row.Tool.Get()
@@ -91,7 +95,13 @@ func ToolCallCard(row *state.TimelineRow, onToggle func(*state.TimelineRow)) {
 						return ""
 					}
 					return state.FormatDuration(t.EndedAt.Sub(t.StartedAt))
-				}).Style(theme.Muted, s.NoWrap(true))
+				}).Style(theme.TypeCaption, theme.TabularNums, s.NoWrap(true), s.NoShrink(true))
+
+				ui.Show(row.Expanded.Get, func() {
+					ui.Icon(theme.IconChevronDown).Style(s.Width(14), s.Height(14), s.TextColor(theme.Colors.TextMuted), s.NoShrink(true))
+				}, func() {
+					ui.Icon(theme.IconChevronRight).Style(s.Width(14), s.Height(14), s.TextColor(theme.Colors.TextMuted), s.NoShrink(true))
+				})
 			})
 
 		ui.Show(func() bool { return row.Tool.Get().SubagentActivity != "" }, func() {
@@ -101,45 +111,47 @@ func ToolCallCard(row *state.TimelineRow, onToggle func(*state.TimelineRow)) {
 					return fmt.Sprintf("子代理：%s（%d tokens）", t.SubagentActivity, t.SubagentTokens)
 				}
 				return "子代理：" + t.SubagentActivity
-			}).Style(theme.Muted, s.NoWrap(true), s.MaxLines(1))
+			}).Style(theme.TypeCaption, s.SingleLine(true))
 		})
 
 		ui.Show(row.Expanded, func() {
-			ui.Column().Style(s.Gap(8), s.Width(s.Fill), s.Padding(4, 0, 0, 0)).Children(func() {
+			ui.Column().Style(s.Gap(10), s.Width(s.Fill), s.Padding(6, 0, 2, 0)).Children(func() {
+				SectionDivider()
+
 				ui.Show(func() bool { return row.Tool.Get().Arguments != "" }, func() {
 					ui.Column().Style(s.Gap(4), s.Width(s.Fill)).Children(func() {
 						ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
-							ui.Text("入参").Style(theme.Muted)
-							ui.Button("复制入参").OnClick(func() {
-								c.WriteClipboard(row.Tool.Peek().Arguments)
-								c.Toast("已复制入参")
-							})
+							ui.Text("入参").Style(theme.TypeCaption)
+							CopyButton("复制入参", func() string { return row.Tool.Peek().Arguments })
 						})
 						ui.Column().Style(
-							s.Width(s.Fill), s.Padding(8), s.Radius(6),
-							s.Background(s.Palette.Background),
-							s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+							s.Width(s.Fill), s.Padding(10, 12), s.Radius(theme.RadiusList),
+							s.Background(theme.Colors.SurfaceCanvas),
+							s.BorderWidth(1), s.BorderColor(theme.Colors.BorderSubtle),
 						).Children(func() {
 							ui.Text(func() string { return row.Tool.Get().Arguments }).
 								Selectable().
-								Style(theme.CodeMono)
+								Style(theme.TypeMonoSmall, s.BreakAll(true))
 						})
 					})
 				})
 
 				ui.Show(func() bool { return row.Tool.Get().Output != "" }, func() {
 					ui.Column().Style(s.Gap(4), s.Width(s.Fill)).Children(func() {
-						ui.Text(func() string {
-							if row.Tool.Get().IsError {
-								return "错误输出"
-							}
-							return "输出"
-						}).Style(theme.Muted)
+						ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
+							ui.Text(func() string {
+								if row.Tool.Get().IsError {
+									return "错误输出"
+								}
+								return "输出"
+							}).Style(theme.TypeCaption)
+							CopyButton("复制完整输出", func() string { return row.Tool.Peek().Output })
+						})
 
 						ui.Column().Style(
-							s.Width(s.Fill), s.Padding(8), s.Radius(6),
-							s.Background(s.Palette.Background),
-							s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+							s.Width(s.Fill), s.Padding(10, 12), s.Radius(theme.RadiusList),
+							s.Background(theme.Colors.SurfaceCanvas),
+							s.BorderWidth(1), s.BorderColor(theme.Colors.BorderSubtle),
 						).Children(func() {
 							ui.Text(func() string {
 								out := row.Tool.Get().Output
@@ -148,7 +160,7 @@ func ToolCallCard(row *state.TimelineRow, onToggle func(*state.TimelineRow)) {
 								}
 								preview, _, _ := state.TruncateOutput(out, state.ToolOutputTruncateBytes)
 								return preview
-							}).Selectable().Style(theme.CodeMono)
+							}).Selectable().Style(theme.TypeMonoSmall, s.BreakAll(true))
 						})
 
 						ui.Show(func() bool {
@@ -159,16 +171,27 @@ func ToolCallCard(row *state.TimelineRow, onToggle func(*state.TimelineRow)) {
 									ui.Text(func() string {
 										_, _, totalKiB := state.TruncateOutput(row.Tool.Get().Output, state.ToolOutputTruncateBytes)
 										return fmt.Sprintf("输出已截断（共 %.1f KiB）", totalKiB)
-									}).Style(theme.Muted)
+									}).Style(theme.TypeCaption)
 								})
-								ui.Button(func() string {
-									if row.ShowFull.Get() {
-										return "收起"
-									}
-									return "显示全部"
-								}).OnClick(func() {
-									row.ShowFull.Update(func(v bool) bool { return !v })
-								})
+								ui.ButtonBase().
+									Label(func() string {
+										if row.ShowFull.Get() {
+											return "收起"
+										}
+										return "显示全部"
+									}).
+									Style(theme.BtnGhost, s.MinHeight(26), s.Padding(0, 8)).
+									OnClick(func() {
+										row.ShowFull.Update(func(v bool) bool { return !v })
+									}).
+									Children(func() {
+										ui.Text(func() string {
+											if row.ShowFull.Get() {
+												return "收起"
+											}
+											return "显示全部"
+										}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.NoWrap(true))
+									})
 							})
 						})
 					})

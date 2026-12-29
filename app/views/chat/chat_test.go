@@ -18,6 +18,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/agent"
+	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/core/runner"
@@ -205,7 +206,7 @@ func TestChatViewStreamingDoesNotRebuildRow(t *testing.T) {
 	var mountedRow *state.TimelineRow
 
 	tt := ui.NewTester(func() {
-		viewWithOptions(cs, nil, NewMarkdownOptions(), nil, false, func(r *state.TimelineRow) {
+		viewWithOptions(cs, nil, Options{MarkdownOptions: NewMarkdownOptions()}, func(r *state.TimelineRow) {
 			if r.ID == "a1" {
 				mounts.Add(1)
 				mountedRow = r
@@ -526,20 +527,34 @@ func TestChatViewApprovalCardDoubleClickAndTerminalStates(t *testing.T) {
 		Patch:     &timeline.Patch{Op: timeline.OpAppend, Item: &apItem},
 	})
 	waitFrame(t, tt, time.Second, func() bool {
-		return tt.HasText("本次允许") && tt.HasText("本会话允许") && tt.HasText("信任该目录") && tt.HasText("拒绝")
-	}, "4 approval buttons visible")
+		return tt.HasText("仅允许本次") && tt.HasText("更多允许范围") && tt.HasText("拒绝") && tt.HasText("允许执行这条命令吗？")
+	}, "redesigned approval buttons visible")
 
-	if err := tt.Click("信任该目录"); err != nil {
-		t.Fatalf("click trust directory: %v", err)
+	// Open "更多允许范围" popover -> click "信任此目录…" -> opens secondary confirm modal.
+	if err := tt.Click("更多允许范围"); err != nil {
+		t.Fatalf("open scope popover: %v", err)
+	}
+	waitFrame(t, tt, time.Second, func() bool {
+		return tt.HasText("允许本会话") && tt.HasText("信任此目录…")
+	}, "scope popover items visible")
+	if err := tt.Click("信任此目录…"); err != nil {
+		t.Fatalf("click trust directory option: %v", err)
+	}
+	waitFrame(t, tt, time.Second, func() bool {
+		return tt.HasText("信任此项目目录？") && tt.HasText("确认信任此目录") && tt.HasText("取消")
+	}, "trust confirmation dialog visible")
+
+	if err := tt.Click("确认信任此目录"); err != nil {
+		t.Fatalf("click confirm trust directory: %v", err)
 	}
 	tt.Frame()
 	if !cs.Items.Peek()[0].Approval.Peek().Submitting {
-		t.Fatal("expected Submitting=true immediately after click")
+		t.Fatal("expected Submitting=true immediately after confirm")
 	}
 
 	// Second click while in-flight must NOT call ResolveApproval again.
-	_ = tt.Click("信任该目录")
-	_ = tt.Click("本次允许")
+	_ = tt.Click("确认信任此目录")
+	_ = tt.Click("仅允许本次")
 	select {
 	case <-enteredCh:
 	case <-time.After(time.Second):
@@ -549,8 +564,8 @@ func TestChatViewApprovalCardDoubleClickAndTerminalStates(t *testing.T) {
 	close(blockCh)
 
 	waitFrame(t, tt, time.Second, func() bool {
-		return !cs.Items.Peek()[0].Approval.Peek().Submitting
-	}, "Submitting reset on error")
+		return !cs.Items.Peek()[0].Approval.Peek().Submitting && tt.HasText("审批提交失败")
+	}, "Submitting reset with inline error on failure")
 
 	if got := fr.resolveCount(); got != 1 {
 		t.Fatalf("expected exactly 1 ResolveApproval call, got %d", got)
@@ -759,8 +774,8 @@ func TestMarkdownOnLinkAndImagePreviewAndThemeSwitch(t *testing.T) {
 		return len(imgs) == 1 && imgs[0].Decoded && !imgs[0].Failed
 	}, "user image decoded")
 
-	if !tt.HasText("Steer") {
-		t.Fatal("expected Steer badge on queued user bubble")
+	if !tt.HasText("插队引导") {
+		t.Fatal("expected 插队引导 badge on queued user bubble")
 	}
 	if err := tt.Click("预览图片"); err != nil {
 		t.Fatalf("open image preview dialog: %v", err)
@@ -844,6 +859,100 @@ func TestChatViewNoticeBannerVariantsNoUntrackedReads(t *testing.T) {
 		return tt.HasText("队列错误") && tt.HasText("已中止本次生成") && tt.HasText("上下文压缩")
 	}, "all notice variants rendered")
 
+	if owns := tt.OwnedWrites(); len(owns) != 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", owns)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}
+
+func TestChatViewCrossSessionApprovalScrollWaitsForSnapshot(t *testing.T) {
+	fr := newFakeRunner()
+	snapB := &runner.SessionSnapshot{
+		SessionID: "sess-B",
+		Title:     "Session B",
+		Status:    runner.SessionStatus{SessionID: "sess-B", State: runner.StateAwaitingApproval},
+		Timeline: timeline.Snapshot{
+			Items: []timeline.Item{
+				{ID: "approval:ap-1", Kind: timeline.ItemApproval, Approval: &timeline.ApprovalItem{ApprovalID: "ap-1", ToolName: "bash", Summary: "first", Status: timeline.ApprovalPending}},
+				{ID: "approval:ap-2", Kind: timeline.ItemApproval, Approval: &timeline.ApprovalItem{ApprovalID: "ap-2", ToolName: "bash", Summary: "second", Status: timeline.ApprovalPending}},
+			},
+		},
+	}
+	fr.mu.Lock()
+	fr.snaps["sess-B"] = snapB
+	fr.mu.Unlock()
+
+	cs := state.NewChatState(fr, state.ChatStateOptions{CoalesceInterval: 5 * time.Millisecond})
+	tt := ui.NewTester(func() {
+		View(cs, nil)
+	}, 960, 640)
+	defer tt.Close()
+
+	bindFake(cs, fr, &runner.SessionSnapshot{
+		SessionID: "sess-A",
+		Title:     "Session A",
+		Status:    runner.SessionStatus{SessionID: "sess-A", State: runner.StateIdle},
+	})
+	tt.Frame()
+
+	cs.OpenAndScrollToApproval("sess-B", "ap-2", runner.OpenOptions{})
+	waitFrame(t, tt, time.Second, func() bool {
+		req := cs.ScrollToApproval.Peek()
+		return cs.SessionID.Peek() == "sess-B" && req.SessionID == "sess-B" && req.ApprovalID == "ap-2" && req.FromSnapshot && len(cs.Items.Peek()) == 2
+	}, "cross-session approval scroll target committed for sess-B ap-2")
+
+	if owns := tt.OwnedWrites(); len(owns) != 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", owns)
+	}
+	if untracked := tt.Untracked(); len(untracked) != 0 {
+		t.Fatalf("unexpected Untracked reads: %v", untracked)
+	}
+}
+
+func TestChatViewHeroPickDirectoryRejectsStaleABACallback(t *testing.T) {
+	fr := newFakeRunner()
+	chat := state.NewChatState(fr, state.ChatStateOptions{CoalesceInterval: 5 * time.Millisecond})
+	cs := state.NewComposerState(nil, chat, config.NewCatalog(nil))
+	pickerEntered := make(chan struct{}, 1)
+	pickerRelease := make(chan struct{})
+
+	tt := ui.NewTester(func() {
+		cs.Bind(ui.Current())
+		ui.OnCleanup(cs.Dispose)
+		ViewWithOptions(chat, nil, Options{
+			ComposerState: cs,
+			PickDirectory: func(string) (string, error) {
+				pickerEntered <- struct{}{}
+				<-pickerRelease
+				return "/work/stale-from-A", nil
+			},
+		})
+	}, 960, 720)
+	defer tt.Close()
+
+	cs.SetDraftCwd("/work/initial")
+	tt.Frame()
+
+	if err := tt.Click("选择项目目录"); err != nil {
+		t.Fatalf("click hero pick dir: %v", err)
+	}
+	<-pickerEntered
+
+	// Switch A -> B -> A while hero PickDirectory is blocked.
+	cs.OnSessionSwitching("", "sess-B")
+	cs.OnSessionSwitching("sess-B", "")
+	tt.Frame()
+
+	// Release stale directory callback: MUST NOT overwrite DraftCwd.
+	close(pickerRelease)
+	time.Sleep(40 * time.Millisecond)
+	tt.Frame()
+
+	if got := cs.DraftCwd.Peek(); got != "/work/initial" {
+		t.Fatalf("stale hero PickDirectory overwrote DraftCwd after A -> B -> A, got %q", got)
+	}
 	if owns := tt.OwnedWrites(); len(owns) != 0 {
 		t.Fatalf("unexpected OwnedWrites: %v", owns)
 	}

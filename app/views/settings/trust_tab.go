@@ -6,6 +6,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/trust"
+	"github.com/sparrow-agent/sparrow/app/components"
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/app/theme"
 )
@@ -51,13 +52,58 @@ func renderTrustTab(st *state.SettingsState, opts Options) {
 		unmounted.Store(true)
 	})
 
+	// Separate directory picking from granting trust: confirm path and policy first.
+	pendingAddDir := ui.NewSignal("")
+	pendingAddPolicy := ui.NewSignal("trusted")
+	addConfirmOpen := ui.NewSignal(false)
+	ui.Watch(pendingAddDir.Get, func(d, _ string) {
+		addConfirmOpen.Set(d != "")
+	})
+
+	ui.Dialog(addConfirmOpen, func(panel ui.Element) {
+		panel.Style(s.Width(480), s.MaxWidth(s.Percent(92)), s.Padding(22), s.Gap(14))
+		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Icon(theme.IconShield).Style(s.Width(18), s.Height(18), s.TextColor(theme.Colors.StatusWarning))
+			ui.Text("配置目录信任策略").Style(theme.TypeTitle)
+		})
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Padding(10, 12),
+			s.Radius(theme.RadiusList),
+			s.Background(theme.Colors.SurfaceGroup),
+			s.BorderWidth(1),
+			s.BorderColor(theme.Colors.BorderSubtle),
+		).Children(func() {
+			ui.Text(pendingAddDir).Selectable().Style(theme.TypeMonoSmall, s.BreakAll(true))
+		})
+		ui.Form(func() {
+			ui.Field("信任策略", func() {
+				ui.SelectNamed(pendingAddPolicy, []string{"trusted", "untrusted", "undecided"}, decisionLabel).Label("新增目录信任策略")
+			})
+		})
+		ui.Text("标记为“信任”后，该目录内的受控工具可能免确认执行，且允许扫描项目级技能与提示模板。").Style(theme.TypeMeta)
+		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
+			components.ActionButton("取消", components.VariantSecondary, func() {
+				pendingAddDir.Set("")
+			})
+			components.ActionButton("确认保存策略", components.VariantPrimary, func() {
+				dir := pendingAddDir.Peek()
+				dec := keyToDecision(pendingAddPolicy.Peek())
+				pendingAddDir.Set("")
+				if dir != "" {
+					st.SetDirectoryTrust(dir, dec)
+				}
+			})
+		})
+	})
+
 	pickAndAdd := func() {
 		if opts.PickDirectory == nil || !picking.CompareAndSwap(false, true) {
 			return
 		}
 		go func() {
 			defer picking.Store(false)
-			dir, err := opts.PickDirectory("选择要信任的项目目录")
+			dir, err := opts.PickDirectory("选择要配置信任策略的项目目录")
 			if unmounted.Load() {
 				return
 			}
@@ -72,7 +118,8 @@ func renderTrustTab(st *state.SettingsState, opts Options) {
 				if dir == "" {
 					return
 				}
-				st.SetDirectoryTrust(dir, trust.Trusted)
+				pendingAddPolicy.Set("trusted")
+				pendingAddDir.Set(dir)
 			})
 		}()
 	}
@@ -87,6 +134,19 @@ func renderTrustTab(st *state.SettingsState, opts Options) {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 			ui.Text("已记录的目录信任策略").Style(theme.Subtitle)
 			ui.PrimaryButton("+ 添加目录").OnClick(pickAndAdd)
+		})
+
+		// Post-revocation session-instance lifetime recovery banner (UX-SPEC §4)
+		ui.Show(func() bool { return st.TrustRevokedNotice.Get() != "" }, func() {
+			ui.Row().Style(theme.BannerWarning, s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Icon(theme.IconAlertCircle).Style(s.Width(16), s.Height(16), s.TextColor(theme.Colors.StatusWarning), s.NoShrink(true))
+					ui.Text(st.TrustRevokedNotice).Style(s.FontSize(12.5), s.TextColor(theme.Colors.StatusWarning), s.Grow(1), s.MinWidth(0))
+				})
+				components.IconButton(theme.IconClose, "关闭提示", func() {
+					st.TrustRevokedNotice.Set("")
+				})
+			})
 		})
 
 		ui.Show(func() bool { return len(st.TrustedDirs.Get()) == 0 }, func() {
@@ -122,7 +182,7 @@ func renderTrustTab(st *state.SettingsState, opts Options) {
 					})
 			case 2:
 				ui.Button("移除").
-					Style(s.TextColor(s.Palette.Danger)).
+					Style(s.TextColor(theme.Colors.StatusDanger)).
 					Disabled(func() bool { return st.TrustPending.Get()[path] }).
 					OnClick(func() {
 						st.ForgetDirectoryTrust(path)

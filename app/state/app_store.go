@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"os"
 	"sync"
 	"sync/atomic"
 
@@ -106,8 +107,14 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 				return
 			}
 			app.Sidebar.Refresh()
-			app.ShowChat()
-			app.Chat.OpenAndBind(summary.ID, runner.OpenOptions{})
+			goFn := func() {
+				app.ShowChat()
+				app.Chat.OpenAndBind(summary.ID, runner.OpenOptions{})
+			}
+			if app.interceptSettingsLeave(goFn) {
+				return
+			}
+			goFn()
 		},
 		OnStartBranchEdit: func(target *BranchEditTarget) {
 			if target == nil {
@@ -126,14 +133,38 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 		OnNavigationStart: func() {
 			app.Chat.CancelPendingOpen()
 		},
+		OnBeforeNewSession: app.interceptSettingsLeave,
+		OnNewDraft:         app.StartNewDraft,
 		OnOpenSession: func(id string, opts runner.OpenOptions) {
-			app.ShowChat()
-			app.Chat.OpenAndBind(id, opts)
+			goFn := func() {
+				app.ShowChat()
+				app.Chat.OpenAndBind(id, opts)
+			}
+			if app.interceptSettingsLeave(goFn) {
+				return
+			}
+			goFn()
+		},
+		OnOpenPendingApproval: func(id, approvalID string) {
+			goFn := func() {
+				app.ShowChat()
+				app.Chat.ScrollToApprovalOrOpen(id, approvalID, runner.OpenOptions{})
+			}
+			if app.interceptSettingsLeave(goFn) {
+				return
+			}
+			goFn()
 		},
 		OnSessionCreated: func(snap *runner.SessionSnapshot) {
-			app.ShowChat()
-			app.Chat.BindExisting(snap)
-			app.Composer.FocusInput()
+			goFn := func() {
+				app.ShowChat()
+				app.Chat.BindExisting(snap)
+				app.Composer.FocusInput()
+			}
+			if app.interceptSettingsLeave(goFn) {
+				return
+			}
+			goFn()
 		},
 		OnSessionDeleted: onSessionDeleted,
 		OnGroupsLoaded: func(groups []projects.ProjectView) {
@@ -142,7 +173,16 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 		ResolveNewSessionDefaults: func() (ModelSelection, bool) {
 			return app.Composer.DefaultNewSessionSelection()
 		},
+		SnapshotSession: r.Snapshot,
 	})
+
+	var statDir func(dir string) bool
+	if _, isReal := proj.(*projects.Service); isReal {
+		statDir = func(dir string) bool {
+			info, err := os.Stat(dir)
+			return err == nil && info.IsDir()
+		}
+	}
 
 	app.Composer.SetDraftLauncher(&DraftSessionLauncher{
 		BeginNavigation:    app.Sidebar.NextNavigation,
@@ -165,10 +205,20 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 			if !app.Sidebar.IsLatestNavigation(navGen) {
 				return
 			}
-			app.ShowChat()
-			app.Chat.BindExisting(snap)
-			app.Composer.FocusInput()
+			goFn := func() {
+				if !app.Sidebar.IsLatestNavigation(navGen) {
+					return
+				}
+				app.ShowChat()
+				app.Chat.BindExisting(snap)
+				app.Composer.FocusInput()
+			}
+			if app.interceptSettingsLeave(goFn) {
+				return
+			}
+			goFn()
 		},
+		StatDir: statDir,
 	})
 
 	if settingsSvc != nil {
@@ -209,13 +259,18 @@ func (a *AppStore) handleSettingsChange(ev settings.ChangeEvent) {
 }
 
 // OpenSettings switches the main workspace pane to the Settings center without
-// disposing the active ChatState, and triggers an async refresh.
+// disposing the active ChatState, and triggers an async refresh unless already
+// on Settings with unsaved default edits (to avoid clobbering dirty drafts).
 func (a *AppStore) OpenSettings() {
 	if a.disposed.Load() {
 		return
 	}
+	alreadyOpen := a.ActivePane.Peek() == "settings"
 	a.ActivePane.Set("settings")
 	if a.Settings == nil {
+		return
+	}
+	if alreadyOpen && a.Settings.DefaultsDirty.Peek() {
 		return
 	}
 	cwd := a.Chat.Cwd.Peek()
@@ -231,6 +286,60 @@ func (a *AppStore) ShowChat() {
 		return
 	}
 	a.ActivePane.Set("chat")
+}
+
+// RequestShowChat switches back to the chat pane (running after once visible),
+// intercepting through the Settings unsaved-defaults guard when active.
+func (a *AppStore) RequestShowChat(after func()) {
+	if a.disposed.Load() {
+		return
+	}
+	goFn := func() {
+		a.ShowChat()
+		if after != nil {
+			after()
+		}
+	}
+	if a.interceptSettingsLeave(goFn) {
+		return
+	}
+	goFn()
+}
+
+func (a *AppStore) interceptSettingsLeave(fn func()) bool {
+	if a.ActivePane.Peek() != "settings" || a.Settings == nil {
+		return false
+	}
+	return a.Settings.RequestLeave(fn)
+}
+
+// StartNewDraft switches to the cold-launch New Session draft view, invalidating
+// any in-flight Create/Open/Fork navigation so stale callbacks cannot hijack the
+// new draft, while preserving the current session's working directory as target.
+func (a *AppStore) StartNewDraft() {
+	if a.disposed.Load() {
+		return
+	}
+	goFn := func() {
+		// Advance Sidebar.navGen AND cancel pending ChatState.OpenAndBind atomically.
+		a.Sidebar.NextNavigation()
+		prevID := a.prevSessionID
+		if curCwd := a.Chat.Cwd.Peek(); curCwd != "" {
+			a.Composer.SetDraftCwd(curCwd)
+		}
+		a.prevSessionID = ""
+		a.Chat.EnterNewDraft()
+		a.Sidebar.ActiveSessionID.Set("")
+		if prevID != "" {
+			a.Composer.OnSessionSwitching(prevID, "")
+		}
+		a.ShowChat()
+		a.Composer.FocusInput()
+	}
+	if a.interceptSettingsLeave(goFn) {
+		return
+	}
+	goFn()
 }
 
 // Bind attaches the UI context to all sub-stores.

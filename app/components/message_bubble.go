@@ -30,8 +30,10 @@ func renderOneBranchPoint(bp timeline.BranchPoint, actions MessageActions) {
 		return actions.IsBusy != nil && actions.IsBusy()
 	}
 	ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
-		ui.Button("‹").
+		ui.ButtonBase().
 			Label("上一个分支").
+			Tooltip("上一个分支").
+			Style(theme.IconBtn, s.Width(24), s.Height(24), s.MinWidth(24), s.MinHeight(24)).
 			Disabled(func() bool {
 				return disabled() || bp.ActiveIndex <= 0
 			}).
@@ -40,10 +42,15 @@ func renderOneBranchPoint(bp timeline.BranchPoint, actions MessageActions) {
 					return
 				}
 				actions.OnSwitchBranch(bp.Siblings[bp.ActiveIndex-1].LeafID)
+			}).
+			Children(func() {
+				ui.Text("‹").Style(s.FontSize(14), s.TextColor(theme.Colors.TextMuted))
 			})
-		ui.Text(fmt.Sprintf("%d / %d", bp.ActiveIndex+1, len(bp.Siblings))).Style(theme.Muted)
-		ui.Button("›").
+		ui.Text(fmt.Sprintf("%d / %d", bp.ActiveIndex+1, len(bp.Siblings))).Style(theme.TypeCaption, theme.TabularNums)
+		ui.ButtonBase().
 			Label("下一个分支").
+			Tooltip("下一个分支").
+			Style(theme.IconBtn, s.Width(24), s.Height(24), s.MinWidth(24), s.MinHeight(24)).
 			Disabled(func() bool {
 				return disabled() || bp.ActiveIndex >= len(bp.Siblings)-1
 			}).
@@ -52,6 +59,9 @@ func renderOneBranchPoint(bp timeline.BranchPoint, actions MessageActions) {
 					return
 				}
 				actions.OnSwitchBranch(bp.Siblings[bp.ActiveIndex+1].LeafID)
+			}).
+			Children(func() {
+				ui.Text("›").Style(s.FontSize(14), s.TextColor(theme.Colors.TextMuted))
 			})
 	})
 }
@@ -76,8 +86,10 @@ func branchSwitcher(row *state.TimelineRow, actions MessageActions) {
 			disabled := func() bool {
 				return actions.IsBusy != nil && actions.IsBusy()
 			}
-			ui.Button("‹").
+			ui.ButtonBase().
 				Label("上一个分支").
+				Tooltip("上一个分支").
+				Style(theme.IconBtn, s.Width(24), s.Height(24), s.MinWidth(24), s.MinHeight(24)).
 				Disabled(func() bool {
 					bp := row.Branch.Get()
 					return disabled() || bp == nil || bp.ActiveIndex <= 0
@@ -88,6 +100,9 @@ func branchSwitcher(row *state.TimelineRow, actions MessageActions) {
 						return
 					}
 					actions.OnSwitchBranch(bp.Siblings[bp.ActiveIndex-1].LeafID)
+				}).
+				Children(func() {
+					ui.Text("‹").Style(s.FontSize(14), s.TextColor(theme.Colors.TextMuted))
 				})
 			ui.Text(func() string {
 				bp := row.Branch.Get()
@@ -95,9 +110,11 @@ func branchSwitcher(row *state.TimelineRow, actions MessageActions) {
 					return ""
 				}
 				return fmt.Sprintf("%d / %d", bp.ActiveIndex+1, len(bp.Siblings))
-			}).Style(theme.Muted)
-			ui.Button("›").
+			}).Style(theme.TypeCaption, theme.TabularNums)
+			ui.ButtonBase().
 				Label("下一个分支").
+				Tooltip("下一个分支").
+				Style(theme.IconBtn, s.Width(24), s.Height(24), s.MinWidth(24), s.MinHeight(24)).
 				Disabled(func() bool {
 					bp := row.Branch.Get()
 					return disabled() || bp == nil || bp.ActiveIndex >= len(bp.Siblings)-1
@@ -108,13 +125,16 @@ func branchSwitcher(row *state.TimelineRow, actions MessageActions) {
 						return
 					}
 					actions.OnSwitchBranch(bp.Siblings[bp.ActiveIndex+1].LeafID)
+				}).
+				Children(func() {
+					ui.Text("›").Style(s.FontSize(14), s.TextColor(theme.Colors.TextMuted))
 				})
 		})
 	})
 }
 
-// UserBubble renders a right-aligned user message bubble with optional queue
-// badge, asynchronously decoded image thumbnails, and tree actions.
+// UserBubble renders a right-aligned soft-green user message bubble with
+// optional queue badge, asynchronously decoded image thumbnails, and tree actions.
 func UserBubble(row *state.TimelineRow, onPreviewImage func(*state.DecodedImage), actions ...MessageActions) {
 	var act MessageActions
 	if len(actions) > 0 {
@@ -123,7 +143,7 @@ func UserBubble(row *state.TimelineRow, onPreviewImage func(*state.DecodedImage)
 	isBusy := func() bool {
 		return act.IsBusy != nil && act.IsBusy()
 	}
-	ui.Column().Style(s.Width(s.Fill), s.Align(s.End), s.Gap(4)).Children(func() {
+	ui.Column().Group().Style(s.Width(s.Fill), s.Align(s.End), s.Gap(4)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
 			ui.Column().Style(theme.UserBubble).Children(func() {
 				ui.Show(func() bool {
@@ -131,17 +151,21 @@ func UserBubble(row *state.TimelineRow, onPreviewImage func(*state.DecodedImage)
 					return m == "steer" || m == "follow_up"
 				}, func() {
 					ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
-						ui.Badge(func() string {
+						ui.Text(func() string {
 							if row.Meta.Get() == "steer" {
-								return "Steer"
+								return "插队引导"
 							}
-							return "Follow-up"
-						})
+							return "排队续发"
+						}).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(theme.Colors.MessageOnUser))
 					})
 				})
 
 				ui.Show(func() bool { return row.Text.Get() != "" }, func() {
-					ui.Text(row.Text).Selectable().Style(theme.Body)
+					ui.Text(row.Text).Selectable().Style(
+						s.FontSize(15),
+						s.LineHeight(float32(22)/15),
+						s.TextColor(theme.Colors.MessageOnUser),
+					)
 				})
 
 				ui.Show(func() bool { return len(row.Images.Get()) > 0 }, func() {
@@ -150,18 +174,18 @@ func UserBubble(row *state.TimelineRow, onPreviewImage func(*state.DecodedImage)
 							switch {
 							case img.Failed:
 								ui.Row().Style(
-									s.Width(96), s.Height(96), s.Radius(6),
-									s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-									s.Background(s.Palette.Background),
+									s.Width(96), s.Height(96), s.Radius(theme.RadiusList),
+									s.BorderWidth(1), s.BorderColor(theme.Colors.BorderSubtle),
+									s.Background(theme.Colors.SurfaceCanvas),
 									s.Align(s.Center), s.Justify(s.Center), s.Padding(6),
 								).Children(func() {
-									ui.Text("[图片无法预览]").Style(theme.Muted)
+									ui.Text("[图片无法预览]").Style(theme.TypeCaption)
 								})
 							case !img.Decoded || img.Source == nil:
 								ui.Row().Style(
-									s.Width(96), s.Height(96), s.Radius(6),
-									s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-									s.Background(s.Palette.Background),
+									s.Width(96), s.Height(96), s.Radius(theme.RadiusList),
+									s.BorderWidth(1), s.BorderColor(theme.Colors.BorderSubtle),
+									s.Background(theme.Colors.SurfaceCanvas),
 									s.Align(s.Center), s.Justify(s.Center),
 								).Children(func() {
 									ui.Spinner()
@@ -170,7 +194,7 @@ func UserBubble(row *state.TimelineRow, onPreviewImage func(*state.DecodedImage)
 								curImg := img
 								ui.ButtonBase().
 									Label("预览图片").
-									Style(s.Radius(6), s.Overflow(s.Clip), s.Cursor(s.CursorPointer)).
+									Style(s.Radius(theme.RadiusList), s.Overflow(s.Clip), s.Cursor(s.CursorPointer), theme.FocusRingStyle).
 									OnClick(func() {
 										if onPreviewImage != nil {
 											onPreviewImage(curImg)
@@ -178,7 +202,7 @@ func UserBubble(row *state.TimelineRow, onPreviewImage func(*state.DecodedImage)
 									}).
 									Children(func() {
 										ui.Image(func() ui.ImageSource { return curImg.Source }).
-											Style(s.Width(96), s.Height(96), s.Radius(6))
+											Style(s.Width(96), s.Height(96), s.Radius(theme.RadiusList))
 									})
 							}
 						})
@@ -190,25 +214,38 @@ func UserBubble(row *state.TimelineRow, onPreviewImage func(*state.DecodedImage)
 		ui.Show(func() bool {
 			return row.EntryID.Get() != "" && (act.OnEditFrom != nil || act.OnFork != nil || row.Branch.Get() != nil)
 		}, func() {
-			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+			ui.Row().Style(s.Gap(4), s.Align(s.Center), s.MinHeight(26)).Children(func() {
 				branchSwitcher(row, act)
 				if act.OnEditFrom != nil {
-					ui.Button("从此编辑").
+					ui.ButtonBase().
+						Label("从此编辑").
+						Tooltip("编辑为新分支（保留原分支）").
+						Style(theme.BtnGhost, s.MinHeight(24), s.Padding(0, 6), s.FontSize(12)).
 						Disabled(isBusy).
-						OnClick(func() { act.OnEditFrom(row) })
+						OnClick(func() { act.OnEditFrom(row) }).
+						Children(func() {
+							ui.Text("从此编辑").Style(s.FontSize(12), s.NoWrap(true))
+						})
 				}
 				if act.OnFork != nil {
-					ui.Button("分叉").
+					ui.ButtonBase().
+						Label("分叉").
+						Tooltip("从此处新建会话").
+						Style(theme.BtnGhost, s.MinHeight(24), s.Padding(0, 6), s.FontSize(12)).
 						Disabled(isBusy).
-						OnClick(func() { act.OnFork(row) })
+						OnClick(func() { act.OnFork(row) }).
+						Children(func() {
+							ui.Text("分叉").Style(s.FontSize(12), s.NoWrap(true))
+						})
 				}
 			})
 		})
 	})
 }
 
-// AssistantMarkdown renders a streaming or completed assistant response with
-// model attribution, copy button, branch switcher, and fork action once complete.
+// AssistantMarkdown renders a streaming or completed assistant response directly
+// on the reading surface with inline copy feedback, fork icon, branch switcher,
+// and muted historical model attribution.
 func AssistantMarkdown(row *state.TimelineRow, mdOpts *markdown.Options, actions ...MessageActions) {
 	var act MessageActions
 	if len(actions) > 0 {
@@ -217,28 +254,30 @@ func AssistantMarkdown(row *state.TimelineRow, mdOpts *markdown.Options, actions
 	isBusy := func() bool {
 		return act.IsBusy != nil && act.IsBusy()
 	}
-	c := ui.Current()
 	ui.Column().Style(theme.AssistantWrap).Children(func() {
 		md := markdown.Stream(row.Text, row.Done, mdOpts)
 		ui.Show(func() bool {
 			return row.Done.Get() && md.Revealed().Get()
 		}, func() {
-			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Padding(2, 0), s.Wrap(true)).Children(func() {
-				ui.Show(func() bool { return row.Meta.Get() != "" }, func() {
-					ui.Text(row.Meta).Style(theme.Muted)
-				})
-				branchSwitcher(row, act)
-				ui.Button("复制回复").OnClick(func() {
-					c.WriteClipboard(row.Text.Peek())
-					c.Toast("已复制回复")
-				})
+			ui.Row().Style(s.Gap(4), s.Align(s.Center), s.MinHeight(32), s.Padding(2, 0), s.Wrap(true)).Children(func() {
+				CopyButton("复制回复", func() string { return row.Text.Peek() })
 				if act.OnFork != nil {
 					ui.Show(func() bool { return row.EntryID.Get() != "" }, func() {
-						ui.Button("分叉").
+						ui.ButtonBase().
+							Label("分叉").
+							Tooltip("从此处新建会话").
+							Style(theme.IconBtn, s.Width(28), s.Height(28)).
 							Disabled(isBusy).
-							OnClick(func() { act.OnFork(row) })
+							OnClick(func() { act.OnFork(row) }).
+							Children(func() {
+								ui.Icon(theme.IconGitBranch).Style(s.Width(15), s.Height(15))
+							})
 					})
 				}
+				branchSwitcher(row, act)
+				ui.Show(func() bool { return row.Meta.Get() != "" }, func() {
+					ui.Text(row.Meta).Style(theme.TypeCaption, s.Padding(0, 4))
+				})
 			})
 		})
 	})

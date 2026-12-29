@@ -2,8 +2,10 @@ package state
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -581,5 +583,156 @@ func TestRefreshAllCrossCwdStaleScanDoesNotOverwrite(t *testing.T) {
 	}
 	if st.Extensions.Peek().ActiveCwd != dirB || !st.Extensions.Peek().ProjectTrustSkipped {
 		t.Fatalf("stale dirA extensions overwrote dirB: %+v", st.Extensions.Peek())
+	}
+}
+
+func TestSettingsDiscoverClearCancelsLateResponse(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	svc, err := coresettings.NewService(coresettings.Options{
+		ConfigStore: config.NewMemoryStore(config.Config{}),
+		Credentials: config.NewMemoryCredentialManager(),
+		TrustMgr:    trust.NewMemoryManager(),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	aEntered := make(chan struct{})
+	releaseA := make(chan struct{})
+	wrapped := &hookSettingsService{
+		SettingsService: svc,
+		discoverFn: func(ctx context.Context, req config.DiscoverRequest) ([]config.ModelEntry, error) {
+			if req.BaseURL == "https://a.example/v1" {
+				close(aEntered)
+				<-releaseA
+				return []config.ModelEntry{{ID: "model-from-A", Provider: "a"}}, nil
+			}
+			return []config.ModelEntry{{ID: "model-from-B", Provider: "b"}}, nil
+		},
+	}
+
+	st := NewSettingsState(wrapped)
+	tt := ui.NewTester(func() {
+		st.Bind(ui.Current())
+		ui.OnCleanup(st.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	st.DiscoverProvider.Set("a")
+	st.DiscoverBaseURL.Set("https://a.example/v1")
+	st.RunDiscoverModels()
+	<-aEntered
+
+	// User changes endpoint to B and clears results while A is still in flight.
+	st.DiscoverProvider.Set("b")
+	st.DiscoverBaseURL.Set("https://b.example/v1")
+	st.ClearDiscoveredResults()
+	if st.Discovering.Peek() {
+		t.Fatal("expected Discovering reset when clearing stale request")
+	}
+
+	// Release slow A response: must NOT repopulate Discovered under B.
+	close(releaseA)
+	time.Sleep(40 * time.Millisecond)
+	tt.Frame()
+	if len(st.Discovered.Peek()) != 0 {
+		t.Fatalf("late response from A polluted B: %+v", st.Discovered.Peek())
+	}
+}
+
+func TestSettingsTrustRevokedNoticeWaitsForPersistence(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	projDir := t.TempDir()
+	trustMgr := trust.NewMemoryManager()
+	svc, err := coresettings.NewService(coresettings.Options{
+		ConfigStore: config.NewMemoryStore(config.Config{}),
+		Credentials: config.NewMemoryCredentialManager(),
+		TrustMgr:    trustMgr,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if err := svc.SetDirectoryTrust(projDir, trust.Trusted); err != nil {
+		t.Fatalf("seed trust: %v", err)
+	}
+
+	failForget := true
+	wrapped := &hookSettingsService{
+		SettingsService: svc,
+		forgetFn: func(dir string) error {
+			if failForget {
+				return errors.New("disk read-only")
+			}
+			return svc.ForgetDirectoryTrust(dir)
+		},
+	}
+
+	st := NewSettingsState(wrapped)
+	tt := ui.NewTester(func() {
+		st.Bind(ui.Current())
+		ui.OnCleanup(st.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	st.RefreshAll(projDir)
+	waitFor(t, tt, time.Second, func() bool { return len(st.TrustedDirs.Peek()) == 1 }, "initial trust loaded")
+
+	// Failed forget must NOT announce revocation.
+	st.ForgetDirectoryTrust(projDir)
+	if st.TrustRevokedNotice.Peek() != "" {
+		t.Fatal("TrustRevokedNotice must not appear before persistence succeeds")
+	}
+	waitFor(t, tt, time.Second, func() bool { return st.ErrorMsg.Peek() != "" }, "forget failure error shown")
+	if st.TrustRevokedNotice.Peek() != "" {
+		t.Fatal("TrustRevokedNotice must remain empty after failed forget")
+	}
+
+	// Succeeding forget shows notice with explicit directory path.
+	failForget = false
+	st.ForgetDirectoryTrust(projDir)
+	waitFor(t, tt, time.Second, func() bool { return strings.Contains(st.TrustRevokedNotice.Peek(), projDir) }, "revoked notice shown after success")
+
+	// Re-trusting clears notice for that directory.
+	st.SetDirectoryTrust(projDir, trust.Trusted)
+	waitFor(t, tt, time.Second, func() bool { return st.TrustRevokedNotice.Peek() == "" }, "notice cleared after re-trusting")
+}
+
+func TestSettingsSaveDefaultsWithDoneReportsFailure(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	svc, err := coresettings.NewService(coresettings.Options{
+		ConfigStore: config.NewMemoryStore(config.Config{Model: "orig-model"}),
+		Credentials: config.NewMemoryCredentialManager(),
+		TrustMgr:    trust.NewMemoryManager(),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	wrapped := &saveHookSettingsService{
+		hookSettingsService: hookSettingsService{SettingsService: svc},
+		saveCfgFn: func(config.Config) (coresettings.ConfigSnapshot, error) {
+			return coresettings.ConfigSnapshot{}, errors.New("write denied")
+		},
+	}
+
+	st := NewSettingsState(wrapped)
+	tt := ui.NewTester(func() {
+		st.Bind(ui.Current())
+		ui.OnCleanup(st.Dispose)
+	}, 600, 400)
+	defer tt.Close()
+
+	st.RefreshAll("")
+	waitFor(t, tt, time.Second, func() bool { return st.DefaultModel.Peek() == "orig-model" }, "initial model loaded")
+
+	st.DefaultModel.Set("edited-model")
+	var gotOK *bool
+	st.SaveDefaultsWithDone(func(ok bool) {
+		gotOK = &ok
+	})
+	waitFor(t, tt, time.Second, func() bool { return gotOK != nil }, "save callback fired")
+	if *gotOK {
+		t.Fatal("expected SaveDefaultsWithDone(false) on error")
+	}
+	if st.DefaultModel.Peek() != "edited-model" || !st.DefaultsDirty.Peek() {
+		t.Fatalf("expected dirty draft preserved on save failure, got %q", st.DefaultModel.Peek())
 	}
 }

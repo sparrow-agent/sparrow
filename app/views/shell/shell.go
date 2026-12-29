@@ -1,5 +1,6 @@
-// Package shell wires the sidebar, conversation view, composer, and Stage 0
-// environment diagnostics modal into the root desktop window view.
+// Package shell wires the responsive 3-region desktop AppShell (sidebar,
+// centered conversation + composer column, on-demand inspector panel),
+// settings center, and environment diagnostics modal.
 package shell
 
 import (
@@ -17,6 +18,7 @@ import (
 	"github.com/sparrow-agent/sparrow/app/theme"
 	"github.com/sparrow-agent/sparrow/app/views/chat"
 	"github.com/sparrow-agent/sparrow/app/views/composer"
+	"github.com/sparrow-agent/sparrow/app/views/inspector"
 	settingsview "github.com/sparrow-agent/sparrow/app/views/settings"
 	"github.com/sparrow-agent/sparrow/app/views/sidebar"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
@@ -34,8 +36,19 @@ var diagCommands = []cmdCheck{
 	{label: "node", bin: "node", args: []string{"-v"}},
 }
 
-// View builds the split-pane desktop AppShell wiring sidebar, chat stream,
-// composer, settings center, and the environment diagnostics modal.
+// Commands exposes UI-thread-safe shell actions to the native application menu.
+type Commands struct {
+	OnNewSession      func()
+	OnOpenSearch      func()
+	OnOpenExport      func()
+	OnOpenSettings    func()
+	OnOpenDiagnostics func()
+	OnToggleSidebar   func()
+	OnToggleInspector func()
+}
+
+// View builds the responsive desktop AppShell wiring sidebar, chat stream,
+// composer, optional right inspector, settings center, and diagnostics modal.
 func View(
 	getWin func() *mygo.Window,
 	mgr state.AppRunner,
@@ -45,7 +58,22 @@ func View(
 	settingsSvc state.SettingsService,
 	envRes shellenv.ProbeResult,
 ) func() {
-	return viewWithOptions(getWin, mgr, proj, appCfg, catalog, settingsSvc, envRes, sidebar.Options{})
+	return ViewWithCommands(getWin, mgr, proj, appCfg, catalog, settingsSvc, envRes, nil)
+}
+
+// ViewWithCommands builds the responsive desktop AppShell and delivers safe
+// UI-thread command hooks to onReady for native macOS application menus.
+func ViewWithCommands(
+	getWin func() *mygo.Window,
+	mgr state.AppRunner,
+	proj state.SidebarProjects,
+	appCfg config.Config,
+	catalog *config.Catalog,
+	settingsSvc state.SettingsService,
+	envRes shellenv.ProbeResult,
+	onReady func(Commands),
+) func() {
+	return viewWithOptions(getWin, mgr, proj, appCfg, catalog, settingsSvc, envRes, sidebar.Options{}, onReady)
 }
 
 func viewWithOptions(
@@ -57,6 +85,7 @@ func viewWithOptions(
 	settingsSvc state.SettingsService,
 	envRes shellenv.ProbeResult,
 	sidebarOpts sidebar.Options,
+	onReady ...func(Commands),
 ) func() {
 	return func() {
 		c := ui.Current()
@@ -64,8 +93,166 @@ func viewWithOptions(
 		appStore.Bind(c)
 		ui.OnCleanup(appStore.Dispose)
 
-		sidebarW := ui.NewSignal[float32](280)
+		winSize := c.Size()
+		sidebarW := ui.NewSignal[float32](theme.SidebarDefaultW)
+		sidebarPrefOpen := ui.NewSignal(true)
+		inspectorPrefOpen := ui.NewSignal(false)
+		overlayPanel := ui.NewSignal("") // "" | "sidebar" | "inspector"
 		diagOpen := ui.NewSignal(false)
+		treeOpen := ui.NewSignal(false)
+		exportOpen := ui.NewSignal(false)
+
+		effectiveWinW := func() float32 {
+			w := winSize.Get().Width
+			if w <= 0 {
+				return 1440
+			}
+			return w
+		}
+		clampedSidebarW := func() float32 {
+			return max(theme.SidebarMinW, min(theme.SidebarMaxW, sidebarW.Get()))
+		}
+		sidebarDocked := func() bool {
+			return sidebarPrefOpen.Get() && (effectiveWinW()-clampedSidebarW() >= theme.MidMinDockedW)
+		}
+		effectiveS := func() float32 {
+			if sidebarDocked() {
+				return clampedSidebarW()
+			}
+			return 0
+		}
+		inspectorAllowed := func() bool {
+			return appStore.ActivePane.Get() != "settings" && appStore.Chat.SessionID.Get() != ""
+		}
+		inspectorDocked := func() bool {
+			return inspectorPrefOpen.Get() && inspectorAllowed() && (effectiveWinW()-effectiveS()-theme.InspectorWidth >= theme.MidMinDockedW)
+		}
+
+		// Clear stale narrow-window overlay if window widens back to docked mode.
+		ui.Watch(effectiveWinW, func(w, _ float32) {
+			cur := overlayPanel.Peek()
+			sW := max(theme.SidebarMinW, min(theme.SidebarMaxW, sidebarW.Peek()))
+			dockS := sidebarPrefOpen.Peek() && (w-sW >= theme.MidMinDockedW)
+			effS := float32(0)
+			if dockS {
+				effS = sW
+			}
+			if cur == "sidebar" && dockS {
+				overlayPanel.Set("")
+			}
+			if cur == "inspector" && inspectorPrefOpen.Peek() && w-effS-theme.InspectorWidth >= theme.MidMinDockedW {
+				overlayPanel.Set("")
+			}
+		})
+
+		toggleSidebar := func() {
+			w := winSize.Peek().Width
+			if w <= 0 {
+				w = 1440
+			}
+			sW := max(theme.SidebarMinW, min(theme.SidebarMaxW, sidebarW.Peek()))
+			if w-sW >= theme.MidMinDockedW {
+				overlayPanel.Set("")
+				sidebarPrefOpen.Update(func(v bool) bool { return !v })
+				return
+			}
+			if overlayPanel.Peek() == "sidebar" {
+				overlayPanel.Set("")
+			} else {
+				overlayPanel.Set("sidebar")
+			}
+		}
+
+		toggleInspector := func() {
+			w := winSize.Peek().Width
+			if w <= 0 {
+				w = 1440
+			}
+			sW := float32(0)
+			if sidebarPrefOpen.Peek() && w-max(theme.SidebarMinW, min(theme.SidebarMaxW, sidebarW.Peek())) >= theme.MidMinDockedW {
+				sW = max(theme.SidebarMinW, min(theme.SidebarMaxW, sidebarW.Peek()))
+			}
+			if w-sW-theme.InspectorWidth >= theme.MidMinDockedW {
+				overlayPanel.Set("")
+				inspectorPrefOpen.Update(func(v bool) bool { return !v })
+				return
+			}
+			if overlayPanel.Peek() == "inspector" {
+				overlayPanel.Set("")
+			} else {
+				overlayPanel.Set("inspector")
+			}
+		}
+
+		closeOverlay := func() {
+			if overlayPanel.Peek() != "" {
+				overlayPanel.Set("")
+			}
+		}
+
+		// Global keyboard shortcuts (Batch 2 proposal).
+		ui.Shortcut(ui.Cmd, ui.KeyN, func() {
+			closeOverlay()
+			appStore.StartNewDraft()
+		})
+		ui.Shortcut(ui.Cmd, ui.KeyK, func() {
+			closeOverlay()
+			appStore.Sidebar.SearchOpen.Update(func(v bool) bool { return !v })
+		})
+		ui.Shortcut(ui.Cmd, ui.KeyComma, func() {
+			closeOverlay()
+			appStore.OpenSettings()
+		})
+		ui.Shortcut(ui.Cmd|ui.Alt, ui.KeyS, toggleSidebar)
+		ui.Shortcut(0, ui.KeyEscape, func() {
+			if overlayPanel.Peek() != "" {
+				overlayPanel.Set("")
+			}
+		})
+
+		if len(onReady) > 0 && onReady[0] != nil {
+			postCmd := func(fn func()) {
+				c.Post(fn)
+			}
+			onReady[0](Commands{
+				OnNewSession: func() {
+					postCmd(func() {
+						closeOverlay()
+						appStore.StartNewDraft()
+					})
+				},
+				OnOpenSearch: func() {
+					postCmd(func() {
+						closeOverlay()
+						appStore.Sidebar.SearchOpen.Update(func(v bool) bool { return !v })
+					})
+				},
+				OnOpenExport: func() {
+					postCmd(func() {
+						if appStore.Chat.SessionID.Peek() != "" && len(appStore.Chat.Items.Peek()) > 0 {
+							appStore.RequestShowChat(func() {
+								exportOpen.Set(true)
+							})
+						}
+					})
+				},
+				OnOpenSettings: func() {
+					postCmd(func() {
+						closeOverlay()
+						appStore.OpenSettings()
+					})
+				},
+				OnOpenDiagnostics: func() {
+					postCmd(func() { diagOpen.Set(true) })
+				},
+				OnToggleSidebar: func() {
+					postCmd(toggleSidebar)
+				},
+				OnToggleInspector: func() {
+					postCmd(toggleInspector)
+				},
+			})
+		}
 
 		pickDir := sidebarOpts.PickDirectory
 		if pickDir == nil {
@@ -94,6 +281,13 @@ func viewWithOptions(
 		sidebarOpts.SettingsActive = func() bool {
 			return appStore.ActivePane.Get() == "settings"
 		}
+		sidebarOpts.OnToggleSidebar = toggleSidebar
+		sidebarOpts.OnAfterNavigate = closeOverlay
+		sidebarOpts.ExternalDialogs = true
+
+		// Mount global search, pending approvals, delete, and missing-cwd dialogs
+		// once at the stable shell root so they stay alive when sidebar is hidden.
+		sidebar.RenderGlobalDialogs(appStore.Sidebar, getWin, sidebarOpts)
 
 		ui.Dialog(diagOpen, func(panel ui.Element) {
 			panel.Style(s.Width(640), s.MaxWidth(760), s.Gap(12))
@@ -117,32 +311,152 @@ func viewWithOptions(
 			return mygo.Dialog.Save(opts)
 		}
 
-		ui.Split(sidebarW, func() {
-			sidebar.View(appStore.Sidebar, getWin, sidebarOpts)
-		}, func() {
-			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-				ui.Show(func() bool { return appStore.ActivePane.Get() != "settings" }, func() {
-					chat.ViewWithOptions(appStore.Chat, func() {
-						composer.ViewWithOptions(appStore.Composer, appStore.Chat, composer.Options{
-							PickDirectory: pickDir,
+		inspectorOpts := inspector.Options{
+			OnClose: func() {
+				if overlayPanel.Peek() == "inspector" {
+					overlayPanel.Set("")
+					return
+				}
+				inspectorPrefOpen.Set(false)
+			},
+			OnOpenTree: func() {
+				treeOpen.Set(true)
+			},
+			OnCompact: appStore.Composer.TriggerCompact,
+			OnManageDirs: func() {
+				closeOverlay()
+				appStore.OpenSettings()
+				if appStore.Settings != nil {
+					appStore.Settings.ActiveTab.Set(2)
+				}
+			},
+		}
+
+		pickImages := func() ([]string, error) {
+			var parent *mygo.Window
+			if getWin != nil {
+				parent = getWin()
+			}
+			return mygo.Dialog.Open(mygo.OpenDialogOptions{
+				Parent:   parent,
+				Title:    "选择图片",
+				Multiple: true,
+				Filters: []mygo.FileFilter{
+					{Name: "Images", Extensions: []string{"png", "jpg", "jpeg", "gif"}},
+				},
+			})
+		}
+
+		mainWorkspace := func() {
+			ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+				ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+					ui.Show(func() bool { return appStore.ActivePane.Get() != "settings" }, func() {
+						chat.ViewWithOptions(appStore.Chat, func() {
+							composer.ViewWithOptions(appStore.Composer, appStore.Chat, composer.Options{
+								PickDirectory: pickDir,
+								PickImages:    pickImages,
+								OnManageModels: func() {
+									closeOverlay()
+									appStore.OpenSettings()
+									if appStore.Settings != nil {
+										appStore.Settings.ActiveTab.Set(0)
+									}
+								},
+								OnManageTrust: func() {
+									closeOverlay()
+									appStore.OpenSettings()
+									if appStore.Settings != nil {
+										appStore.Settings.ActiveTab.Set(2)
+									}
+								},
+							})
+						}, chat.Options{
+							SaveFile:           saveFile,
+							KeepAliveOnUnmount: true,
+							SidebarHidden:      func() bool { return !sidebarDocked() },
+							OnToggleSidebar:    toggleSidebar,
+							PendingCount:       appStore.Sidebar.PendingCount.Get,
+							OnOpenPending:      func() { appStore.Sidebar.PendingOpen.Set(true) },
+							InspectorOpen:      func() bool { return inspectorDocked() || overlayPanel.Get() == "inspector" },
+							OnToggleInspector:  toggleInspector,
+							TreeOpenSignal:     treeOpen,
+							ExportOpenSignal:   exportOpen,
+							ComposerState:      appStore.Composer,
+							PickDirectory:      pickDir,
+							OnOpenSettings:     appStore.OpenSettings,
 						})
-					}, chat.Options{
-						SaveFile:           saveFile,
-						KeepAliveOnUnmount: true,
+					})
+					ui.Show(func() bool { return appStore.ActivePane.Get() == "settings" }, func() {
+						settingsview.View(appStore.Settings, settingsview.Options{
+							OnBack:            appStore.ShowChat,
+							PickDirectory:     pickDir,
+							OnOpenDiagnostics: func() { diagOpen.Set(true) },
+							ApplyTheme:        sidebarOpts.ApplyTheme,
+							PendingCount:      appStore.Sidebar.PendingCount.Get,
+							OnOpenPending: func() {
+								appStore.Sidebar.PendingOpen.Set(true)
+							},
+						})
 					})
 				})
-				ui.Show(func() bool { return appStore.ActivePane.Get() == "settings" }, func() {
-					settingsview.View(appStore.Settings, settingsview.Options{
-						OnBack:        appStore.ShowChat,
-						PickDirectory: pickDir,
+
+				// Docked right inspector (296pt) when space allows.
+				ui.Show(inspectorDocked, func() {
+					ui.Box().Style(s.Width(theme.InspectorWidth), s.Height(s.Fill), s.NoShrink(true)).Children(func() {
+						inspector.View(appStore.Chat, appStore.Composer, inspectorOpts)
 					})
 				})
 			})
-		}).Limits(ui.SplitLimits{
-			FirstMin:  220,
-			FirstMax:  480,
-			SecondMin: 400,
-		}).Reset(280).Style(theme.Page)
+		}
+
+		// Root stack hosts docked split layout plus narrow-window overlays (at most one active).
+		ui.Box().Style(theme.Page, s.Position(s.Relative)).Children(func() {
+			ui.Show(sidebarDocked, func() {
+				ui.Split(sidebarW, func() {
+					sidebar.View(appStore.Sidebar, getWin, sidebarOpts)
+				}, mainWorkspace).Limits(ui.SplitLimits{
+					FirstMin:  theme.SidebarMinW,
+					FirstMax:  theme.SidebarMaxW,
+					SecondMin: 400,
+				}).Reset(theme.SidebarDefaultW).Style(theme.Page)
+			}, func() {
+				mainWorkspace()
+			})
+
+			// Narrow-window overlay backdrop + single drawer panel.
+			ui.Show(func() bool { return overlayPanel.Get() != "" }, func() {
+				ui.Box().
+					Style(
+						s.Position(s.Absolute),
+						s.Top(0), s.Bottom(0), s.Left(0), s.Right(0),
+						s.Background(theme.Colors.OverlayBackdrop),
+						s.ZIndex(30),
+					).
+					OnClick(closeOverlay)
+			})
+			ui.Show(func() bool { return overlayPanel.Get() == "sidebar" }, func() {
+				ui.Box().Style(
+					s.Position(s.Absolute),
+					s.Top(0), s.Bottom(0), s.Left(0),
+					s.Width(theme.SidebarDefaultW),
+					s.ZIndex(40),
+					theme.OverlayPanelStyle,
+				).Children(func() {
+					sidebar.View(appStore.Sidebar, getWin, sidebarOpts)
+				})
+			})
+			ui.Show(func() bool { return overlayPanel.Get() == "inspector" && inspectorAllowed() }, func() {
+				ui.Box().Style(
+					s.Position(s.Absolute),
+					s.Top(0), s.Bottom(0), s.Right(0),
+					s.Width(theme.InspectorWidth),
+					s.ZIndex(40),
+					theme.OverlayPanelStyle,
+				).Children(func() {
+					inspector.View(appStore.Chat, appStore.Composer, inspectorOpts)
+				})
+			})
+		})
 	}
 }
 
@@ -187,7 +501,7 @@ func EnvDiagnosticsSection(envRes shellenv.ProbeResult) {
 		ui.Text("Login Shell PATH Probe (core/shellenv)").Style(theme.Subtitle)
 		ui.Textf("Shell: %s  |  Applied: %v  |  Env vars: %d", envRes.Shell, envRes.Applied, len(envRes.Env)).Style(theme.Body)
 		if envRes.Warning != "" {
-			ui.Text("Warning: "+envRes.Warning).Style(s.TextColor(s.Palette.Warning), s.FontSize(12))
+			ui.Text("Warning: "+envRes.Warning).Style(s.TextColor(theme.Colors.StatusWarning), s.FontSize(12))
 		}
 		ui.Text("PATH (before probe):").Style(theme.Muted)
 		ui.Text(emptyFallback(envRes.PATHBefore)).Selectable().Style(theme.Mono)
