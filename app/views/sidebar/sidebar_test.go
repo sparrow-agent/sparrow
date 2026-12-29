@@ -11,7 +11,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow/app/state"
-	"github.com/sparrow-agent/sparrow/app/theme"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/timeline"
@@ -334,9 +333,7 @@ func TestSidebarDeleteConfirmAndBusyDisable(t *testing.T) {
 	sb := state.NewSidebarState(fr, fp, state.SidebarOptions{})
 	tt := ui.NewTester(func() {
 		ui.OnCleanup(sb.Dispose)
-		View(sb, nil, Options{
-			ApplyTheme: func(m theme.Mode, sig *ui.Signal[theme.Mode]) { sig.Set(m) },
-		})
+		View(sb, nil, Options{})
 	}, 360, 640)
 	defer tt.Close()
 

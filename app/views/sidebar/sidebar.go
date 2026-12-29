@@ -25,18 +25,12 @@ type Options struct {
 	// PickDirectory opens a native directory chooser off the UI thread and
 	// returns "" when canceled. When nil, mygo.Dialog.Open is used.
 	PickDirectory func(title string) (string, error)
-	// OnOpenDiagnostics opens the Stage 0 environment diagnostics dialog.
-	OnOpenDiagnostics func()
-	// OnOpenSettings switches the main workspace pane to the Settings center.
+	// OnOpenSettings opens the independent settings window.
 	OnOpenSettings func()
-	// SettingsActive reports whether the Settings pane is currently visible.
-	SettingsActive func() bool
 	// OnToggleSidebar collapses or closes the sidebar rail / overlay.
 	OnToggleSidebar func()
 	// OnAfterNavigate runs after a session or draft is selected (e.g. closing narrow overlay).
 	OnAfterNavigate func()
-	// ApplyTheme applies the chosen theme mode. When nil, theme.Apply is used.
-	ApplyTheme func(mode theme.Mode, modeSig *ui.Signal[theme.Mode])
 	// ExternalDialogs skips mounting Search/Pending/Delete/MissingCwd dialogs
 	// inside sidebar.View when the host shell mounts them once at root via
 	// RenderGlobalDialogs so they stay alive when the sidebar is collapsed.
@@ -158,8 +152,7 @@ func View(sidebar *state.SidebarState, getWin func() *mygo.Window, opts Options)
 
 			// 新建会话 (⌘N)
 			newActive := func() bool {
-				inSettings := opts.SettingsActive != nil && opts.SettingsActive()
-				return !inSettings && sidebar.ActiveSessionID.Get() == ""
+				return sidebar.ActiveSessionID.Get() == ""
 			}
 			ui.ButtonBase().
 				Label("新建会话").
@@ -294,20 +287,14 @@ func View(sidebar *state.SidebarState, getWin func() *mygo.Window, opts Options)
 		ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.NoShrink(true)).Children(func() {
 			ui.ButtonBase().
 				Label("设置").
-				Style(s.Dynamic(func() s.Attr {
-					if opts.SettingsActive != nil && opts.SettingsActive() {
-						return theme.NavRowSelected
-					}
-					return theme.NavRow
-				})).
-				OnClick(func() {
-					if opts.OnOpenSettings != nil {
-						opts.OnOpenSettings()
-					}
-					if opts.OnAfterNavigate != nil {
-						opts.OnAfterNavigate()
-					}
-				}).
+				Style(theme.NavRow).OnClick(func() {
+				if opts.OnOpenSettings != nil {
+					opts.OnOpenSettings()
+				}
+				if opts.OnAfterNavigate != nil {
+					opts.OnAfterNavigate()
+				}
+			}).
 				Children(func() {
 					ui.Icon(theme.IconSettings).Style(s.Width(16), s.Height(16), s.NoShrink(true))
 					ui.Text("设置").Style(s.FontSize(14), s.FontWeight(s.Medium), s.Grow(1), s.MinWidth(0), s.SingleLine(true))

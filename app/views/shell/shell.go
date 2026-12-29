@@ -1,6 +1,6 @@
 // Package shell wires the responsive 3-region desktop AppShell (sidebar,
 // centered conversation + composer column, on-demand inspector panel),
-// settings center, and environment diagnostics modal.
+// and environment diagnostics modal.
 package shell
 
 import (
@@ -19,7 +19,6 @@ import (
 	"github.com/sparrow-agent/sparrow/app/views/chat"
 	"github.com/sparrow-agent/sparrow/app/views/composer"
 	"github.com/sparrow-agent/sparrow/app/views/inspector"
-	settingsview "github.com/sparrow-agent/sparrow/app/views/settings"
 	"github.com/sparrow-agent/sparrow/app/views/sidebar"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 )
@@ -38,6 +37,7 @@ var diagCommands = []cmdCheck{
 
 // Commands exposes UI-thread-safe shell actions to the native application menu.
 type Commands struct {
+	OnOpenPending     func()
 	OnNewSession      func()
 	OnOpenSearch      func()
 	OnOpenExport      func()
@@ -47,8 +47,14 @@ type Commands struct {
 	OnToggleInspector func()
 }
 
-// View builds the responsive desktop AppShell wiring sidebar, chat stream,
-// composer, optional right inspector, settings center, and diagnostics modal.
+// Options connects each workspace to the desktop host.
+type Options struct {
+	OnReady        func(Commands)
+	OpenSettings   func(cwd, category string)
+	PendingChanged func(int)
+}
+
+// View mounts one workspace. The settings editor lives in its own window.
 func View(
 	getWin func() *mygo.Window,
 	mgr state.AppRunner,
@@ -57,40 +63,16 @@ func View(
 	catalog *config.Catalog,
 	settingsSvc state.SettingsService,
 	envRes shellenv.ProbeResult,
-) func() {
-	return ViewWithCommands(getWin, mgr, proj, appCfg, catalog, settingsSvc, envRes, nil)
-}
-
-// ViewWithCommands builds the responsive desktop AppShell and delivers safe
-// UI-thread command hooks to onReady for native macOS application menus.
-func ViewWithCommands(
-	getWin func() *mygo.Window,
-	mgr state.AppRunner,
-	proj state.SidebarProjects,
-	appCfg config.Config,
-	catalog *config.Catalog,
-	settingsSvc state.SettingsService,
-	envRes shellenv.ProbeResult,
-	onReady func(Commands),
-) func() {
-	return viewWithOptions(getWin, mgr, proj, appCfg, catalog, settingsSvc, envRes, sidebar.Options{}, onReady)
-}
-
-func viewWithOptions(
-	getWin func() *mygo.Window,
-	mgr state.AppRunner,
-	proj state.SidebarProjects,
-	appCfg config.Config,
-	catalog *config.Catalog,
-	settingsSvc state.SettingsService,
-	envRes shellenv.ProbeResult,
-	sidebarOpts sidebar.Options,
-	onReady ...func(Commands),
+	opts Options,
 ) func() {
 	return func() {
 		c := ui.Current()
 		appStore := state.NewAppStoreWithSettings(mgr, proj, appCfg, catalog, settingsSvc)
 		appStore.Bind(c)
+		var sidebarOpts sidebar.Options
+		if opts.PendingChanged != nil {
+			ui.Watch(appStore.Sidebar.PendingCount.Get, func(n, _ int) { opts.PendingChanged(n) })
+		}
 		ui.OnCleanup(appStore.Dispose)
 
 		winSize := c.Size()
@@ -122,7 +104,7 @@ func viewWithOptions(
 			return 0
 		}
 		inspectorAllowed := func() bool {
-			return appStore.ActivePane.Get() != "settings" && appStore.Chat.SessionID.Get() != ""
+			return appStore.Chat.SessionID.Get() != ""
 		}
 		inspectorDocked := func() bool {
 			return inspectorPrefOpen.Get() && inspectorAllowed() && (effectiveWinW()-effectiveS()-theme.InspectorWidth >= theme.MidMinDockedW)
@@ -190,97 +172,74 @@ func viewWithOptions(
 			}
 		}
 
-		// Global keyboard shortcuts (Batch 2 proposal).
-		ui.Shortcut(ui.Cmd, ui.KeyN, func() {
-			closeOverlay()
-			appStore.StartNewDraft()
-		})
-		ui.Shortcut(ui.Cmd, ui.KeyK, func() {
-			closeOverlay()
-			appStore.Sidebar.SearchOpen.Update(func(v bool) bool { return !v })
-		})
-		ui.Shortcut(ui.Cmd, ui.KeyComma, func() {
-			closeOverlay()
-			appStore.OpenSettings()
-		})
+		openSettings := func(category string) func() {
+			return func() {
+				closeOverlay()
+				cwd := appStore.Chat.Cwd.Peek()
+				if cwd == "" {
+					cwd = appStore.Composer.DraftCwd.Peek()
+				}
+				if opts.OpenSettings != nil {
+					opts.OpenSettings(cwd, category)
+				}
+			}
+		}
+		newSession := func() { closeOverlay(); appStore.StartNewDraft() }
+		search := func() { closeOverlay(); appStore.Sidebar.SearchOpen.Update(func(v bool) bool { return !v }) }
+		settings := openSettings("")
+		ui.Shortcut(ui.Cmd, ui.KeyN, newSession)
+		ui.Shortcut(ui.Cmd, ui.KeyK, search)
+		ui.Shortcut(ui.Cmd, ui.KeyComma, settings)
 		ui.Shortcut(ui.Cmd|ui.Alt, ui.KeyS, toggleSidebar)
-		ui.Shortcut(0, ui.KeyEscape, func() {
-			if overlayPanel.Peek() != "" {
-				overlayPanel.Set("")
-			}
-		})
-
-		if len(onReady) > 0 && onReady[0] != nil {
-			postCmd := func(fn func()) {
-				c.Post(fn)
-			}
-			onReady[0](Commands{
-				OnNewSession: func() {
-					postCmd(func() {
-						closeOverlay()
-						appStore.StartNewDraft()
-					})
-				},
-				OnOpenSearch: func() {
-					postCmd(func() {
-						closeOverlay()
-						appStore.Sidebar.SearchOpen.Update(func(v bool) bool { return !v })
-					})
-				},
-				OnOpenExport: func() {
-					postCmd(func() {
-						if appStore.Chat.SessionID.Peek() != "" && len(appStore.Chat.Items.Peek()) > 0 {
-							appStore.RequestShowChat(func() {
-								exportOpen.Set(true)
-							})
+		ui.Shortcut(0, ui.KeyEscape, closeOverlay)
+		if opts.OnReady != nil {
+			command := func(fn func()) func() {
+				return func() {
+					c.Post(func() {
+						if !c.FocusInOverlay() {
+							fn()
 						}
 					})
-				},
-				OnOpenSettings: func() {
-					postCmd(func() {
-						closeOverlay()
-						appStore.OpenSettings()
-					})
-				},
-				OnOpenDiagnostics: func() {
-					postCmd(func() { diagOpen.Set(true) })
-				},
-				OnToggleSidebar: func() {
-					postCmd(toggleSidebar)
-				},
-				OnToggleInspector: func() {
-					postCmd(toggleInspector)
-				},
+				}
+			}
+			opts.OnReady(Commands{
+				OnNewSession:   command(newSession),
+				OnOpenSearch:   command(search),
+				OnOpenSettings: command(settings),
+				OnOpenExport: command(func() {
+					if appStore.Chat.SessionID.Peek() != "" && len(appStore.Chat.Items.Peek()) > 0 {
+						exportOpen.Set(true)
+					}
+				}),
+				OnToggleSidebar: command(toggleSidebar),
+				OnToggleInspector: command(func() {
+					if appStore.Chat.SessionID.Peek() != "" {
+						toggleInspector()
+					}
+				}),
+				OnOpenDiagnostics: command(func() { diagOpen.Set(true) }),
+				OnOpenPending:     command(func() { appStore.Sidebar.PendingOpen.Set(true) }),
 			})
 		}
 
-		pickDir := sidebarOpts.PickDirectory
-		if pickDir == nil {
-			pickDir = func(title string) (string, error) {
-				var parent *mygo.Window
-				if getWin != nil {
-					parent = getWin()
-				}
-				paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-					Parent:            parent,
-					Title:             title,
-					Directory:         true,
-					CreateDirectories: true,
-				})
-				if err != nil || len(paths) == 0 {
-					return "", err
-				}
-				return paths[0], nil
+		pickDir := func(title string) (string, error) {
+			var parent *mygo.Window
+			if getWin != nil {
+				parent = getWin()
 			}
+			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+				Parent:            parent,
+				Title:             title,
+				Directory:         true,
+				CreateDirectories: true,
+			})
+			if err != nil || len(paths) == 0 {
+				return "", err
+			}
+			return paths[0], nil
 		}
 		sidebarOpts.PickDirectory = pickDir
-		sidebarOpts.OnOpenDiagnostics = func() {
-			diagOpen.Set(true)
-		}
-		sidebarOpts.OnOpenSettings = appStore.OpenSettings
-		sidebarOpts.SettingsActive = func() bool {
-			return appStore.ActivePane.Get() == "settings"
-		}
+		sidebarOpts.OnOpenSettings = settings
 		sidebarOpts.OnToggleSidebar = toggleSidebar
 		sidebarOpts.OnAfterNavigate = closeOverlay
 		sidebarOpts.ExternalDialogs = true
@@ -289,20 +248,7 @@ func viewWithOptions(
 		// once at the stable shell root so they stay alive when sidebar is hidden.
 		sidebar.RenderGlobalDialogs(appStore.Sidebar, getWin, sidebarOpts)
 
-		ui.Dialog(diagOpen, func(panel ui.Element) {
-			panel.Style(s.Width(640), s.MaxWidth(760), s.Gap(12))
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-				ui.Text("环境诊断").Style(theme.Title)
-				ui.Button("关闭").OnClick(func() {
-					diagOpen.Set(false)
-				})
-			})
-			ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(460)).Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-					EnvDiagnosticsSection(envRes)
-				})
-			})
-		})
+		DiagnosticsDialog(diagOpen, envRes)
 
 		saveFile := func(opts mygo.SaveDialogOptions) (string, error) {
 			if getWin != nil {
@@ -322,14 +268,8 @@ func viewWithOptions(
 			OnOpenTree: func() {
 				treeOpen.Set(true)
 			},
-			OnCompact: appStore.Composer.TriggerCompact,
-			OnManageDirs: func() {
-				closeOverlay()
-				appStore.OpenSettings()
-				if appStore.Settings != nil {
-					appStore.Settings.ActiveTab.Set(2)
-				}
-			},
+			OnCompact:    appStore.Composer.TriggerCompact,
+			OnManageDirs: openSettings(state.SettingsTrust),
 		}
 
 		pickImages := func() ([]string, error) {
@@ -350,53 +290,27 @@ func viewWithOptions(
 		mainWorkspace := func() {
 			ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 				ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
-					ui.Show(func() bool { return appStore.ActivePane.Get() != "settings" }, func() {
-						chat.ViewWithOptions(appStore.Chat, func() {
-							composer.ViewWithOptions(appStore.Composer, appStore.Chat, composer.Options{
-								PickDirectory: pickDir,
-								PickImages:    pickImages,
-								OnManageModels: func() {
-									closeOverlay()
-									appStore.OpenSettings()
-									if appStore.Settings != nil {
-										appStore.Settings.ActiveTab.Set(0)
-									}
-								},
-								OnManageTrust: func() {
-									closeOverlay()
-									appStore.OpenSettings()
-									if appStore.Settings != nil {
-										appStore.Settings.ActiveTab.Set(2)
-									}
-								},
-							})
-						}, chat.Options{
-							SaveFile:           saveFile,
-							KeepAliveOnUnmount: true,
-							SidebarHidden:      func() bool { return !sidebarDocked() },
-							OnToggleSidebar:    toggleSidebar,
-							PendingCount:       appStore.Sidebar.PendingCount.Get,
-							OnOpenPending:      func() { appStore.Sidebar.PendingOpen.Set(true) },
-							InspectorOpen:      func() bool { return inspectorDocked() || overlayPanel.Get() == "inspector" },
-							OnToggleInspector:  toggleInspector,
-							TreeOpenSignal:     treeOpen,
-							ExportOpenSignal:   exportOpen,
-							ComposerState:      appStore.Composer,
-							PickDirectory:      pickDir,
-							OnOpenSettings:     appStore.OpenSettings,
+					chat.ViewWithOptions(appStore.Chat, func() {
+						composer.ViewWithOptions(appStore.Composer, appStore.Chat, composer.Options{
+							PickDirectory:  pickDir,
+							PickImages:     pickImages,
+							OnManageModels: openSettings(state.SettingsModels),
+							OnManageTrust:  openSettings(state.SettingsTrust),
 						})
-					})
-					ui.Show(func() bool { return appStore.ActivePane.Get() == "settings" }, func() {
-						settingsview.View(appStore.Settings, settingsview.Options{
-							OnBack:            appStore.ShowChat,
-							PickDirectory:     pickDir,
-							OnOpenDiagnostics: func() { diagOpen.Set(true) },
-							ApplyTheme:        sidebarOpts.ApplyTheme,
-							PendingCount:      appStore.Sidebar.PendingCount.Get,
-							OnOpenPending: func() {
-								appStore.Sidebar.PendingOpen.Set(true)
-							},
-						})
+					}, chat.Options{
+						SaveFile:           saveFile,
+						KeepAliveOnUnmount: true,
+						SidebarHidden:      func() bool { return !sidebarDocked() },
+						OnToggleSidebar:    toggleSidebar,
+						PendingCount:       appStore.Sidebar.PendingCount.Get,
+						OnOpenPending:      func() { appStore.Sidebar.PendingOpen.Set(true) },
+						InspectorOpen:      func() bool { return inspectorDocked() || overlayPanel.Get() == "inspector" },
+						OnToggleInspector:  toggleInspector,
+						TreeOpenSignal:     treeOpen,
+						ExportOpenSignal:   exportOpen,
+						ComposerState:      appStore.Composer,
+						PickDirectory:      pickDir,
+						OnOpenSettings:     openSettings(state.SettingsModels),
 					})
 				})
 
@@ -528,4 +442,23 @@ func emptyFallback(v string) string {
 		return "(empty)"
 	}
 	return v
+}
+
+// DiagnosticsDialog presents diagnostics in the initiating window.
+func DiagnosticsDialog(diagOpen *ui.Signal[bool], envRes shellenv.ProbeResult) {
+	ui.Dialog(diagOpen, func(panel ui.Element) {
+		panel.Style(s.Width(640), s.MaxWidth(s.Percent(96)), s.Gap(12))
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+			ui.Text("环境诊断").Style(theme.Title)
+			ui.Button("关闭").OnClick(func() {
+				diagOpen.Set(false)
+			})
+		})
+		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(460)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+				EnvDiagnosticsSection(envRes)
+			})
+		})
+	})
+
 }

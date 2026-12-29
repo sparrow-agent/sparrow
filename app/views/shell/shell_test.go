@@ -10,8 +10,6 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow-agent/trust"
-	"github.com/sparrow-agent/sparrow/app/theme"
-	"github.com/sparrow-agent/sparrow/app/views/sidebar"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
 	coresettings "github.com/sparrow-agent/sparrow/core/settings"
@@ -117,7 +115,7 @@ func waitShell(t *testing.T, tt *ui.Tester, cond func() bool, desc string) {
 	}
 }
 
-func TestShellViewNewSessionHeroDiagnosticsAndAppearance(t *testing.T) {
+func TestShellViewSettingsPreservesWorkspaceAndDiagnostics(t *testing.T) {
 	t.Setenv("SPARROW_HOME", t.TempDir())
 	envRes := shellenv.ProbeResult{
 		Shell:      "/bin/zsh",
@@ -141,12 +139,16 @@ func TestShellViewNewSessionHeroDiagnosticsAndAppearance(t *testing.T) {
 		t.Fatalf("NewService: %v", err)
 	}
 
-	var pickedTheme theme.Mode
-	tt := ui.NewTester(viewWithOptions(nil, stubAppRunner{}, stubProjects{}, config.Config{}, settingsSvc.Catalog(), settingsSvc, envRes, sidebar.Options{
-		ApplyTheme: func(m theme.Mode, sig *ui.Signal[theme.Mode]) {
-			pickedTheme = m
-			sig.Set(m)
+	var cmds Commands
+	var opened int
+	tt := ui.NewTester(View(nil, stubAppRunner{}, stubProjects{}, config.Config{}, settingsSvc.Catalog(), settingsSvc, envRes, Options{
+		OpenSettings: func(cwd, category string) {
+			opened++
+			if category != "" {
+				t.Errorf("unexpected deep link: %s", category)
+			}
 		},
+		OnReady: func(c Commands) { cmds = c },
 	}), 1440, 900)
 	defer tt.Close()
 
@@ -163,28 +165,15 @@ func TestShellViewNewSessionHeroDiagnosticsAndAppearance(t *testing.T) {
 		t.Fatal("expected starter cards hidden once draft is non-empty")
 	}
 
-	// Open Settings -> verify Appearance tab & Diagnostics modal bridge.
 	if err := tt.Click("设置"); err != nil {
-		t.Fatalf("click settings: %v", err)
+		t.Fatal(err)
 	}
-	waitShell(t, tt, func() bool {
-		return tt.HasText("模型与 Provider") && tt.HasText("外观") && tt.HasText("环境诊断")
-	}, "settings pane with appearance and diagnostics")
-
-	if err := tt.Click("外观"); err != nil {
-		t.Fatalf("click appearance tab: %v", err)
-	}
+	cmds.OnOpenSettings()
 	tt.Frame()
-	if err := tt.Click("深色"); err != nil {
-		t.Fatalf("click dark theme: %v", err)
+	if opened != 2 || tt.HasText("外观") || tt.HasText("检查最近改动") {
+		t.Fatal("settings replaced workspace or lost draft")
 	}
-	if pickedTheme != theme.ModeDark {
-		t.Fatalf("expected ModeDark, got %v", pickedTheme)
-	}
-
-	if err := tt.Click("环境诊断"); err != nil {
-		t.Fatalf("open diagnostics modal: %v", err)
-	}
+	cmds.OnOpenDiagnostics()
 	tt.Frame()
 	if !tt.HasText("Login Shell PATH Probe (core/shellenv)") {
 		t.Fatalf("expected diagnostics section in modal, texts=%v", tt.Texts())
@@ -193,15 +182,6 @@ func TestShellViewNewSessionHeroDiagnosticsAndAppearance(t *testing.T) {
 		t.Fatalf("close diagnostics modal: %v", err)
 	}
 	tt.Frame()
-
-	// Return to chat view cleanly.
-	if err := tt.Click("← 返回对话"); err != nil {
-		t.Fatalf("click back to chat: %v", err)
-	}
-	tt.Frame()
-	if !tt.HasText("今天想做什么？") {
-		t.Fatalf("expected new session hero restored, texts=%v", tt.Texts())
-	}
 
 	for _, dark := range []bool{false, true, false} {
 		tt.SetDark(dark)
@@ -233,7 +213,7 @@ func TestShellResponsiveInspectorAndNarrowOverlays(t *testing.T) {
 		},
 	}
 
-	tt := ui.NewTester(viewWithOptions(nil, runnerStub, stubProjects{}, config.Config{}, catalog, nil, envRes, sidebar.Options{}), 1440, 900)
+	tt := ui.NewTester(View(nil, runnerStub, stubProjects{}, config.Config{}, catalog, nil, envRes, Options{}), 1440, 900)
 	defer tt.Close()
 
 	waitShell(t, tt, func() bool { return tt.HasText("Hello Sparrow") }, "sidebar loaded")

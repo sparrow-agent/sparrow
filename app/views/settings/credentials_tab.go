@@ -48,7 +48,7 @@ func renderCredentialsTab(st *state.SettingsState) {
 
 	// Add/Update Credential Dialog
 	ui.DialogFor(st.CredModal, func(draft *state.CredentialDraft, panel ui.Element) {
-		panel.Style(s.Width(480), s.MaxWidth(560), s.Gap(12))
+		panel.Style(s.Width(480), s.MaxWidth(s.Percent(96)), s.Gap(12))
 		title := "添加命名凭证"
 		if draft.BindProvider != "" {
 			title = "绑定 Provider 凭证（" + draft.BindProvider + "）"

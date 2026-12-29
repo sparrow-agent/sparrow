@@ -73,7 +73,6 @@ type PendingApprovalItem struct {
 // SidebarOptions configures SidebarState callbacks.
 type SidebarOptions struct {
 	OnNavigationStart         func()
-	OnBeforeNewSession        func(proceed func()) bool
 	OnNewDraft                func()
 	OnOpenSession             func(id string, opts runner.OpenOptions)
 	OnOpenPendingApproval     func(sessionID, approvalID string)
@@ -380,11 +379,6 @@ func (s *SidebarState) NewSessionInCwd(cwd string) {
 	}
 	trimmed := strings.TrimSpace(cwd)
 	if trimmed == "" {
-		return
-	}
-	if s.opts.OnBeforeNewSession != nil && s.opts.OnBeforeNewSession(func() {
-		s.NewSessionInCwd(trimmed)
-	}) {
 		return
 	}
 	var sel ModelSelection

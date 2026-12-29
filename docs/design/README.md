@@ -12,9 +12,9 @@
 
 现状截图索引在 [current](current/)，外部参考在 [references](references/)，静态设计稿在 [mockups](mockups/)，[prototypes](prototypes/) 预留给评审后的原型。设计目标和现状分开维护。图中“按需审批”按 UX 规格改为权限说明，色彩和状态按设计系统执行。
 
-## Stage 3 评审入口
+## Stage 3 实施进度
 
-PR #10（`61448a8`）已合入[六批重构](UI-CHANGESET.md)。本轮已确认 UX §8、UI §4 和设计系统 §10，实施与验收均待进行。合入记录不代表重构后已完成 A1–A12 真机复测。
+PR #10（`61448a8`）已合入[六批重构](UI-CHANGESET.md)。本轮已确认 UX §8、UI §4 和设计系统 §10。3A-1 实现独立设置窗、桌面偏好和按焦点分发菜单。工作窗仍为单窗，关闭工作窗会退出。通用页说明尚未接入的系统能力，关于与更新页的更新和日志入口暂不可用。A1–A12 和原生交互仍需真机复测。
 
 配套设计仓库 `design/docs/specs/sparrow/` 中的 `stage3a-desktop-integration.md`、`stage3b-updater-and-release-ci.md` 和 `stage3-e2e-checklist.md` 分别维护桌面契约、发布流程和验收证据。旧截图与重构计划保留原始时间点。
 

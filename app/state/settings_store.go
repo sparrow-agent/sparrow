@@ -125,9 +125,20 @@ type CredentialBindRetry struct {
 	CredName string
 }
 
+// Settings deep links are independent of category order and translated labels.
+const (
+	SettingsGeneral     = "general"
+	SettingsModels      = "models"
+	SettingsCredentials = "credentials"
+	SettingsTrust       = "trust"
+	SettingsExtensions  = "extensions"
+	SettingsAppearance  = "appearance"
+	SettingsAbout       = "about"
+)
+
 // SettingsState manages reactive state for the Settings & Extensions center.
 type SettingsState struct {
-	ActiveTab *ui.Signal[int]
+	ActiveTab *ui.Signal[string]
 	Loading   *ui.Signal[bool]
 	Saving    *ui.Signal[bool]
 	ErrorMsg  *ui.Signal[string]
@@ -168,7 +179,7 @@ type SettingsState struct {
 	TrustPending       *ui.Signal[map[string]bool]
 	TrustRevokedNotice *ui.Signal[string]
 
-	// Unsaved navigation guard for external exits (⌘N, sidebar clicks, pending jump).
+	// Pending operation after confirming unsaved defaults.
 	PendingLeave     *ui.Signal[bool]
 	leaveFn          func()
 	leaveSeq         atomic.Uint64
@@ -279,7 +290,7 @@ func NewSettingsState(svc SettingsService) *SettingsState {
 	})
 
 	return &SettingsState{
-		ActiveTab:             ui.NewSignal(0),
+		ActiveTab:             ui.NewSignal(SettingsGeneral),
 		Loading:               ui.NewSignal(false),
 		Saving:                ui.NewSignal(false),
 		ErrorMsg:              ui.NewSignal(""),
@@ -366,6 +377,18 @@ func (s *SettingsState) RefreshAll(activeCwd string) {
 		return
 	}
 	trimmedCwd := strings.TrimSpace(activeCwd)
+	if trimmedCwd != s.ActiveCwd.Peek() {
+		// Clear project-specific previews before the new scan can complete.
+		s.skillGen.Add(1)
+		s.tplGen.Add(1)
+		s.extEpoch.Add(1)
+		s.SelectedSkill.Set(nil)
+		s.SelectedTemplate.Set(nil)
+		s.LoadingSkill.Set(false)
+		s.LoadingTemplate.Set(false)
+		s.Extensions.Set(settings.ExtensionsSnapshot{ActiveCwd: trimmedCwd})
+		s.ProbedPlugins.Set(nil)
+	}
 	s.ActiveCwd.Set(trimmedCwd)
 	gen := s.refreshGen.Add(1)
 	startCfg := s.configEpoch.Load()
@@ -392,7 +415,7 @@ func (s *SettingsState) RefreshAll(activeCwd string) {
 					errs = append(errs, "读取配置失败："+cfgErr.Error())
 				}
 			} else if s.configEpoch.Load() == startCfg {
-				s.applyConfigSnapshot(cfgSnap)
+				s.applyConfigSnapshot(cfgSnap, s.DefaultsDirty.Peek())
 			}
 			if credErr != nil {
 				if s.credEpoch.Load() == startCred {
@@ -424,12 +447,12 @@ func (s *SettingsState) ApplyExternalSnapshot(snap settings.ConfigSnapshot) {
 	if s.disposed.Load() {
 		return
 	}
-	if s.applyConfigSnapshot(snap) {
+	if s.applyConfigSnapshot(snap, false) {
 		s.configEpoch.Add(1)
 	}
 }
 
-func (s *SettingsState) applyConfigSnapshot(snap settings.ConfigSnapshot) bool {
+func (s *SettingsState) applyConfigSnapshot(snap settings.ConfigSnapshot, preserveDraft bool) bool {
 	if snap.Revision > 0 && snap.Revision < s.lastConfigRev {
 		return false
 	}
@@ -439,16 +462,9 @@ func (s *SettingsState) applyConfigSnapshot(snap settings.ConfigSnapshot) bool {
 	s.ConfigSnap.Set(snap)
 	s.Models.Set(slices.Clone(snap.Config.Models))
 	s.Diagnostics.Set(slices.Clone(snap.Diagnostics))
-	s.DefaultModel.Set(strings.TrimSpace(snap.Config.Model))
-	th := strings.TrimSpace(snap.Config.ThinkingLevel)
-	if th == "" {
-		th = "off"
+	if !preserveDraft {
+		s.DiscardDefaults()
 	}
-	s.DefaultThinking.Set(th)
-	s.DefaultProvider.Set(strings.TrimSpace(snap.Config.Provider))
-	s.DefaultProtocol.Set(strings.TrimSpace(snap.Config.Protocol))
-	s.DefaultBaseURL.Set(strings.TrimSpace(snap.Config.BaseURL))
-	s.DefaultCredential.Set(strings.TrimSpace(snap.Config.Credential))
 	return true
 }
 
@@ -571,7 +587,7 @@ func (s *SettingsState) SaveDefaultsWithDone(onDone func(ok bool)) {
 		BaseURL:       strings.TrimSpace(s.DefaultBaseURL.Peek()),
 		Credential:    strings.TrimSpace(s.DefaultCredential.Peek()),
 	}
-	s.runConfigSaveWithDone("已保存默认设置", func() (settings.ConfigSnapshot, error) {
+	s.runConfigSave("已保存默认设置", true, func() (settings.ConfigSnapshot, error) {
 		return s.svc.SaveConfig(cfg)
 	}, onDone)
 }
@@ -581,9 +597,9 @@ func (s *SettingsState) SetDefaultModel(modelID, provider string) {
 	if s.disposed.Load() || s.svc == nil || s.Saving.Peek() {
 		return
 	}
-	s.runConfigSave("已设为默认模型："+modelID, func() (settings.ConfigSnapshot, error) {
+	s.runConfigSave("已设为默认模型："+modelID, false, func() (settings.ConfigSnapshot, error) {
 		return s.svc.SetDefaultModel(modelID, provider)
-	})
+	}, nil)
 }
 
 // DeleteModel removes a [[models]] entry.
@@ -591,9 +607,9 @@ func (s *SettingsState) DeleteModel(provider, id string) {
 	if s.disposed.Load() || s.svc == nil || s.Saving.Peek() {
 		return
 	}
-	s.runConfigSave("已删除模型："+id, func() (settings.ConfigSnapshot, error) {
+	s.runConfigSave("已删除模型："+id, false, func() (settings.ConfigSnapshot, error) {
 		return s.svc.DeleteModel(provider, id)
-	})
+	}, nil)
 }
 
 // OpenAddModelDialog initializes an empty ModelDraft modal.
@@ -653,7 +669,7 @@ func (s *SettingsState) SaveModelDraft() {
 				s.ErrorMsg.Set(msg)
 				return
 			}
-			if s.applyConfigSnapshot(snap) {
+			if s.applyConfigSnapshot(snap, s.DefaultsDirty.Peek()) {
 				s.configEpoch.Add(1)
 			}
 			s.EditingModel.Set(nil)
@@ -819,7 +835,7 @@ func (s *SettingsState) ImportSelectedModels() {
 				s.DiscoverError.Set("导入失败：" + err.Error())
 				return
 			}
-			if s.applyConfigSnapshot(snap) {
+			if s.applyConfigSnapshot(snap, s.DefaultsDirty.Peek()) {
 				s.configEpoch.Add(1)
 			}
 			s.CloseDiscoverDialog()
@@ -943,7 +959,7 @@ func (s *SettingsState) SaveCredential() {
 			}
 			s.credEpoch.Add(1)
 			if bindProvider != "" && bindErr == nil {
-				if s.applyConfigSnapshot(snap) {
+				if s.applyConfigSnapshot(snap, s.DefaultsDirty.Peek()) {
 					s.configEpoch.Add(1)
 				}
 			}
@@ -1017,7 +1033,7 @@ func (s *SettingsState) ClearInlineAPIKey() {
 				s.ErrorMsg.Set("移除内联 api_key 失败：" + err.Error())
 				return
 			}
-			if s.applyConfigSnapshot(snap) {
+			if s.applyConfigSnapshot(snap, s.DefaultsDirty.Peek()) {
 				s.configEpoch.Add(1)
 			}
 			s.credEpoch.Add(1)
@@ -1049,7 +1065,7 @@ func (s *SettingsState) RetryBindProviderCredential() {
 				return
 			}
 			s.PendingBindRetry.Set(nil)
-			if s.applyConfigSnapshot(snap) {
+			if s.applyConfigSnapshot(snap, s.DefaultsDirty.Peek()) {
 				s.configEpoch.Add(1)
 			}
 			if ovErr == nil {
@@ -1295,7 +1311,7 @@ func (s *SettingsState) SetPluginEnabled(plugin config.PluginSummary, enabled bo
 				s.ErrorMsg.Set("更新插件状态失败：" + err.Error())
 				return
 			}
-			if s.applyConfigSnapshot(snap) {
+			if s.applyConfigSnapshot(snap, s.DefaultsDirty.Peek()) {
 				s.configEpoch.Add(1)
 			}
 			if extErr == nil && s.extEpoch.Load() == extGen && extSnap.ActiveCwd == s.ActiveCwd.Peek() {
@@ -1321,6 +1337,7 @@ func (s *SettingsState) ProbePlugin(pluginPath string) {
 	s.probeCancelByID[pluginPath] = cancel
 	s.mu.Unlock()
 
+	gen := s.refreshGen.Load()
 	s.ProbingPlugin.Set(pluginPath)
 	s.ErrorMsg.Set("")
 	go func() {
@@ -1332,6 +1349,9 @@ func (s *SettingsState) ProbePlugin(pluginPath string) {
 			s.mu.Unlock()
 			if s.ProbingPlugin.Peek() == pluginPath {
 				s.ProbingPlugin.Set("")
+			}
+			if gen != s.refreshGen.Load() {
+				return
 			}
 			if err != nil {
 				s.ErrorMsg.Set("探测插件失败：" + err.Error())
@@ -1347,11 +1367,12 @@ func (s *SettingsState) ProbePlugin(pluginPath string) {
 	}()
 }
 
-func (s *SettingsState) runConfigSave(okMsg string, fn func() (settings.ConfigSnapshot, error)) {
-	s.runConfigSaveWithDone(okMsg, fn, nil)
+func (s *SettingsState) defaultInputs() [6]string {
+	return [6]string{s.DefaultModel.Peek(), s.DefaultThinking.Peek(), s.DefaultProvider.Peek(), s.DefaultProtocol.Peek(), s.DefaultBaseURL.Peek(), s.DefaultCredential.Peek()}
 }
 
-func (s *SettingsState) runConfigSaveWithDone(okMsg string, fn func() (settings.ConfigSnapshot, error), onDone func(ok bool)) {
+func (s *SettingsState) runConfigSave(okMsg string, savesDefaults bool, fn func() (settings.ConfigSnapshot, error), onDone func(ok bool)) {
+	before := s.defaultInputs()
 	s.Saving.Set(true)
 	s.ErrorMsg.Set("")
 	s.NoticeMsg.Set("")
@@ -1369,14 +1390,15 @@ func (s *SettingsState) runConfigSaveWithDone(okMsg string, fn func() (settings.
 				}
 				return
 			}
-			if s.applyConfigSnapshot(snap) {
+			preserve := before != s.defaultInputs() || (!savesDefaults && s.DefaultsDirty.Peek())
+			if s.applyConfigSnapshot(snap, preserve) {
 				s.configEpoch.Add(1)
 			}
 			if okMsg != "" {
 				s.setNotice(okMsg)
 			}
 			if onDone != nil {
-				onDone(true)
+				onDone(!s.DefaultsDirty.Peek())
 			}
 		})
 	}()
