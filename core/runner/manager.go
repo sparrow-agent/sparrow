@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/agent"
@@ -71,11 +72,15 @@ type SessionManager struct {
 	globalSubs      []globalSubscriber
 }
 
+var runSequence atomic.Uint64
+
 type managedSession struct {
-	mgr    *SessionManager
-	id     string
-	sess   sessionHandle
-	broker *approvalBroker
+	runID           uint64
+	aborted, failed bool
+	mgr             *SessionManager
+	id              string
+	sess            sessionHandle
+	broker          *approvalBroker
 
 	mu            sync.Mutex
 	unsub         func()
@@ -684,7 +689,7 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	ms.lastActiveAt = m.clock()
 	ms.lastError = ""
 	ms.preRunStamp = currentStamp
-	ms.settledSeen = false
+	ms.beginResultLocked()
 	ms.runCancel = runCancel
 	ms.runDone = runDone
 
@@ -830,7 +835,8 @@ func (ms *managedSession) finishRun(runErr error) {
 		})
 	}
 	sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventStatus, Status: &st})
-	shouldDispatch := ms.enqueueLocked(sessEvents, []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: detectedConflict}})
+	outcome := ms.resultLocked(runErr)
+	shouldDispatch := ms.enqueueLocked(sessEvents, []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: detectedConflict, RunID: ms.runID, Outcome: outcome}})
 	ms.mu.Unlock()
 
 	if shouldDispatch {
@@ -921,6 +927,7 @@ func (m *SessionManager) Abort(sessionID string) error {
 		return ErrSessionNotOpen
 	}
 	ms.mu.Lock()
+	ms.aborted = true
 	cancel := ms.runCancel
 	sess := ms.sess
 	ms.mu.Unlock()
@@ -1272,8 +1279,18 @@ func (m *SessionManager) DeleteSession(ctx context.Context, sessionID string) er
 	}
 
 	m.emitSession(SessionEvent{SessionID: sessionID, Kind: SessionEventDeleted})
-	m.emitGlobal(GlobalEvent{SessionID: sessionID, ListDirty: true, Deleted: true})
+	m.emitGlobal(GlobalEvent{SessionID: sessionID, ListDirty: true, Deleted: true, RunID: runSequence.Load()})
 	return nil
+}
+
+// SessionStored checks persistent identity even when the idle reaper has
+// released the handle. Call from a worker, never from a window callback.
+func (m *SessionManager) SessionStored(id string) (bool, error) {
+	_, err := m.store.Get(id)
+	if errors.Is(err, session.ErrSessionNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // Subscribe registers fn for events belonging to sessionID. Call the returned
@@ -1464,6 +1481,12 @@ func (ms *managedSession) handleAgentEvent(ev agent.Event) {
 		}
 	case agent.AgentSettledEvent:
 		ms.settledSeen = true
+		if e.Reason == "aborted" {
+			ms.aborted = true
+		}
+		if e.Reason == "error" {
+			ms.failed = true
+		}
 		if e.Reason == "error" && e.Error != "" {
 			ms.lastError = e.Error
 		}
@@ -1493,6 +1516,10 @@ func (ms *managedSession) handleAgentEvent(ev agent.Event) {
 			SessionID: ms.id, Status: &st,
 			DirectoryTrustChanged: isApRes && resolved.Allowed && resolved.Scope == agent.ApprovalScopeDirectory,
 		}}
+		if req, ok := ev.(agent.ApprovalRequiredEvent); ok {
+			globalEvents[0].ApprovalID = req.ApprovalID
+			globalEvents[0].ApprovalOrder = ms.broker.orderOf(req.ApprovalID)
+		}
 	}
 	shouldDispatch := ms.enqueueLocked(sessEvents, globalEvents)
 	ms.mu.Unlock()
@@ -1502,13 +1529,13 @@ func (ms *managedSession) handleAgentEvent(ev agent.Event) {
 	}
 }
 
-func (ms *managedSession) onPendingApprovalChange(pendingCount int) {
+func (ms *managedSession) onPendingApprovalChange(_ int) {
 	ms.mu.Lock()
 	if ms.closed || !ms.runInFlight {
 		ms.mu.Unlock()
 		return
 	}
-	if pendingCount > 0 {
+	if ms.broker.PendingCount() > 0 {
 		ms.state = StateAwaitingApproval
 	} else if ms.state == StateAwaitingApproval {
 		ms.state = StateRunning
@@ -2254,3 +2281,29 @@ func truncateTitle(s string, maxRunes int) string {
 
 // CancelAll signals shutdown without waiting for workers during system logout.
 func (m *SessionManager) CancelAll() { m.baseCancel() }
+
+type RunOutcome string
+
+const (
+	RunCompleted RunOutcome = "completed"
+	RunFailed    RunOutcome = "failed"
+	RunAborted   RunOutcome = "aborted"
+)
+
+func (ms *managedSession) beginResultLocked() {
+	ms.settledSeen = false
+	ms.aborted = false
+	ms.failed = false
+	ms.runID = runSequence.Add(1)
+}
+
+func (ms *managedSession) resultLocked(err error) RunOutcome {
+	switch {
+	case ms.closed || ms.aborted || errors.Is(err, context.Canceled) || ms.mgr.baseCtx.Err() != nil:
+		return RunAborted
+	case ms.failed || ms.lastError != "" || err != nil:
+		return RunFailed
+	default:
+		return RunCompleted
+	}
+}

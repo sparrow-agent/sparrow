@@ -29,6 +29,7 @@ type Options struct {
 }
 
 type desktop struct {
+	systemState
 	windows    []*workspace // most recently focused first
 	confirming bool
 	ending     bool
@@ -56,8 +57,10 @@ func Start(opts Options) func() {
 	})
 	second := mygo.App.OnSecondInstance(func([]string, string) { mygo.App.WhenReady(d.restore) })
 	closed := mygo.App.OnWindowAllClosed(func() {})
-	notification := mygo.App.OnNotificationClick(func(string) { mygo.App.WhenReady(d.restore) })
+	notification := mygo.App.OnNotificationClick(func(id string) { mygo.App.WhenReady(func() { d.notificationClick(id) }) })
+	willQuit := mygo.App.OnWillQuit(func(*mygo.QuitEvent) { d.stopSystem() })
 	return func() {
+		willQuit()
 		offStatus()
 		notification()
 		closed()
@@ -90,7 +93,7 @@ func (d *desktop) bindPreferences() func() {
 
 func (d *desktop) start() {
 	mygo.App.SetMenu(d.menu())
-	d.restore()
+	d.startSystem()
 }
 
 func focus(w *mygo.Window) {
@@ -105,16 +108,18 @@ func focus(w *mygo.Window) {
 }
 
 type editor struct {
-	resident    *ui.Signal[bool]
-	source      *mygo.Window
-	win         *mygo.Window
-	ctx         *ui.Context
-	st          *state.SettingsState
-	nav         settings.Navigation
-	pending     *ui.Signal[int]
-	mode        *ui.Signal[theme.Mode]
-	diagnostics *ui.Signal[bool]
-	warning     *ui.Signal[string]
+	controls         *settings.SystemControls
+	notificationHint *ui.Signal[string]
+	resident         *ui.Signal[bool]
+	source           *mygo.Window
+	win              *mygo.Window
+	ctx              *ui.Context
+	st               *state.SettingsState
+	nav              settings.Navigation
+	pending          *ui.Signal[int]
+	mode             *ui.Signal[theme.Mode]
+	diagnostics      *ui.Signal[bool]
+	warning          *ui.Signal[string]
 }
 
 func (e *editor) post(fn func()) {
@@ -143,6 +148,7 @@ func (d *desktop) openSettings(cwd, category string) {
 		Title: "Sparrow 设置", Width: 920, Height: 680, MinWidth: 580, MinHeight: 480, StateKey: "sparrow-settings",
 		Content: ui.View(func() {
 			e.ctx = ui.Current()
+			e.notificationHint = ui.NewSignal(d.notificationError)
 			e.st = state.NewSettingsState(d.opts.Settings)
 			ui.OnCleanup(e.st.Dispose)
 			ui.OnCleanup(d.opts.Runner.SubscribeGlobal(func(ev runner.GlobalEvent) {
@@ -156,7 +162,9 @@ func (d *desktop) openSettings(cwd, category string) {
 			e.warning = ui.NewSignal(d.opts.PrefsWarning)
 			e.diagnostics = ui.NewSignal(false)
 			shell.DiagnosticsDialog(e.diagnostics, d.opts.Environment)
+			e.controls = d.controls(e)
 			settings.View(e.st, settings.Options{
+				System:      e.controls,
 				Resident:    e.resident,
 				SetResident: func(value bool) { d.savePreference(e, func(p *prefs.Preferences) { p.CloseToTray = value }) },
 				OnReady:     func(nav settings.Navigation) { e.nav = nav },
@@ -170,7 +178,7 @@ func (d *desktop) openSettings(cwd, category string) {
 				},
 				OnOpenDiagnostics: func() { e.diagnostics.Set(true) },
 				PendingCount:      e.pending.Get,
-				OnOpenPending:     func() { focus(d.work); invoke(d.commands.OnOpenPending) },
+				OnOpenPending:     d.showPending,
 				Mode:              e.mode,
 				ApplyTheme:        func(mode theme.Mode) { d.applyTheme(e, mode) },
 				Warning:           e.warning,
@@ -240,7 +248,12 @@ func (d *desktop) savePreference(e *editor, edit func(*prefs.Preferences)) {
 			}
 			e.st.Saving.Set(false)
 			if err != nil {
-				e.resident.Set(d.opts.Prefs.Get().CloseToTray)
+				p := d.opts.Prefs.Get()
+				e.resident.Set(p.CloseToTray)
+				e.controls.Notifications.Set(p.NotificationsEnabled)
+				e.controls.Approvals.Set(p.NotifyOnApproval)
+				e.controls.Failures.Set(p.NotifyOnError)
+				e.controls.Completions.Set(p.NotifyOnComplete)
 				e.st.ErrorMsg.Set("无法保存桌面偏好，已保留原设置。请检查配置目录的写入权限。")
 			}
 		})

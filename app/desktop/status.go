@@ -10,8 +10,29 @@ import (
 // never apply potentially stale event payloads from different workers directly.
 func (d *desktop) observeStatuses() func() {
 	off := d.opts.Runner.SubscribeGlobal(func(ev runner.GlobalEvent) {
-		if ev.Status != nil || ev.Deleted {
-			mygo.App.WhenReady(d.refreshStatuses)
+		if ev.Status != nil || ev.Deleted || ev.Outcome != "" || ev.ApprovalID != "" {
+			mygo.App.WhenReady(func() {
+				d.refreshStatuses()
+				if ev.Deleted {
+					// Keep the deletion watermark. A terminal event may still be
+					// waiting in the old handle's dispatch queue.
+					if d.deletedAt == nil {
+						d.deletedAt = make(map[string]uint64)
+					}
+					d.deletedAt[ev.SessionID] = max(d.deletedAt[ev.SessionID], ev.RunID)
+					if d.latestRun[ev.SessionID] <= ev.RunID {
+						delete(d.latestRun, ev.SessionID)
+					}
+					for id, n := range d.notes {
+						if n.ref.SessionID == ev.SessionID && n.runID <= ev.RunID {
+							d.dismiss(id)
+						}
+					}
+				}
+				if ev.Outcome != "" || ev.ApprovalID != "" {
+					d.notify(ev)
+				}
+			})
 		}
 	})
 	d.refreshStatuses()
@@ -24,6 +45,7 @@ func (d *desktop) refreshStatuses() {
 	}
 	d.statuses = d.opts.Runner.ActiveStatuses()
 	d.pending = state.CountPending(d.statuses)
+	d.updateBadge()
 	for _, w := range d.windows {
 		if w.ctx != nil {
 			w.ctx.Post(func() { d.syncWorkStatuses(w) })

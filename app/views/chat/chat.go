@@ -74,14 +74,7 @@ func NewMarkdownOptions() *markdown.Options {
 	return &markdown.Options{
 		Theme:              mdTheme,
 		PreserveLineBreaks: true,
-		OnLink: func(rawURL string) bool {
-			if strings.HasPrefix(rawURL, "http://") ||
-				strings.HasPrefix(rawURL, "https://") ||
-				strings.HasPrefix(rawURL, "mailto:") {
-				return false
-			}
-			return true
-		},
+		OnLink:             components.BlockLink,
 		CodeBlock: func(b *markdown.CodeBlockView) {
 			markdown.DefaultCodeBlock(b)
 		},

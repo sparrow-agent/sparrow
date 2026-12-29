@@ -315,7 +315,9 @@ func renderProjectGroup(sidebar *state.SidebarState, g projects.ProjectView, now
 	ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
 		row := ui.Row().Group().Style(theme.NavRow, s.Padding(4, 6, 4, 8), s.Gap(4))
 		if sidebar.OpenWindow != nil && g.Cwd != "" {
+			c := ui.Current()
 			row.ContextMenu(func(m *ui.Menu) {
+				m.Item("在 Finder 中显示").OnClick(func() { components.RevealDirectory(c, g.Cwd) })
 				m.Item("在新窗口打开").Disabled(missing).OnClick(func() { sidebar.OpenWindow(g.Cwd) })
 			})
 		}

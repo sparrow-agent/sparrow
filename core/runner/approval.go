@@ -1,13 +1,19 @@
 package runner
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sparrow-agent/sparrow-agent/agent"
 )
 
+var approvalOrder atomic.Uint64
+
 type pendingApproval struct {
+	order    uint64
 	ch       chan agent.ApprovalDecision
 	cancelCh chan struct{}
 	resolved bool
@@ -33,7 +39,7 @@ func (b *approvalBroker) getOrCreateLocked(id string) *pendingApproval {
 	if entry, ok := b.pending[id]; ok {
 		return entry
 	}
-	entry := &pendingApproval{
+	entry := &pendingApproval{order: approvalOrder.Add(1),
 		ch:       make(chan agent.ApprovalDecision, 1),
 		cancelCh: make(chan struct{}),
 	}
@@ -141,4 +147,37 @@ func (b *approvalBroker) removeAndNotify(approvalID string) {
 	if b.onPendingChange != nil {
 		b.onPendingChange(count)
 	}
+}
+
+// ApprovalRef contains only the routing identity, never tool arguments.
+type ApprovalRef struct {
+	SessionID, ApprovalID string
+	Order                 uint64
+}
+
+func (b *approvalBroker) orderOf(id string) uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if p := b.pending[id]; p != nil && !p.canceled && !p.resolved {
+		return p.order
+	}
+	return 0
+}
+
+func (m *SessionManager) PendingRequests() []ApprovalRef {
+	var refs []ApprovalRef
+	m.mu.RLock()
+	for id, ms := range m.sessions {
+		b := ms.broker
+		b.mu.Lock()
+		for aid, p := range b.pending {
+			if !p.canceled && !p.resolved {
+				refs = append(refs, ApprovalRef{id, aid, p.order})
+			}
+		}
+		b.mu.Unlock()
+	}
+	m.mu.RUnlock()
+	slices.SortFunc(refs, func(a, b ApprovalRef) int { return cmp.Compare(a.Order, b.Order) })
+	return refs
 }

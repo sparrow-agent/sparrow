@@ -33,7 +33,11 @@ func (d *desktop) menu() *mygo.Menu {
 					focus(w)
 					return
 				}
-				invoke(d.commands.OnOpenSettings)
+				if d.commands.OnOpenSettings == nil {
+					d.openSettings("", "")
+				} else {
+					invoke(d.commands.OnOpenSettings)
+				}
 			}},
 			mygo.Separator(), {Role: mygo.RoleServices}, mygo.Separator(),
 			{Role: mygo.RoleHide}, {Role: mygo.RoleHideOthers}, {Role: mygo.RoleUnhide}, mygo.Separator(), {Role: mygo.RoleQuit},
@@ -44,8 +48,7 @@ func (d *desktop) menu() *mygo.Menu {
 				if e := d.editor; e != nil && w == e.win && e.ctx != nil && e.ctx.FocusInOverlay() {
 					return
 				}
-				focus(d.work)
-				invoke(d.commands.OnNewSession)
+				d.withWork(func(w *workspace) { invoke(w.commands.OnNewSession) })
 			}},
 			work("搜索会话…", "CmdOrCtrl+K", &d.commands.OnOpenSearch),
 			work("导出会话…", "", &d.commands.OnOpenExport),

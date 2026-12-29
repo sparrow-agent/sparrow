@@ -888,6 +888,9 @@ func TestIdleTTLReaperPreservesPinnedAndRunning(t *testing.T) {
 		t.Fatalf("expected ErrSessionNotOpen after reap, got %v", err)
 	}
 
+	if exists, err := m.SessionStored(sIdle.SessionID); err != nil || !exists {
+		t.Fatalf("reaping invalidated result notification: %v", err)
+	}
 	// Reopening restores session and subscribers remain active.
 	if _, err := m.OpenSession(context.Background(), sIdle.SessionID, OpenOptions{}); err != nil {
 		t.Fatalf("reopen failed: %v", err)
@@ -1799,4 +1802,69 @@ func TestUpdateCatalogConcurrentRace(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func TestRunOutcomes(t *testing.T) {
+	for _, outcome := range []RunOutcome{RunCompleted, RunFailed, RunAborted} {
+		t.Run(string(outcome), func(t *testing.T) {
+			m := newTestManager(t, session.NewMemoryStore(), trust.NewMemoryManager(), time.Now, func(fs *fakeSession) {
+				fs.streamHook = func(ctx context.Context, s *fakeSession, _ []agent.ContentPart) (string, error) {
+					if outcome == RunAborted {
+						<-ctx.Done()
+						return "", errors.New("canceled by user")
+					}
+					s.emit(agent.AgentSettledEvent{Reason: map[bool]string{true: "error", false: "completed"}[outcome == RunFailed]})
+					return "", nil
+				}
+			})
+			snap, err := m.CreateSession(context.Background(), CreateOptions{Cwd: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			terminal := make(chan GlobalEvent, 3)
+			defer m.SubscribeGlobal(func(ev GlobalEvent) {
+				if ev.Outcome != "" {
+					terminal <- ev
+				}
+			})()
+			if err = m.Send(context.Background(), snap.SessionID, SendRequest{Text: "test"}); err != nil {
+				t.Fatal(err)
+			}
+			if outcome == RunAborted {
+				if err = m.Abort(snap.SessionID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case ev := <-terminal:
+				if ev.RunID == 0 || ev.Outcome != outcome {
+					t.Fatalf("unexpected %+v", ev)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("missing terminal event")
+			}
+		})
+	}
+}
+
+func TestPendingRequestsAcrossSessions(t *testing.T) {
+	a, b := newApprovalBroker(nil), newApprovalBroker(nil)
+	m := &SessionManager{sessions: map[string]*managedSession{"a": {broker: a}, "b": {broker: b}}}
+	b.Prepare("same")
+	a.Prepare("same")
+	b.Prepare("same")
+	got := m.PendingRequests()
+	if len(got) != 2 || got[0].SessionID != "b" || got[1].Order <= got[0].Order {
+		t.Fatal(got)
+	}
+	if err := b.Resolve("same", agent.ApprovalDecision{}); err != nil {
+		t.Fatal(err)
+	}
+	if got = m.PendingRequests(); len(got) != 1 || got[0].SessionID != "a" {
+		t.Fatal(got)
+	}
+	a.CancelAll()
+	if len(m.PendingRequests()) != 0 {
+		t.Fatal("stale approval")
+	}
 }
