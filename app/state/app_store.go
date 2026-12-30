@@ -118,6 +118,8 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 	})
 
 	app.Composer = NewComposerStateWithConfig(r, app.Chat, appCfg, catalog)
+	app.Composer.extensions = settingsSvc
+	app.Composer.newDraft = app.StartNewDraft
 
 	app.Sidebar = NewSidebarState(r, proj, SidebarOptions{
 		OnNavigationStart: func() {

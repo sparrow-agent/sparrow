@@ -212,7 +212,13 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 	}
 
 	// Prepare and validate payload AND target credential BEFORE mutating the active branch.
-	parts, imgRefs, err := m.prepareContentParts(targetProvider, targetModel, req)
+	var previous strings.Builder
+	for _, block := range target.Message.Content {
+		if block.Type == session.ContentTypeText {
+			previous.WriteString(block.Text)
+		}
+	}
+	parts, imgRefs, err := m.prepareContentParts(ctx, ms.cwd, targetProvider, targetModel, &req, previous.String())
 	if err != nil {
 		ms.abortIdleWriteOp()
 		return err

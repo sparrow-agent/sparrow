@@ -15,6 +15,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow-agent/trust"
+	"github.com/sparrow-agent/sparrow/core/compose"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/timeline"
 )
@@ -37,6 +38,7 @@ type queuedEvent struct {
 // SessionManager orchestrates multiple concurrent agent sessions across projects,
 // mediating lifecycle, event reduction, approvals, conflict checks, and idle reaping.
 type SessionManager struct {
+	extensions       compose.Extensions
 	store            session.Store
 	configStore      *config.Store
 	catalog          *config.Catalog
@@ -151,6 +153,7 @@ func NewManager(opts Options) (*SessionManager, error) {
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	m := &SessionManager{
+		extensions:       opts.Extensions,
 		store:            opts.SessionStore,
 		configStore:      opts.ConfigStore,
 		catalog:          opts.Catalog,
@@ -657,7 +660,9 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	}
 	sess = ms.handle()
 
-	parts, imgRefs, err := m.prepareContentParts(provider, model, req)
+	// Keep prompt bodies and generated file hints out of the sidebar title.
+	rawTitle := req.Text
+	parts, imgRefs, err := m.prepareContentParts(ctx, ms.cwd, provider, model, &req, "")
 	if err != nil {
 		releaseBusy()
 		return err
@@ -696,7 +701,7 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	userPatch := ms.reducer.AppendUserMessage(req.Text, imgRefs, "")
 	var autoTitle string
 	if !ms.hasSentMsg && ms.title == "" {
-		if trimmed := strings.TrimSpace(req.Text); trimmed != "" {
+		if trimmed := strings.TrimSpace(rawTitle); trimmed != "" {
 			autoTitle = truncateTitle(trimmed, 80)
 			ms.title = autoTitle
 		}
@@ -883,16 +888,24 @@ func (m *SessionManager) enqueue(ctx context.Context, sessionID string, req Send
 		ms.mu.Unlock()
 		return agent.ErrSessionIdle
 	}
+	runID := ms.runID
 	provider := ms.provider
 	model := ms.model
 	ms.mu.Unlock()
 
-	parts, imgRefs, err := m.prepareContentParts(provider, model, req)
+	parts, imgRefs, err := m.prepareContentParts(ctx, ms.cwd, provider, model, &req, "")
 	if err != nil {
 		return err
 	}
 
-	sess := ms.handle()
+	// Resolving a reference can outlast the run that accepted this input.
+	ms.mu.Lock()
+	if ms.closed || !ms.runInFlight || ms.runID != runID {
+		ms.mu.Unlock()
+		return agent.ErrSessionIdle
+	}
+	sess := ms.sess
+	ms.mu.Unlock()
 	if isSteer {
 		err = sess.SteerContent(ctx, parts)
 	} else {
@@ -2184,7 +2197,12 @@ func (m *SessionManager) lookupContextWindow(provider, model string) int {
 	return win
 }
 
-func (m *SessionManager) prepareContentParts(provider, model string, req SendRequest) ([]agent.ContentPart, []timeline.ImageRef, error) {
+func (m *SessionManager) prepareContentParts(ctx context.Context, cwd, provider, model string, req *SendRequest, previous string) ([]agent.ContentPart, []timeline.ImageRef, error) {
+	resolved, err := compose.Resolve(ctx, m.extensions, cwd, *req, previous)
+	if err != nil {
+		return nil, nil, err
+	}
+	*req = resolved
 	limits := m.lookupImageLimits(provider, model)
 	parts := make([]agent.ContentPart, 0, len(req.Images)+1)
 	if req.Text != "" {

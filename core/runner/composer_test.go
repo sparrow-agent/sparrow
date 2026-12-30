@@ -1,0 +1,127 @@
+package runner
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sparrow-agent/sparrow-agent/agent"
+	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow-agent/session"
+	"github.com/sparrow-agent/sparrow-agent/trust"
+	"github.com/sparrow-agent/sparrow/core/settings"
+)
+
+func TestComposerResolvesBeforeSendingQueuingAndEditing(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	tr := trust.NewMemoryManager()
+	svc, err := settings.NewService(settings.Options{ConfigStore: config.NewMemoryStore(config.Config{}), TrustMgr: tr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := session.NewMemoryStore()
+	received := make(chan string, 2)
+	release := make(chan struct{})
+	m := newTestManager(t, store, tr, time.Now, func(f *fakeSession) {
+		f.streamHook = func(ctx context.Context, f *fakeSession, parts []agent.ContentPart) (string, error) {
+			text := parts[0].Text
+			if err := f.appendEntry(session.Entry{Type: session.EntryTypeMessage, Timestamp: time.Now(), Message: &session.Message{Role: session.RoleUser, Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: text}}}}); err != nil {
+				return "", err
+			}
+			received <- text
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+			f.emit(agent.AgentSettledEvent{Reason: "completed"})
+			return "", nil
+		}
+	})
+	m.extensions = svc
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	snap, err := m.CreateSession(ctx, CreateOptions{Cwd: t.TempDir(), Model: "gpt-5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, sid := snap.Cwd, snap.SessionID
+	if err := tr.SetDecision(dir, trust.Trusted); err != nil {
+		t.Fatal(err)
+	}
+	prompts := filepath.Join(dir, ".sparrow", "prompts")
+	if err := os.MkdirAll(prompts, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prompts, "inspect.md"), []byte("inspect $1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "input.txt"), []byte("private"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	req := SendRequest{Text: "/inspect @input.txt"}
+	if err := m.Send(ctx, sid, SendRequest{Text: "@missing"}); err == nil {
+		t.Fatal("missing file accepted")
+	}
+	if err := m.Send(ctx, sid, req); err != nil {
+		t.Fatal(err)
+	}
+	var text string
+	select {
+	case text = <-received:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if !strings.HasPrefix(text, "inspect @input.txt") || strings.Count(text, "<referenced-files>") != 1 || strings.Contains(text, "private") {
+		t.Fatalf("wrong outbound content %q", text)
+	}
+	for _, enqueue := range []func(context.Context, string, SendRequest) error{m.Steer, m.FollowUp} {
+		if err := enqueue(ctx, sid, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queued, err := m.Snapshot(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queued.Title != req.Text {
+		t.Fatalf("exposed expanded prompt in title: %q", queued.Title)
+	}
+	if len(queued.Timeline.Items) != 3 {
+		t.Fatalf("unexpected timeline: %+v", queued.Timeline.Items)
+	}
+	for _, item := range queued.Timeline.Items {
+		if item.User == nil || item.User.Text != text {
+			t.Fatalf("live text mismatch: %+v", item)
+		}
+	}
+	close(release)
+	waitIdle(t, m, sid)
+	reopened, err := m.ReloadSession(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reopened.Timeline.Items) != 1 || reopened.Timeline.Items[0].User.Text != text {
+		t.Fatal("replayed text mismatch")
+	}
+	target := reopened.Timeline.Items[0].EntryID
+	if err := m.EditFromEntry(ctx, sid, target, SendRequest{Text: "@missing"}, false); err == nil {
+		t.Fatal("invalid edit accepted")
+	}
+	if err := m.EditFromEntry(ctx, sid, target, SendRequest{Text: text + " edited"}, false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-received:
+		if got != text+" edited" {
+			t.Fatalf("re-expanded edit %q", got)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	waitIdle(t, m, sid)
+}

@@ -41,6 +41,8 @@ func View(composer *state.ComposerState, chat *state.ChatState) {
 func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts Options) {
 	c := ui.Current()
 	composer.Bind(c)
+	commandDialogs(composer)
+	menu := newCompletionMenu(composer, chat)
 
 	ui.Shortcut(ui.Cmd, ui.KeyPeriod, composer.AbortCurrent)
 
@@ -207,6 +209,7 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 					})
 				})
 
+				menu.render()
 				// Unified 22pt rounded composer card
 				ui.Column().Style(
 					s.Width(s.Fill),
@@ -282,17 +285,17 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 							case runner.StateCompacting:
 								return "压缩中，可继续撰写草稿…"
 							default:
-								return "描述你想完成的任务…"
+								return "描述任务，输入 / 选择命令或 @ 引用文件…"
 							}
 						}).
 						OnTextKey(func(k ui.TextKey) bool {
-							if k.Key != ui.KeyEnter {
-								return false
-							}
-							if k.Mods == ui.Shift {
-								return false
-							}
 							if area != nil && area.Composing() {
+								return false
+							}
+							if menu.key(k) {
+								return true
+							}
+							if k.Key != ui.KeyEnter || k.Mods == ui.Shift {
 								return false
 							}
 							if composer.ConfigPending.Peek() {
@@ -330,6 +333,7 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 							}
 							return false
 						})
+					menu.area = area
 					area.Label("Message composer").Style(s.Width(s.Fill), s.MinHeight(42), s.MaxHeight(160), s.BorderWidth(0), s.Background(theme.Colors.SurfaceCanvas), theme.TypeInput)
 
 					// Inner bottom tool row (left: add image + tool approval info; right: model, thinking, primary action)
