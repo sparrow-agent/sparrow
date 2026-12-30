@@ -31,7 +31,7 @@ func TestReferenceReplacedWithFIFO(t *testing.T) {
 	}
 	for _, raw := range []string{"@pipe", "@pic.png"} {
 		result := make(chan error, 1)
-		go func() { _, err := Resolve(t.Context(), nil, cwd, Input{Text: raw}, ""); result <- err }()
+		go func() { _, err := Resolve(t.Context(), nil, cwd, Input{Text: raw}, Input{}); result <- err }()
 		select {
 		case err := <-result:
 			if err == nil {

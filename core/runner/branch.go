@@ -212,13 +212,8 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 	}
 
 	// Prepare and validate payload AND target credential BEFORE mutating the active branch.
-	var previous strings.Builder
-	for _, block := range target.Message.Content {
-		if block.Type == session.ContentTypeText {
-			previous.WriteString(block.Text)
-		}
-	}
-	parts, imgRefs, err := m.prepareContentParts(ctx, ms.cwd, targetProvider, targetModel, &req, previous.String())
+	previous := SendRequest{Text: target.Message.Text(), ReferenceHint: timeline.ReferencePart(target.Message)}
+	parts, imgRefs, err := m.prepareContentParts(ctx, ms.cwd, targetProvider, targetModel, &req, previous)
 	if err != nil {
 		ms.abortIdleWriteOp()
 		return err
@@ -374,7 +369,7 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 	ms.runDone = runDone
 
 	reloadedSnap := ms.snapshotLocked()
-	userPatch := ms.reducer.AppendUserMessage(req.Text, imgRefs, "")
+	userPatch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, ReferenceHint: req.ReferenceHint})
 	ms.hasSentMsg = true
 	st := ms.statusLocked()
 	sessEvents = append(sessEvents,

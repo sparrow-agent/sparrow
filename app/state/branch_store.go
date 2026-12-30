@@ -242,7 +242,7 @@ func (s *ChatState) StartEditFrom(row *TimelineRow) {
 	target := &BranchEditTarget{
 		UserEntryID:   eid,
 		ParentEntryID: parentID,
-		OriginalText:  row.Text.Peek(),
+		OriginalText:  (runner.SendRequest{Text: row.Text.Peek(), ReferenceHint: row.referenceHint}).EditableText(),
 	}
 	s.EditingBranch.Set(target)
 	if s.opts.OnStartBranchEdit != nil {

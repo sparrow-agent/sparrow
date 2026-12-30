@@ -569,7 +569,7 @@ func (s *ComposerState) EnterBranchEdit(originalText string) {
 		s.hasBranchStash = true
 	}
 	delete(s.draftCommands, s.currentSessionID)
-	s.Draft.Set(compose.EditableText(originalText))
+	s.Draft.Set(originalText)
 	s.Attachments.Set(nil)
 	s.ErrorMsg.Set("")
 	s.FocusInput()

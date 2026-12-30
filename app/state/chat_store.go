@@ -88,8 +88,9 @@ type ToolRowState struct {
 // TimelineRow is a ui.List row object with immutable identity (ID, Kind) and
 // fine-grained per-field Signals so streaming updates never rebuild the list.
 type TimelineRow struct {
-	ID   string
-	Kind timeline.ItemKind
+	referenceHint string
+	ID            string
+	Kind          timeline.ItemKind
 
 	EntryID       *ui.Signal[string]
 	Branch        *ui.Signal[*timeline.BranchPoint]
@@ -1587,6 +1588,7 @@ func (s *ChatState) populateRow(gen uint64, row *TimelineRow, item timeline.Item
 		if item.User == nil {
 			return
 		}
+		row.referenceHint = item.User.ReferenceHint
 		row.Text.Set(item.User.Text)
 		row.Done.Set(true)
 		row.Meta.Set(item.User.Queued)

@@ -40,7 +40,7 @@ func TestCommandsTrustPriorityAndExpansion(t *testing.T) {
 	write(t, cwd, ".sparrow/skills/fallback/SKILL.md", "---\nname: fallback\ndescription: fallback\n---\nReview")
 	write(t, cwd, ".sparrow/prompts/compact.md", "bad")
 	write(t, cwd, ".sparrow/prompts/tpl.md", "$2 then $1")
-	run := func(raw string) (Input, error) { return Resolve(t.Context(), svc, cwd, Input{Text: raw}, "") }
+	run := func(raw string) (Input, error) { return Resolve(t.Context(), svc, cwd, Input{Text: raw}, Input{}) }
 	if _, err := run("/local-skill test"); err == nil {
 		t.Fatal("untrusted skill ran")
 	}
@@ -71,7 +71,7 @@ func TestCommandsTrustPriorityAndExpansion(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, home, "prompts/local-skill.md", "global")
-	if _, err := Resolve(t.Context(), svc, cwd, Input{Text: "/local-skill test", CommandPath: pinned}, ""); err == nil {
+	if _, err := Resolve(t.Context(), svc, cwd, Input{Text: "/local-skill test", CommandPath: pinned}, Input{}); err == nil {
 		t.Fatal("revoked command silently switched sources")
 	}
 	if _, err := run("/fallback"); err == nil {
@@ -91,7 +91,7 @@ func TestReferencesAndEdit(t *testing.T) {
 	}
 	write(t, cwd, "sample.png", b.String())
 	raw := "user@example.org 看 @main.go，然后 @资料/\n@\"资料/中文 文档.md\" @" + p + " @~/second @sample.png @image:sample.png"
-	out, err := Resolve(t.Context(), nil, cwd, Input{Text: raw}, "")
+	out, err := Resolve(t.Context(), nil, cwd, Input{Text: raw}, Input{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,18 +103,19 @@ func TestReferencesAndEdit(t *testing.T) {
 	if strings.Contains(out.Text, "PRIVATE") || strings.Count(out.Text, "- file:") != 3 || len(out.Images) != 1 || out.Images[0].MIMEType != "image/png" {
 		t.Fatalf("unexpected references %+v", out)
 	}
-	previous := "/help @missing.png " + out.Text
-	edit, err := Resolve(t.Context(), nil, cwd, Input{Text: "changed " + EditableText(previous)}, previous)
-	if err != nil || edit.Text != "changed "+previous || len(edit.Images) != 0 {
+	previous := out
+	previous.Text = "/help @missing.png " + out.Text
+	edit, err := Resolve(t.Context(), nil, cwd, Input{Text: "changed " + previous.EditableText()}, previous)
+	if err != nil || edit.Text != "changed "+previous.Text || len(edit.Images) != 0 {
 		t.Fatalf("reinterpreted history %+v %v", edit, err)
 	}
 	write(t, cwd, "invalid.jpg", "not an image")
 	for _, bad := range []Input{{Text: "@missing"}, {Text: "@image:main.go"}, {Text: "@invalid.jpg"}, {Text: "@\"unfinished"}, {Text: "@sample.png", Images: make([]Image, MaxImages)}} {
-		if _, err := Resolve(t.Context(), nil, cwd, bad, ""); err == nil {
+		if _, err := Resolve(t.Context(), nil, cwd, bad, Input{}); err == nil {
 			t.Errorf("accepted %q", bad.Text)
 		}
 	}
-	if _, err := Resolve(t.Context(), nil, "", Input{Text: "@compose_test.go"}, ""); err == nil {
+	if _, err := Resolve(t.Context(), nil, "", Input{Text: "@compose_test.go"}, Input{}); err == nil {
 		t.Fatal("used process cwd")
 	}
 }
@@ -161,26 +162,76 @@ func TestEditedReferencesRebuildOnlyGeneratedTail(t *testing.T) {
 	write(t, cwd, "a.go", "")
 	write(t, cwd, "b.go", "")
 	handwritten := "说明\n<referenced-files>\n保留手写内容\n</referenced-files>\n"
-	run := func(text, prev string) string {
+	run := func(text string, prev Input) Input {
 		t.Helper()
 		out, err := Resolve(t.Context(), nil, cwd, Input{Text: text}, prev)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return out.Text
+		return out
 	}
-	first := run(handwritten+"检查 @a.go", "")
-	if EditableText(first) != handwritten+"检查 @a.go" {
+	first := run(handwritten+"检查 @a.go", Input{})
+	if first.EditableText() != handwritten+"检查 @a.go" {
 		t.Fatal("user content lost")
 	}
-	replaced := run(strings.Replace(first, "@a.go", "@b.go", 1), first)
-	again := run(EditableText(replaced)+" 继续", replaced)
-	for _, text := range []string{replaced, again} {
+	replaced := run(strings.Replace(first.EditableText(), "@a.go", "@b.go", 1), first)
+	again := run(replaced.EditableText()+" 继续", replaced)
+	for _, text := range []string{replaced.Text, again.Text} {
 		if !strings.HasPrefix(text, handwritten) || strings.Contains(text, "a.go") || strings.Count(text, hintStart) != 1 || strings.Count(text, "- file: b.go") != 1 {
 			t.Fatalf("stale or duplicated hint %q", text)
 		}
 	}
-	if got := run(handwritten+"不再引用", again); got != handwritten+"不再引用" {
+	if got := run(handwritten+"不再引用", again).Text; got != handwritten+"不再引用" {
 		t.Fatalf("hint retained: %q", got)
+	}
+}
+
+func TestTemplateReferenceEditRoundTrip(t *testing.T) {
+	cwd := t.TempDir()
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	svc, err := settings.NewService(settings.Options{ConfigStore: config.NewMemoryStore(config.Config{}), TrustMgr: trust.NewMemoryManager()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetDirectoryTrust(cwd, trust.Trusted); err != nil {
+		t.Fatal(err)
+	}
+	write(t, cwd, ".sparrow/prompts/tpl.md", "检查 $1")
+	write(t, cwd, "中文 文件.md", "private")
+	const token = `@"中文 文件.md"`
+	run := func(text string, prev Input) Input {
+		t.Helper()
+		out, err := Resolve(t.Context(), svc, cwd, Input{Text: text}, prev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, raw := range []string{"/tpl " + token, "/tpl 正文 " + token} {
+		first := run(raw, Input{})
+		draft := first.EditableText()
+		if !strings.Contains(draft, token) || strings.Contains(draft, hintStart) {
+			t.Fatalf("%q draft = %q", raw, draft)
+		}
+		next := run(draft+" 继续", first)
+		if !strings.Contains(next.ReferenceHint, "- file: 中文 文件.md\n") || next.EditableText() != draft+" 继续" {
+			t.Fatalf("reference lost or duplicated: %+v", next)
+		}
+		removed := run(strings.Replace(next.EditableText(), token, "", 1), next)
+		if removed.ReferenceHint != "" {
+			t.Fatalf("reference retained: %+v", removed)
+		}
+	}
+	manual := "正文" + hintStart + "- file: 中文 文件.md\n" + hintEnd
+	old := run(token, Input{})
+	if got := run(manual, old).EditableText(); got != manual {
+		t.Fatalf("stripped pasted suffix: %q", got)
+	}
+	for _, body := range []string{manual, token + "\n" + manual} {
+		first := run(body, Input{})
+		edited := run("修改"+first.EditableText(), first)
+		if first.EditableText() != body || edited.EditableText() != "修改"+body {
+			t.Fatalf("lost handwritten suffix: %+v", edited)
+		}
 	}
 }

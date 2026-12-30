@@ -29,8 +29,12 @@ func TestComposerResolvesBeforeSendingQueuingAndEditing(t *testing.T) {
 	release := make(chan struct{})
 	m := newTestManager(t, store, tr, time.Now, func(f *fakeSession) {
 		f.streamHook = func(ctx context.Context, f *fakeSession, parts []agent.ContentPart) (string, error) {
-			text := parts[0].Text
-			if err := f.appendEntry(session.Entry{Type: session.EntryTypeMessage, Timestamp: time.Now(), Message: &session.Message{Role: session.RoleUser, Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: text}}}}); err != nil {
+			msg := &session.Message{Role: session.RoleUser}
+			for _, part := range parts {
+				msg.Content = append(msg.Content, session.ContentBlock{Type: session.ContentTypeText, Text: part.Text})
+			}
+			text := msg.Text()
+			if err := f.appendEntry(session.Entry{Type: session.EntryTypeMessage, Timestamp: time.Now(), Message: msg}); err != nil {
 				return "", err
 			}
 			received <- text
@@ -96,7 +100,7 @@ func TestComposerResolvesBeforeSendingQueuingAndEditing(t *testing.T) {
 		t.Fatalf("unexpected timeline: %+v", queued.Timeline.Items)
 	}
 	for _, item := range queued.Timeline.Items {
-		if item.User == nil || item.User.Text != text {
+		if item.User == nil || item.User.Text != text || item.User.ReferenceHint == "" {
 			t.Fatalf("live text mismatch: %+v", item)
 		}
 	}
@@ -109,11 +113,15 @@ func TestComposerResolvesBeforeSendingQueuingAndEditing(t *testing.T) {
 	if len(reopened.Timeline.Items) != 1 || reopened.Timeline.Items[0].User.Text != text {
 		t.Fatal("replayed text mismatch")
 	}
+	user := reopened.Timeline.Items[0].User
+	if draft := (SendRequest{Text: user.Text, ReferenceHint: user.ReferenceHint}).EditableText(); draft != "inspect @input.txt" {
+		t.Fatalf("reopened editor: %q", draft)
+	}
 	target := reopened.Timeline.Items[0].EntryID
 	if err := m.EditFromEntry(ctx, sid, target, SendRequest{Text: "@missing"}, false); err == nil {
 		t.Fatal("invalid edit accepted")
 	}
-	if err := m.EditFromEntry(ctx, sid, target, SendRequest{Text: "edited " + text}, false); err != nil {
+	if err := m.EditFromEntry(ctx, sid, target, SendRequest{Text: "edited " + text, ReferenceHint: user.ReferenceHint}, false); err != nil {
 		t.Fatal(err)
 	}
 	select {

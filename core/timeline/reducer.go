@@ -68,20 +68,18 @@ func (r *Reducer) Reset(s Snapshot) []Patch {
 
 // AppendUserMessage appends a user message item and returns its OpAppend patch.
 func (r *Reducer) AppendUserMessage(text string, images []ImageRef, queued string) Patch {
+	return r.AppendUser(UserItem{Text: text, Images: images, Queued: queued})
+}
+
+// AppendUser preserves the SDK text part boundary for subsequent branch edits.
+func (r *Reducer) AppendUser(user UserItem) Patch {
 	id := r.nextID("user")
-	var imgs []ImageRef
-	if len(images) > 0 {
-		imgs = append([]ImageRef(nil), images...)
-	}
+	user.Images = append([]ImageRef(nil), user.Images...)
 	item := Item{
 		ID:        id,
 		Kind:      ItemUser,
 		Timestamp: r.now(),
-		User: &UserItem{
-			Text:   text,
-			Images: imgs,
-			Queued: queued,
-		},
+		User:      &user,
 	}
 	return r.appendItem(item)
 }

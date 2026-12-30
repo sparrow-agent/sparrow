@@ -667,7 +667,7 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 
 	// Keep prompt bodies and generated file hints out of the sidebar title.
 	rawTitle := req.Text
-	parts, imgRefs, err := m.prepareContentParts(ctx, ms.cwd, provider, model, &req, "")
+	parts, imgRefs, err := m.prepareContentParts(ctx, ms.cwd, provider, model, &req, SendRequest{})
 	if err != nil {
 		releaseBusy()
 		return err
@@ -703,7 +703,7 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	ms.runCancel = runCancel
 	ms.runDone = runDone
 
-	userPatch := ms.reducer.AppendUserMessage(req.Text, imgRefs, "")
+	userPatch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, ReferenceHint: req.ReferenceHint})
 	var autoTitle string
 	if !ms.hasSentMsg && ms.title == "" {
 		if trimmed := strings.TrimSpace(rawTitle); trimmed != "" {
@@ -914,7 +914,7 @@ func (m *SessionManager) enqueue(ctx context.Context, sessionID string, req Send
 	model := ms.model
 	ms.mu.Unlock()
 
-	parts, imgRefs, err := m.prepareContentParts(ctx, ms.cwd, provider, model, &req, "")
+	parts, imgRefs, err := m.prepareContentParts(ctx, ms.cwd, provider, model, &req, SendRequest{})
 	if err != nil {
 		return err
 	}
@@ -952,7 +952,7 @@ func (m *SessionManager) enqueue(ctx context.Context, sessionID string, req Send
 		kind = "steer"
 	}
 	ms.lastActiveAt = m.clock()
-	patch := ms.reducer.AppendUserMessage(req.Text, imgRefs, kind)
+	patch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, ReferenceHint: req.ReferenceHint, Queued: kind})
 	shouldDispatch := ms.enqueueLocked([]SessionEvent{{SessionID: sessionID, Kind: SessionEventPatch, Patch: &patch}}, nil)
 	ms.mu.Unlock()
 
@@ -2228,7 +2228,7 @@ func (m *SessionManager) lookupContextWindow(provider, model string) int {
 	return win
 }
 
-func (m *SessionManager) prepareContentParts(ctx context.Context, cwd, provider, model string, req *SendRequest, previous string) ([]agent.ContentPart, []timeline.ImageRef, error) {
+func (m *SessionManager) prepareContentParts(ctx context.Context, cwd, provider, model string, req *SendRequest, previous SendRequest) ([]agent.ContentPart, []timeline.ImageRef, error) {
 	resolved, err := compose.Resolve(ctx, m.extensions, cwd, *req, previous)
 	if err != nil {
 		return nil, nil, err
@@ -2237,7 +2237,10 @@ func (m *SessionManager) prepareContentParts(ctx context.Context, cwd, provider,
 	limits := m.lookupImageLimits(provider, model)
 	parts := make([]agent.ContentPart, 0, len(req.Images)+1)
 	if req.Text != "" {
-		parts = append(parts, agent.TextPart(req.Text))
+		parts = append(parts, agent.TextPart(strings.TrimSuffix(req.Text, req.ReferenceHint)))
+		if req.ReferenceHint != "" {
+			parts = append(parts, agent.TextPart(req.ReferenceHint))
+		}
 	}
 	var refs []timeline.ImageRef
 	if len(req.Images) > 0 {
