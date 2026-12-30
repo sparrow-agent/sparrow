@@ -227,11 +227,10 @@ func withReferences(ctx context.Context, cwd, raw, previous string, priorRows []
 	}
 	explicit := map[string]string{}
 	for _, line := range priorRows {
-		if path, ok := strings.CutPrefix(line, "- file: "); ok {
-			explicit[path] = "file"
-		}
-		if path, ok := strings.CutPrefix(line, "- dir: "); ok {
-			explicit[path] = "dir"
+		// Match on the same absolute path used to deduplicate the first send.
+		kind, display, _ := strings.Cut(strings.TrimPrefix(line, "- "), ": ")
+		if path, err := resolvePath(cwd, display); err == nil {
+			explicit[path] = kind
 		}
 	}
 	seen := map[string]bool{}
@@ -243,16 +242,13 @@ func withReferences(ctx context.Context, cwd, raw, previous string, priorRows []
 		if old[t.Prefix+t.Query] {
 			// Preserve only plain file/dir mentions from the previous hint.
 			// Never infer an attachment from historical or generated @ text.
-			display := displayPath(t.Query)
-			if kind := explicit[display]; kind != "" && t.Prefix == "@" {
-				path, err := resolvePath(cwd, display)
-				if err != nil {
-					return Input{}, err
-				}
-				if !seen[path] {
-					fmt.Fprintf(&hint, "- %s: %s\n", kind, display)
-					seen[path] = true
-				}
+			if !closed || t.Prefix != "@" || t.Query == "" || len(explicit) == 0 {
+				continue
+			}
+			path, err := resolvePath(cwd, t.Query)
+			if kind := explicit[path]; err == nil && kind != "" && !seen[path] {
+				fmt.Fprintf(&hint, "- %s: %s\n", kind, displayPath(t.Query))
+				seen[path] = true
 			}
 			continue
 		}

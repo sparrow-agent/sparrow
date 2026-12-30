@@ -186,6 +186,22 @@ func TestEditedReferencesRebuildOnlyGeneratedTail(t *testing.T) {
 	}
 }
 
+func TestEditKeepsRemainingPathAlias(t *testing.T) {
+	cwd := t.TempDir()
+	abs := write(t, cwd, "a.go", "")
+	for _, alias := range []string{"./a.go", abs} {
+		remaining := "检查 @\"" + alias + "\""
+		first, err := Resolve(t.Context(), nil, cwd, Input{Text: "@a.go " + remaining}, Input{})
+		if err != nil || first.ReferenceHint != hintStart+"- file: a.go\n"+hintEnd {
+			t.Fatalf("original: %+v, %v", first, err)
+		}
+		edited, err := Resolve(t.Context(), nil, cwd, Input{Text: remaining}, first)
+		if err != nil || edited.ReferenceHint != hintStart+"- file: "+alias+"\n"+hintEnd || edited.EditableText() != remaining {
+			t.Fatalf("alias lost: %+v, %v", edited, err)
+		}
+	}
+}
+
 func TestTemplateReferenceEditRoundTrip(t *testing.T) {
 	cwd := t.TempDir()
 	t.Setenv("SPARROW_HOME", t.TempDir())
