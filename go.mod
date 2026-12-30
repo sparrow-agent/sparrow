@@ -5,6 +5,7 @@ go 1.27.3
 require (
 	github.com/egoist/mygo v1.0.0-beta.16
 	github.com/sparrow-agent/sparrow-agent v0.4.0
+	golang.org/x/mod v0.41.0
 )
 
 require (

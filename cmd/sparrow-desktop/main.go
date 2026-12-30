@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"log"
+	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -11,7 +13,6 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow-agent/trust"
 	"github.com/sparrow-agent/sparrow/app/desktop"
-	settingsview "github.com/sparrow-agent/sparrow/app/views/settings"
 	"github.com/sparrow-agent/sparrow/core/prefs"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
@@ -23,27 +24,67 @@ func main() {
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
+	logs, drain := desktop.StartLogging()
+	closeLogs := sync.OnceFunc(drain)
+	log.Print("desktop start")
+	updates := desktop.RegisterUpdater()
+	var stop func()
+	// App.Run marks an unconfirmed update before WhenReady. No service
+	// failure may take the normal quit path, which would confirm the update.
+	guard := mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) { guardStartup(e, os.Exit) })
+	mygo.App.WhenReady(func() {
+		go func() {
+			opts, shutdown := initialize()
+			if shutdown == nil {
+				closeLogs()
+				os.Exit(1)
+			}
+			updates.Prepare(versionInfo(), opts.Prefs)
+			opts.Logs, opts.Updater = logs, updates
+			mygo.App.WhenReady(func() {
+				off := desktop.Start(opts)
+				stop = func() { off(); shutdown() }
+				mygo.App.WhenReady(func() { guard(); updates.Ready() })
+			})
+		}()
+	})
+	err := mygo.App.Run()
+	if stop != nil {
+		stop()
+	}
+	if err != nil {
+		log.Print("desktop run failed")
+	}
+	closeLogs()
+	if err != nil {
+		os.Exit(1)
+	}
+}
+
+func initialize() (desktop.Options, func()) {
 	// 1. Merge user login shell PATH so bash tool can invoke git/go/node when launched from Finder.
 	envRes := shellenv.Apply(context.Background(), shellenv.ProbeOptions{})
 	if envRes.Warning != "" {
-		log.Printf("shellenv warning: %s", envRes.Warning)
+		log.Print("shell environment unavailable")
 	}
 
 	// 2. Initialize shared stores (~/.sparrow/ or $SPARROW_HOME).
 	sessionStore, err := session.DefaultStore()
 	if err != nil {
-		log.Fatal(err)
+		log.Print("sessions initialization failed")
+		return desktop.Options{}, nil
 	}
 	cfgPath := config.DefaultPath()
 	cfgStore := config.NewStore(cfgPath)
 	loaded, err := cfgStore.Load()
 	if err != nil {
-		log.Printf("config load warning: %v", err)
+		log.Print("config load failed")
 	}
 	credMgr := config.NewCredentialManager(config.DefaultCredentialsPath())
 	trustMgr, err := trust.NewManager(trust.DefaultPath())
 	if err != nil {
-		log.Fatal(err)
+		log.Print("trust initialization failed")
+		return desktop.Options{}, nil
 	}
 
 	settingsSvc, err := settings.NewService(settings.Options{
@@ -52,7 +93,8 @@ func main() {
 		TrustMgr:    trustMgr,
 	})
 	if err != nil {
-		log.Fatal(err)
+		log.Print("settings initialization failed")
+		return desktop.Options{}, nil
 	}
 	catalog := settingsSvc.Catalog()
 
@@ -65,12 +107,12 @@ func main() {
 		TrustManager: trustMgr,
 	})
 	if err != nil {
-		log.Fatal(err)
+		log.Print("runner initialization failed")
+		return desktop.Options{}, nil
 	}
 	unsubCatalog := settingsSvc.Subscribe(func(ev settings.ChangeEvent) {
 		mgr.UpdateCatalogAtRevision(ev.Snapshot.Catalog, ev.Snapshot.Revision)
 	})
-	defer unsubCatalog()
 
 	registryPath, prefsPath := "", ""
 	if cfgPath != "" {
@@ -79,7 +121,8 @@ func main() {
 	}
 	projSvc, err := projects.NewService(sessionStore, registryPath)
 	if err != nil {
-		log.Fatal(err)
+		log.Print("projects initialization failed")
+		return desktop.Options{}, nil
 	}
 
 	// 4. Restore desktop preferences before opening the first window.
@@ -87,24 +130,28 @@ func main() {
 	var message string
 	if warn != nil {
 		message = "无法读取桌面偏好，已使用默认值。更改外观将重新写入偏好文件。"
-		log.Print(message)
+		log.Print("preferences load failed")
 	}
-	stop := desktop.Start(desktop.Options{
+	return desktop.Options{
 		Runner: mgr, Projects: projSvc, Config: loaded.Config, Catalog: catalog,
 		Settings: settingsSvc, Environment: envRes, Prefs: preferences, PrefsWarning: message,
-		Updater: desktop.UnavailableUpdater{Info: settingsview.VersionInfo{Version: mygo.App.Version()}},
-	})
-	defer stop()
-
-	runErr := mygo.App.Run()
-
-	// 5. Graceful shutdown: abort active runs and pending approvals.
-	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := mgr.Close(closeCtx); err != nil {
-		log.Printf("runner close warning: %v", err)
+	}, func() {
+		defer unsubCatalog()
+		// 5. Graceful shutdown: abort active runs and pending approvals.
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := mgr.Close(closeCtx); err != nil {
+			log.Print("runner shutdown failed")
+		}
 	}
-	if runErr != nil {
-		log.Fatal(runErr)
+}
+
+// endSession ignores PreventDefault and would emit OnQuit, proving an
+// incomplete first launch. Exit without invoking the normal quit sequence.
+func guardStartup(e *mygo.QuitEvent, exit func(int)) {
+	if e.SessionEnding {
+		exit(1)
+		return
 	}
+	e.PreventDefault()
 }

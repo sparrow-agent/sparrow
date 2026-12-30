@@ -19,6 +19,7 @@ type Preferences struct {
 	NotifyOnApproval     bool   `json:"notify_on_approval"`
 	GlobalShortcut       string `json:"global_shortcut"`
 	ThemeMode            string `json:"theme_mode"`
+	PendingDownloads     *bool  `json:"pending_automatic_downloads,omitempty"`
 	IncludePrereleases   *bool  `json:"include_prereleases,omitempty"`
 }
 
@@ -35,6 +36,9 @@ func defaults() Preferences {
 }
 
 func (p Preferences) clone() Preferences {
+	if p.PendingDownloads != nil {
+		p.PendingDownloads = new(*p.PendingDownloads)
+	}
 	if p.IncludePrereleases != nil {
 		v := *p.IncludePrereleases
 		p.IncludePrereleases = &v

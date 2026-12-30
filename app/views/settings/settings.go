@@ -16,19 +16,21 @@ type VersionInfo struct{ Version, Commit, Date string }
 
 // Options configures host integrations for the Settings view.
 type Options struct {
-	System            *SystemControls
-	Resident          *ui.Signal[bool]
-	SetResident       func(bool)
-	OnBack            func()
-	OnReady           func(Navigation)
-	Version           VersionInfo
-	Warning           *ui.Signal[string]
-	Mode              *ui.Signal[theme.Mode]
-	PickDirectory     func(title string) (string, error)
-	OnOpenDiagnostics func()
-	ApplyTheme        func(theme.Mode)
-	PendingCount      func() int
-	OnOpenPending     func()
+	Updates                  *UpdateControls
+	LogDirectory, LogWarning string
+	System                   *SystemControls
+	Resident                 *ui.Signal[bool]
+	SetResident              func(bool)
+	OnBack                   func()
+	OnReady                  func(Navigation)
+	Version                  VersionInfo
+	Warning                  *ui.Signal[string]
+	Mode                     *ui.Signal[theme.Mode]
+	PickDirectory            func(title string) (string, error)
+	OnOpenDiagnostics        func()
+	ApplyTheme               func(theme.Mode)
+	PendingCount             func() int
+	OnOpenPending            func()
 }
 
 // View renders the full Settings & Extensions center.
@@ -76,7 +78,7 @@ func View(st *state.SettingsState, opts Options) {
 				func() { renderTrustTab(st, opts) },
 				func() { renderExtensionsTab(st) },
 				func() { scrollPage(func() { renderAppearanceTab(opts) }) },
-				func() { renderAboutTab(opts) },
+				func() { renderAboutTab(st, opts) },
 			)
 		})
 	}
@@ -282,7 +284,18 @@ func renderGeneralTab(st *state.SettingsState, opts Options) {
 	})
 }
 
-func renderAboutTab(opts Options) {
+type UpdateControls struct {
+	Enabled                          bool
+	Checks, Downloads, Beta, Ready   *ui.Signal[bool]
+	Status                           *ui.Signal[string]
+	Check                            func()
+	SetChecks, SetDownloads, SetBeta func(bool)
+}
+
+func renderAboutTab(st *state.SettingsState, opts Options) {
+	c := opts.Updates
+	enabled := c != nil && c.Enabled
+	ctx := ui.Current()
 	scrollPage(func() {
 		v := opts.Version
 		if v.Version == "" {
@@ -296,16 +309,34 @@ func renderAboutTab(opts Options) {
 		}
 		ui.Row().Style(s.Align(s.Center), s.Wrap(true), s.Gap(12), s.Justify(s.SpaceBetween)).Children(func() {
 			ui.Text("Sparrow " + v.Version).Selectable().Style(theme.TypeSection)
-			ui.Button("检查更新…").Disabled(true)
+			if enabled {
+				ui.Button("检查更新…").Disabled(st.Saving.Get).OnClick(c.Check)
+			} else {
+				ui.Button("检查更新…").Disabled(true)
+			}
 		})
 		ui.Text("提交 " + v.Commit + "　构建日期 " + v.Date).Selectable().Style(theme.TypeMeta)
-		ui.Text("此构建未启用更新服务，无法检查更新、自动下载或选择 Beta 通道。").Style(theme.Body)
+		if enabled {
+			ui.Text(c.Status.Get).Style(theme.Body)
+			disabled := func() bool { return !c.Ready.Get() || st.Saving.Get() }
+			ui.Switch(c.Checks, "自动检查更新").Disabled(disabled).OnChange(func() { c.SetChecks(c.Checks.Peek()) })
+			ui.Text("自动检查发现新版本时，可在后台下载安装，下次启动时生效。").Style(theme.TypeMeta)
+			ui.Switch(c.Downloads, "自动下载安装").Disabled(disabled).OnChange(func() { c.SetDownloads(c.Downloads.Peek()) })
+			ui.Switch(c.Beta, "接收 Beta 版本").Disabled(disabled).OnChange(func() { c.SetBeta(c.Beta.Peek()) })
+			ui.Text("通道更改对下次检查生效。关闭后仅检查稳定版，不会降级。").Style(theme.TypeMeta)
+		} else {
+			ui.Text("此构建未启用更新服务或安装位置不可写。请将打包应用复制到可写的应用目录后重试。").Style(theme.Body)
+		}
 		ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
-			ui.Button("打开日志目录").Disabled(true)
+			ui.Button("打开日志目录").Disabled(opts.LogDirectory == "").OnClick(func() { components.RevealDirectory(ctx, opts.LogDirectory) })
 			if opts.OnOpenDiagnostics != nil {
 				ui.Button("环境诊断…").OnClick(opts.OnOpenDiagnostics)
 			}
 		})
-		ui.Text("此构建尚未启用文件日志。").Style(theme.TypeMeta)
+		if opts.LogWarning != "" {
+			ui.Text(opts.LogWarning).Style(theme.Body)
+		} else if opts.LogDirectory == "" {
+			ui.Text("开发模式下日志输出到标准错误。").Style(theme.TypeMeta)
+		}
 	})
 }

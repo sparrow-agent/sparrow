@@ -42,3 +42,7 @@ build/
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Update signing keys
+*.key
+mygo-update.key
