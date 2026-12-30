@@ -1,0 +1,227 @@
+"""macOS package verification and GitHub draft promotion for Sparrow."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import urllib.request
+
+REPO = "sparrow-agent/sparrow"
+API = f"repos/{REPO}/releases"
+TARGET = "darwin-arm64"
+MANIFEST = f"update-{TARGET}.json"
+DIST = Path("dist") / TARGET
+NUMBER = r"(?:0|[1-9][0-9]*)"
+VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-beta\.{NUMBER})?"
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def version_key(version):
+    require(re.fullmatch(VERSION, version), "invalid version")
+    core, _, beta = version.partition("-beta.")
+    return tuple(map(int, core.split("."))) + (not beta, int(beta or 0))
+
+
+def bundle(directory, version):
+    app = directory / "Sparrow.app"
+    binary = app / "Contents/MacOS/Sparrow"
+    require(binary.is_file() and os.access(binary, os.X_OK), "missing executable")
+    for key, value in {"CFBundleIdentifier": "dev.sparrow-agent.sparrow",
+                       "CFBundleShortVersionString": version}.items():
+        actual = run("/usr/libexec/PlistBuddy", "-c", f"Print :{key}", app / "Contents/Info.plist")
+        require(actual == value, f"unexpected {key}: {actual}")
+    require(run("lipo", "-archs", binary) == "arm64", "expected arm64")
+    run("codesign", "--verify", "--deep", "--strict", app)
+    run("hdiutil", "verify", directory / f"sparrow-{version}-arm64.dmg")
+
+
+def assets(directory, version, signed):
+    require(re.fullmatch(VERSION, version), "invalid version")
+    sums = directory.parent / "SHA256SUMS"
+    expected = {f"sparrow-{version}-arm64.dmg", "install.sh"}
+    if signed:
+        manifest = json.loads((directory / MANIFEST).read_text())
+        require(manifest["version"] == version and manifest["notes"].strip(), "wrong version or empty notes")
+        base = f"https://github.com/{REPO}/releases/download/v{version}/"
+
+        def archive(entry, name):
+            require(name not in expected and entry["url"] == base + name, f"unexpected URL for {name}")
+            require(type(entry["size"]) is int and entry["size"] == (directory / name).stat().st_size, f"wrong size for {name}")
+            for field in ("signature", "signature2"):
+                require(entry[field].strip(), f"missing {field}")
+            expected.add(name)
+
+        archive(manifest, f"sparrow-{version}-{TARGET}.tar.gz")
+        deltas = manifest.get("deltas", [])
+        require(isinstance(deltas, list), "invalid deltas")
+        if not deltas:
+            print("No applicable delta provided by MyGo, checking full archive only")
+        for delta in deltas:
+            old = delta["from"]
+            require(version_key(old) < version_key(version), "invalid delta base")
+            archive(delta, f"sparrow-{old}-to-{version}-{TARGET}.delta")
+
+    lines = []
+    for name in sorted(expected):
+        path = directory / name
+        require(path.is_file() and path.stat().st_size, f"missing or empty {name}")
+        lines.append(f"{sha(path)}  {name}")
+    require(sorted(sums.read_text().splitlines()) == sorted(lines), "SHA256SUMS mismatch")
+    if signed:
+        expected.add(MANIFEST)
+    require({p.name for p in directory.iterdir()} == expected | {"Sparrow.app"}, "unexpected assets")
+    # Upload manifests last. SHA256SUMS covers all other MyGo downloads.
+    return [sums] + [directory / n for n in sorted(expected, key=lambda n: (n == MANIFEST, n))]
+
+
+def api(path, *args):
+    raw = run("gh", "api", path, *args)
+    return json.loads(raw) if raw else None
+
+
+def notes(tag):
+    return run("bash", "scripts/extract-release-notes.sh", tag)
+
+
+def check_notes(item, body):
+    require(item["body"].replace("\r\n", "\n").strip() == body, "release notes changed")
+
+
+def validate_target(tag, commit):
+    config = json.loads(Path("mygo.json").read_text())
+    require(re.fullmatch("v" + VERSION, tag) and tag == "v" + config["version"], "invalid tag")
+    require(os.environ["GITHUB_REPOSITORY"] == config["updates"]["github"] == REPO, "wrong repo")
+    require(os.environ["GITHUB_REF"] == "refs/tags/" + tag, "not a tag push")
+    require(run("git", "rev-parse", "HEAD") == commit, "wrong checkout")
+    require(api(f"repos/{REPO}/commits/refs/tags/{tag}")["sha"] == commit, "tag moved")
+
+
+def check_release(item, tag, commit, draft=True):
+    require(item["tag_name"] == tag and item["target_commitish"] == commit, "wrong release target")
+    require(item["draft"] is draft, "unexpected draft status")
+    require(item["prerelease"] is ("-" in tag), "wrong release channel")
+    return item
+
+
+def prepare(tag, commit, body):
+    pages = api(API + "?per_page=100", "--paginate", "--slurp")
+    require(isinstance(pages, list) and pages and all(isinstance(p, list) for p in pages),
+            "invalid release list")
+    matches = [r for page in pages for r in page if r["tag_name"] == tag]
+    require(len(matches) <= 1, "ambiguous release")
+    if matches:
+        item = check_release(matches[0], tag, commit)
+        check_notes(item, body)
+    else:
+        item = api(API, "-f", f"tag_name={tag}", "-f", f"name={tag}",
+                   "-f", f"target_commitish={commit}", "-f", f"body={body}",
+                   "-F", "draft=true", "-F", "prerelease=" + str("-" in tag).lower())
+        check_release(item, tag, commit)
+    return item["id"]
+
+
+def upload_asset(rid, path):
+    url = f"https://uploads.github.com/{API}/{rid}/assets?name={path.name}"
+    req = urllib.request.Request(url, data=path.read_bytes(), headers={
+        "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+        "Content-Type": "application/octet-stream",
+    })
+    with urllib.request.urlopen(req, timeout=180) as response:
+        require(response.status == 201, "upload failed")
+
+
+def check_remote(item, hashes):
+    remote = item["assets"]
+    require(len(remote) == len(hashes) and all(a["state"] == "uploaded" for a in remote)
+            and {a["name"]: a["digest"] for a in remote} == hashes, "remote asset mismatch")
+
+
+def output(key, value):
+    with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+        print(f"{key}={json.dumps(value)}", file=f)
+
+
+def release(action):
+    tag, commit = os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_SHA"]
+    validate_target(tag, commit)
+    body = notes(tag) + (f"\n\nmacOS 13+ Apple Silicon · ad-hoc 签名，尚未公证。"
+                         f"请下载 sparrow-{tag[1:]}-arm64.dmg 和 SHA256SUMS，"
+                         f"按[安装说明](https://github.com/{REPO}/blob/{tag}/README.md)校验后安装。")
+    if action == "prepare":
+        output("id", prepare(tag, commit, body))
+        return
+    rid = int(os.environ["RELEASE_ID"])
+    path = f"{API}/{rid}"
+
+    def current(draft=True):
+        item = check_release(api(path), tag, commit, draft)
+        check_notes(item, body)
+        return item
+
+    item = current()
+    if action == "guard":
+        return
+    if action == "upload":
+        files = assets(DIST, tag[1:], True)
+        expected_notes = subprocess.check_output(
+            ["bash", "scripts/extract-release-notes.sh", tag],
+            env=dict(os.environ, PREV_TAG="", RAW_NOTES="1"), text=True).strip()
+        require(json.loads((DIST / MANIFEST).read_text())["notes"].strip() == expected_notes,
+                "update notes differ from changelog")
+        hashes = {p.name: "sha256:" + sha(p) for p in files}
+        require(all(a["name"] in hashes for a in item["assets"]), "unexpected stale assets")
+        for asset in item["assets"]:
+            current()
+            api(f"{API}/assets/{asset['id']}", "-X", "DELETE")
+        for file in files:
+            current()
+            upload_asset(rid, file)
+        check_remote(current(), hashes)
+        output("hashes", hashes)
+        return
+
+    hashes = json.loads(os.environ["ASSET_HASHES"])
+    require(hashes and MANIFEST in hashes, "missing build results")
+    check_remote(item, hashes)
+    validate_target(tag, commit)
+    check_remote(current(), hashes)
+    flags = ["-F", "draft=false"]
+    if "-" in tag:
+        flags += ["-F", "prerelease=true", "-f", "make_latest=false"]
+    api(path, "-X", "PATCH", *flags)
+    check_remote(current(False), hashes)
+    url = f"https://github.com/{REPO}/releases/download/{tag}/{MANIFEST}"
+    with urllib.request.urlopen(url, timeout=60) as response:
+        require("sha256:" + hashlib.sha256(response.read()).hexdigest() == hashes[MANIFEST],
+                "public update manifest mismatch")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="action", required=True)
+    verify = commands.add_parser("verify")
+    verify.add_argument("--dir", type=Path, required=True)
+    verify.add_argument("--version", required=True)
+    verify.add_argument("--with-updates", action="store_true")
+    for name in ("prepare", "guard", "upload", "publish"):
+        commands.add_parser(name)
+    args = parser.parse_args()
+    if args.action == "verify":
+        assets(args.dir, args.version, args.with_updates)
+        bundle(args.dir, args.version)
+    else:
+        release(args.action)
