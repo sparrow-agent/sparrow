@@ -18,8 +18,8 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password
 identity=$(security find-identity -v -p codesigning "$chain" |
   awk -F '"' -v team="($APPLE_TEAM_ID)" '$2 ~ /^Developer ID Application: / && index($2, team) {print $2}')
 [[ -n $identity && $identity != *$'\n'* ]] || { echo "Expected one Developer ID Application identity" >&2; exit 1; }
-xcrun notarytool store-credentials sparrow-release --apple-id "$APPLE_ID" \
+xcrun notarytool store-credentials sparrow-release --keychain "$chain" --apple-id "$APPLE_ID" \
   --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
-jq --arg identity "$identity" '.macos.signingIdentity = $identity |
-  .macos.notarize = {keychainProfile: "sparrow-release"}' mygo.json > "$dir/config.json"
+jq --arg chain "$chain" --arg identity "$identity" '.macos.signingIdentity = $identity |
+  .macos.notarize = {keychainProfile: "sparrow-release", keychain: $chain}' mygo.json > "$dir/config.json"
 mv "$dir/config.json" mygo.json

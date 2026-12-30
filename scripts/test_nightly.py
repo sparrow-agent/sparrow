@@ -49,3 +49,33 @@ gh() {
                                          RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="macOS"))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"MACOS_CERTIFICATE", result.stderr)
+
+    def test_notary_uses_certificate_keychain(self):
+        script = Path("scripts/configure-apple-release.sh").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "mygo.json").write_text('{"macos":{}}')
+            mocks = {
+                "security": """
+case "$1" in
+  create-keychain) echo "$4" > created ;;
+  find-identity) echo '1) TEST "Developer ID Application: Example (TEAM)"' ;;
+esac
+""",
+                "base64": "cat",
+                "xcrun": 'test "$4" = --keychain && echo "$5" > profile',
+            }
+            for name, body in mocks.items():
+                tool = root / name
+                tool.write_text("#!/bin/sh\n" + body + "\n")
+                tool.chmod(0o700)
+            subprocess.run(["bash", script], check=True, cwd=root, env=dict(
+                PATH=tmp + os.pathsep + os.environ["PATH"], RUNNER_TEMP=tmp,
+                RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="macOS", GITHUB_ACTIONS="true",
+                MACOS_CERTIFICATE="mock", MACOS_CERTIFICATE_PASSWORD="mock",
+                APPLE_ID="mock", APPLE_TEAM_ID="TEAM", APPLE_APP_PASSWORD="mock"))
+            chain = (root / "created").read_text().strip()
+            self.assertTrue(chain.startswith(tmp + "/"))
+            self.assertEqual((root / "profile").read_text().strip(), chain)
+            config = json.loads((root / "mygo.json").read_text())
+            self.assertEqual(config["macos"]["notarize"]["keychain"], chain)
