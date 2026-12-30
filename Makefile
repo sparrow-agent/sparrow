@@ -66,3 +66,17 @@ check: fmt-check tidy-check check-arch vet test-race ## Run all pre-commit check
 
 clean: ## Remove local build and packaging artifacts
 	rm -rf bin dist build
+
+.PHONY: mygo-vet release-check release-snapshot
+
+mygo-vet: ## Check native UI usage
+	go tool mygo vet
+
+release-check: ## Test release guards and validate metadata
+	jq -e '.name and .slug and .identifier and .version and .main and .updates.publicKey and .out == "dist"' mygo.json >/dev/null
+	bash scripts/extract-release-notes_test.sh
+	bash scripts/extract-release-notes.sh "v$$(jq -r .version mygo.json)" >/dev/null
+	python3 -B -m unittest discover -s scripts -p 'test_*.py'
+
+release-snapshot: ## Build and verify a local unsigned-update snapshot
+	bash scripts/release-build.sh --snapshot --platform darwin/arm64

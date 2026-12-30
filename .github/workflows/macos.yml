@@ -30,18 +30,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # A skipped native job also yields a green workflow. Inspect the job itself.
+          # Green plan-only runs and pre-snapshot regression runs do not count.
           api="repos/$GITHUB_REPOSITORY/actions"
           runs=$(gh api "$api/workflows/macos.yml/runs?branch=main&head_sha=$GITHUB_SHA&status=completed&per_page=100" \
-            --jq '.workflow_runs[].id') || exit 0
+            --paginate --jq '.workflow_runs[].id') || exit 0
           for id in $runs; do
-            result=$(gh api "$api/runs/$id/jobs" \
-              --jq '.jobs[] | select(.name == "macos-check") | .conclusion') || break
-            case "$result" in
-              skipped|"") continue ;;
-              success) echo "skip=true" >> "$GITHUB_OUTPUT" ;;
-            esac
-            # Retry after failure or cancellation. Missing history also triggers a run.
+            result=$(gh api "$api/runs/$id/jobs" --jq '
+              .jobs[] | select(.name == "macos-check" and .conclusion != "skipped") |
+              if .conclusion == "success" and any(.steps[];
+                  .name == "Upload verified DMG" and .conclusion == "success")
+              then "complete" else "retry" end') || break
+            [[ -n "$result" ]] || continue
+            if [[ "$result" == complete ]]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
+            # A more recent failure overrides an older success.
             break
           done
 
@@ -51,12 +54,23 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go build ./...
       - run: go test -race ./...
+      - run: make mygo-vet release-snapshot
+      - name: Upload verified DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: sparrow-darwin-arm64
+          path: dist/darwin-arm64/*.dmg
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   notify:
     needs: [plan, macos-check]

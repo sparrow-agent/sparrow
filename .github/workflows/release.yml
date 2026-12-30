@@ -1,0 +1,89 @@
+name: Release Sparrow
+
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  GOWORK: "off"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      id: ${{ steps.draft.outputs.id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: make release-check
+      - id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release.py prepare
+
+  build-macos:
+    needs: prepare
+    runs-on: macos-latest
+    environment: release
+    permissions:
+      contents: write
+    outputs:
+      hashes: ${{ steps.build.outputs.hashes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: make check mygo-vet
+      - run: go build ./...
+      - name: Recheck draft before accessing signing credentials
+        env:
+          RELEASE_ID: ${{ needs.prepare.outputs.id }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release.py guard
+      - name: Configure Developer ID and notarization for stable releases
+        if: "!contains(github.ref_name, '-')"
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: bash scripts/configure-apple-release.sh
+      - id: build
+        env:
+          RELEASE_ID: ${{ needs.prepare.outputs.id }}
+          GH_TOKEN: ${{ github.token }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: bash scripts/release-build.sh --platform darwin/arm64 --version "$GITHUB_REF_NAME" --upload
+
+  publish:
+    needs: [prepare, build-macos]
+    concurrency:
+      group: sparrow-release-publish
+      queue: max
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          RELEASE_ID: ${{ needs.prepare.outputs.id }}
+          ASSET_HASHES: ${{ needs.build-macos.outputs.hashes }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release.py publish
