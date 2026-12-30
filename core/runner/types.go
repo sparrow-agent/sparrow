@@ -12,6 +12,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow-agent/trust"
+	"github.com/sparrow-agent/sparrow/core/compose"
 	"github.com/sparrow-agent/sparrow/core/timeline"
 )
 
@@ -61,16 +62,10 @@ type SessionStatus struct {
 }
 
 // ImageInput carries raw image bytes and MIME type to attach to a user message.
-type ImageInput struct {
-	Data     []byte
-	MIMEType string
-}
+type ImageInput = compose.Image
 
-// SendRequest represents a user prompt, steer message, or follow-up message.
-type SendRequest struct {
-	Text   string
-	Images []ImageInput
-}
+// SendRequest is resolved once, against the actual session working directory.
+type SendRequest = compose.Input
 
 // CreateOptions configures SessionManager.CreateSession.
 type CreateOptions struct {
@@ -166,6 +161,7 @@ type GlobalEvent struct {
 
 // Options configures SessionManager.
 type Options struct {
+	Extensions   compose.Extensions
 	SessionStore session.Store
 	ConfigStore  *config.Store
 	Catalog      *config.Catalog

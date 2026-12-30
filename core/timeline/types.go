@@ -95,9 +95,10 @@ type ImageRef struct {
 
 // UserItem holds payload data for an ItemUser timeline entry.
 type UserItem struct {
-	Text   string     `json:"text"`
-	Images []ImageRef `json:"images,omitempty"`
-	Queued string     `json:"queued,omitempty"` // "" | "steer" | "follow_up"
+	ReferenceHint string     `json:"referenceHint,omitempty"`
+	Text          string     `json:"text"`
+	Images        []ImageRef `json:"images,omitempty"`
+	Queued        string     `json:"queued,omitempty"` // "" | "steer" | "follow_up"
 }
 
 // ThinkingItem holds payload data for an ItemThinking timeline entry.

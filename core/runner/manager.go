@@ -15,6 +15,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow-agent/trust"
+	"github.com/sparrow-agent/sparrow/core/compose"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/timeline"
 )
@@ -37,6 +38,7 @@ type queuedEvent struct {
 // SessionManager orchestrates multiple concurrent agent sessions across projects,
 // mediating lifecycle, event reduction, approvals, conflict checks, and idle reaping.
 type SessionManager struct {
+	extensions       compose.Extensions
 	store            session.Store
 	configStore      *config.Store
 	catalog          *config.Catalog
@@ -110,6 +112,11 @@ type managedSession struct {
 	runDone       chan struct{}
 	reducer       *timeline.Reducer
 
+	// Protected by mu. Drain pending SDK queue calls before ending the run.
+	finishing      bool
+	enqueuing      int
+	enqueueDrained chan struct{}
+
 	// Ordered per-session event queue ensuring Patch/Status/Global events are
 	// delivered strictly in the order produced under ms.mu.
 	epoch       uint64
@@ -151,6 +158,7 @@ func NewManager(opts Options) (*SessionManager, error) {
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	m := &SessionManager{
+		extensions:       opts.Extensions,
 		store:            opts.SessionStore,
 		configStore:      opts.ConfigStore,
 		catalog:          opts.Catalog,
@@ -657,7 +665,9 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	}
 	sess = ms.handle()
 
-	parts, imgRefs, err := m.prepareContentParts(provider, model, req)
+	// Keep prompt bodies and generated file hints out of the sidebar title.
+	rawTitle := req.Text
+	parts, imgRefs, err := m.prepareContentParts(ctx, ms.cwd, provider, model, &req, SendRequest{})
 	if err != nil {
 		releaseBusy()
 		return err
@@ -693,10 +703,10 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	ms.runCancel = runCancel
 	ms.runDone = runDone
 
-	userPatch := ms.reducer.AppendUserMessage(req.Text, imgRefs, "")
+	userPatch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, ReferenceHint: req.ReferenceHint})
 	var autoTitle string
 	if !ms.hasSentMsg && ms.title == "" {
-		if trimmed := strings.TrimSpace(req.Text); trimmed != "" {
+		if trimmed := strings.TrimSpace(rawTitle); trimmed != "" {
 			autoTitle = truncateTitle(trimmed, 80)
 			ms.title = autoTitle
 		}
@@ -757,6 +767,22 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 
 func (ms *managedSession) finishRun(runErr error) {
 	ms.mu.Lock()
+	// Close admission before settling. A reserved SDK enqueue may re-enter
+	// handleAgentEvent, so wait without either manager or session lock. The
+	// run stays busy through row insertion and the final entry-ID sync.
+	ms.finishing = true
+	if ms.enqueuing > 0 {
+		drained := make(chan struct{})
+		ms.enqueueDrained = drained
+		ms.mu.Unlock()
+		select {
+		case <-drained:
+		case <-ms.mgr.baseCtx.Done():
+			// A queue event subscriber can call Close synchronously.
+			return
+		}
+		ms.mu.Lock()
+	}
 	var fallbackDispatch bool
 	if !ms.settledSeen {
 		reason := "completed"
@@ -879,36 +905,54 @@ func (m *SessionManager) enqueue(ctx context.Context, sessionID string, req Send
 		ms.mu.Unlock()
 		return agent.ErrSessionBusy
 	}
-	if ms.state == StateIdle || !ms.runInFlight {
+	if ms.state == StateIdle || !ms.runInFlight || ms.finishing || ms.settledSeen {
 		ms.mu.Unlock()
 		return agent.ErrSessionIdle
 	}
+	runID := ms.runID
 	provider := ms.provider
 	model := ms.model
 	ms.mu.Unlock()
 
-	parts, imgRefs, err := m.prepareContentParts(provider, model, req)
+	parts, imgRefs, err := m.prepareContentParts(ctx, ms.cwd, provider, model, &req, SendRequest{})
 	if err != nil {
 		return err
 	}
 
-	sess := ms.handle()
+	// Resolving a reference can outlast the run that accepted this input.
+	ms.mu.Lock()
+	if ms.closed || ms.state == StateIdle || !ms.runInFlight || ms.finishing || ms.settledSeen || ms.runID != runID {
+		ms.mu.Unlock()
+		return agent.ErrSessionIdle
+	}
+	ms.enqueuing++
+	sess := ms.sess
+	ms.mu.Unlock()
 	if isSteer {
 		err = sess.SteerContent(ctx, parts)
 	} else {
 		err = sess.FollowUpContent(ctx, parts)
 	}
-	if err != nil {
-		return err
-	}
 
+	ms.mu.Lock()
+	ms.enqueuing--
+	if ms.enqueuing == 0 && ms.enqueueDrained != nil {
+		close(ms.enqueueDrained)
+		ms.enqueueDrained = nil
+	}
+	if err != nil || ms.closed {
+		ms.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		return agent.ErrSessionClosed
+	}
 	kind := "follow_up"
 	if isSteer {
 		kind = "steer"
 	}
-	ms.mu.Lock()
 	ms.lastActiveAt = m.clock()
-	patch := ms.reducer.AppendUserMessage(req.Text, imgRefs, kind)
+	patch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, ReferenceHint: req.ReferenceHint, Queued: kind})
 	shouldDispatch := ms.enqueueLocked([]SessionEvent{{SessionID: sessionID, Kind: SessionEventPatch, Patch: &patch}}, nil)
 	ms.mu.Unlock()
 
@@ -2184,11 +2228,19 @@ func (m *SessionManager) lookupContextWindow(provider, model string) int {
 	return win
 }
 
-func (m *SessionManager) prepareContentParts(provider, model string, req SendRequest) ([]agent.ContentPart, []timeline.ImageRef, error) {
+func (m *SessionManager) prepareContentParts(ctx context.Context, cwd, provider, model string, req *SendRequest, previous SendRequest) ([]agent.ContentPart, []timeline.ImageRef, error) {
+	resolved, err := compose.Resolve(ctx, m.extensions, cwd, *req, previous)
+	if err != nil {
+		return nil, nil, err
+	}
+	*req = resolved
 	limits := m.lookupImageLimits(provider, model)
 	parts := make([]agent.ContentPart, 0, len(req.Images)+1)
 	if req.Text != "" {
-		parts = append(parts, agent.TextPart(req.Text))
+		parts = append(parts, agent.TextPart(strings.TrimSuffix(req.Text, req.ReferenceHint)))
+		if req.ReferenceHint != "" {
+			parts = append(parts, agent.TextPart(req.ReferenceHint))
+		}
 	}
 	var refs []timeline.ImageRef
 	if len(req.Images) > 0 {
@@ -2291,6 +2343,7 @@ const (
 )
 
 func (ms *managedSession) beginResultLocked() {
+	ms.finishing = false
 	ms.settledSeen = false
 	ms.aborted = false
 	ms.failed = false

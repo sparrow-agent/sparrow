@@ -147,10 +147,28 @@ base_url = %q
 	}
 	assertResumedPromptPairs(t, live, reopened)
 
-	if err := mgr2.Send(ctx, snap.SessionID, SendRequest{Text: "turn 3"}); err != nil {
+	// Exercise actual SDK persistence of the two user text parts.
+	const third = `turn 3 @"中文 文件.md"`
+	if err := os.WriteFile(filepath.Join(cwd, "中文 文件.md"), []byte("private"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr2.Send(ctx, snap.SessionID, SendRequest{Text: third}); err != nil {
 		t.Fatalf("Send 3: %v", err)
 	}
 	waitIdle(mgr2, snap.SessionID, 3)
+	reloaded, err := mgr2.ReloadSession(ctx, snap.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := reloaded.Timeline.Items
+	if len(items) != 6 || items[4].User == nil {
+		t.Fatalf("missing third user message after reload: %d rows", len(items))
+	}
+	user := items[4].User
+	history := SendRequest{Text: user.Text, ReferenceHint: user.ReferenceHint}
+	if !strings.Contains(user.ReferenceHint, "- file: 中文 文件.md") || history.EditableText() != third {
+		t.Fatalf("lost reference boundary: %+v", user)
+	}
 
 	mu.Lock()
 	gotPaths := append([]string(nil), paths...)

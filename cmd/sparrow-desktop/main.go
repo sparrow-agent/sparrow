@@ -100,6 +100,7 @@ func initialize() (desktop.Options, func()) {
 
 	// 3. Initialize core/runner and core/projects.
 	mgr, err := runner.NewManager(runner.Options{
+		Extensions:   settingsSvc,
 		SessionStore: sessionStore,
 		ConfigStore:  cfgStore,
 		Catalog:      catalog,

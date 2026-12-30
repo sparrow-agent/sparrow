@@ -17,6 +17,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/agent"
 	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow/core/compose"
 	"github.com/sparrow-agent/sparrow/core/runner"
 )
 
@@ -874,5 +875,74 @@ func TestComposerColdDraftMigrationPickerQuotaConservation(t *testing.T) {
 	}
 	if cs.reservedSlotsBySession[""] != 0 {
 		t.Fatalf("expected empty cold slot quota unpolluted, got %d", cs.reservedSlotsBySession[""])
+	}
+}
+
+func TestCommandPinTracksDraftAndBranchEdit(t *testing.T) {
+	cr := &fakeComposerRunner{}
+	chat := NewChatState(newFakeChatRunner(), ChatStateOptions{})
+	cs := NewComposerState(cr, chat, config.NewCatalog(nil))
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		cs.Bind(ui.Current())
+		ui.OnCleanup(func() { cs.Dispose(); chat.Dispose() })
+	}, 600, 400)
+	defer tt.Close()
+	chat.ApplySnapshot(&runner.SessionSnapshot{SessionID: "s1", Status: runner.SessionStatus{SessionID: "s1", State: runner.StateIdle}})
+	cs.OnSessionSwitching("", "s1")
+	selectFoo := func() {
+		cs.Draft.Set("/foo ")
+		cs.PinCommand(compose.Candidate{Value: "foo", CommandPath: "project"})
+		tt.Frame()
+	}
+	check := func(want string) {
+		t.Helper()
+		tt.Frame()
+		req, _ := cs.request(cs.Draft.Peek(), nil)
+		if req.CommandPath != want {
+			t.Fatalf("draft %q pin %q, want %q", req.Text, req.CommandPath, want)
+		}
+	}
+	selectFoo()
+	cs.Draft.Set("/foo args")
+	check("project")
+	cs.EnterBranchEdit("/foo history")
+	check("")
+	cs.PinCommand(compose.Candidate{Value: "foo", CommandPath: "other"})
+	cs.ExitBranchEdit(true)
+	check("project")
+	cs.SubmitSend()
+	waitFor(t, tt, time.Second, func() bool { return !cs.Submitting.Peek() && cs.Draft.Peek() == "" }, "consumed selected command")
+	cs.Draft.Set("/foo new")
+	check("")
+	for _, s := range []string{"", "/bar "} {
+		selectFoo()
+		cs.Draft.Set(s)
+		tt.Frame()
+		cs.Draft.Set("/foo typed")
+		check("")
+	}
+}
+
+func TestQueueClosedDuringSubmitPreservesDraft(t *testing.T) {
+	chat := NewChatState(newFakeChatRunner(), ChatStateOptions{})
+	reject := func(context.Context, string, runner.SendRequest) error { return agent.ErrSessionIdle }
+	cs := NewComposerState(&fakeComposerRunner{steerFn: reject, followUpFn: reject}, chat, nil)
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		cs.Bind(ui.Current())
+		ui.OnCleanup(func() { cs.Dispose(); chat.Dispose() })
+	}, 600, 400)
+	defer tt.Close()
+	chat.ApplySnapshot(&runner.SessionSnapshot{SessionID: "s1", Status: runner.SessionStatus{SessionID: "s1", State: runner.StateRunning}})
+	cs.OnSessionSwitching("", "s1")
+	cs.Draft.Set("for A")
+	cs.Attachments.Set([]*ImageAttachment{{ID: "original"}})
+	for _, send := range []func(){cs.SubmitSteer, cs.SubmitFollowUp} {
+		send()
+		waitFor(t, tt, time.Second, func() bool { return !cs.Submitting.Peek() && cs.ErrorMsg.Peek() != "" }, "queue rejected")
+		if cs.Draft.Peek() != "for A" || len(cs.Attachments.Peek()) != 1 {
+			t.Fatal("late enqueue consumed draft or attachment")
+		}
 	}
 }

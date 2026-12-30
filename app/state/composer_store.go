@@ -20,20 +20,21 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/agent"
 	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow/core/compose"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
 )
 
 const (
 	// MaxImageAttachments caps the number of pending image attachments per draft.
-	MaxImageAttachments = 8
+	MaxImageAttachments = compose.MaxImages
 	// MaxImageBytes caps each compressed image attachment size at 20 MiB.
-	MaxImageBytes = 20 << 20
+	MaxImageBytes = compose.MaxBytes
 	// MaxImageDimension caps either image side before full raster decoding.
-	MaxImageDimension = 8192
+	MaxImageDimension = compose.MaxDimension
 	// MaxImagePixels caps total raster pixel count (16 Mi pixels ~= 64 MiB RGBA)
 	// before decoding to defend against compressed image bombs.
-	MaxImagePixels = 4096 * 4096
+	MaxImagePixels = compose.MaxPixels
 	// ThumbnailMaxSide bounds the decoded UI preview bitmap side length (2x for 56 DIP).
 	ThumbnailMaxSide = 112
 
@@ -117,6 +118,12 @@ type DraftDirConfirmPrompt struct {
 // ComposerState manages draft text, image attachments, per-session draft
 // persistence, serialized model/thinking hot-switching, compact, abort, and send actions.
 type ComposerState struct {
+	CommandDialog          *ui.Signal[*CommandDialog]
+	CompletionRevision     *ui.Signal[uint64]
+	extensions             compose.Extensions
+	index                  compose.Index
+	newDraft               func()
+	draftCommands          map[string]compose.Candidate
 	Draft                  *ui.Signal[string]
 	DraftCwd               *ui.Signal[string]
 	DraftCwdIsFallback     *ui.Signal[bool]
@@ -165,6 +172,7 @@ type ComposerState struct {
 	deletedSessions        map[string]bool
 
 	hasBranchStash     bool
+	stashedCommand     compose.Candidate
 	editOpGen          uint64
 	stashedDraft       string
 	stashedAttachments []*ImageAttachment
@@ -335,6 +343,9 @@ func NewComposerStateWithConfig(r ComposerRunner, chat *ChatState, appCfg config
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &ComposerState{
+		CommandDialog:          ui.NewSignal[*CommandDialog](nil),
+		CompletionRevision:     ui.NewSignal[uint64](0),
+		draftCommands:          make(map[string]compose.Candidate),
 		Draft:                  ui.NewSignal(""),
 		DraftCwd:               ui.NewSignal(""),
 		DraftCwdIsFallback:     ui.NewSignal(false),
@@ -416,8 +427,18 @@ func (s *ComposerState) Bind(c *ui.Context) {
 		return
 	}
 	s.mu.Lock()
+	first := s.ctx == nil
 	s.ctx = c
 	s.mu.Unlock()
+	if first {
+		// Keep the source only while the same command token is being edited.
+		ui.Watch(s.Draft.Get, func(text, _ string) {
+			name, _ := compose.Slash(text, "")
+			if pin, ok := s.draftCommands[s.currentSessionID]; ok && name != pin.Value {
+				delete(s.draftCommands, s.currentSessionID)
+			}
+		})
+	}
 }
 
 // Dispose cancels pending operations and clears focus callbacks. Idempotent.
@@ -496,7 +517,9 @@ func (s *ComposerState) ConfirmDraftDirAndSend() {
 	s.PendingDraftDirConfirm.Set(nil)
 	s.DraftCwdIsFallback.Set(false)
 	s.confirmProject = false
-	s.submitDraftConfirmed(true)
+	if !s.handleLocal() {
+		s.submitDraftConfirmed(true)
+	}
 }
 
 // DefaultNewSessionSelection returns the preferred provider-qualified model
@@ -540,10 +563,12 @@ func (s *ComposerState) DefaultNewSessionSelection() (ModelSelection, bool) {
 func (s *ComposerState) EnterBranchEdit(originalText string) {
 	s.editOpGen++
 	if !s.hasBranchStash {
+		s.stashedCommand = s.draftCommands[s.currentSessionID]
 		s.stashedDraft = s.Draft.Peek()
 		s.stashedAttachments = slices.Clone(s.Attachments.Peek())
 		s.hasBranchStash = true
 	}
+	delete(s.draftCommands, s.currentSessionID)
 	s.Draft.Set(originalText)
 	s.Attachments.Set(nil)
 	s.ErrorMsg.Set("")
@@ -557,12 +582,16 @@ func (s *ComposerState) ExitBranchEdit(restore bool) {
 	if !s.hasBranchStash {
 		return
 	}
+	pin := s.stashedCommand
+	delete(s.draftCommands, s.currentSessionID)
 	draft := s.stashedDraft
 	atts := s.stashedAttachments
 	s.hasBranchStash = false
+	s.stashedCommand = compose.Candidate{}
 	s.stashedDraft = ""
 	s.stashedAttachments = nil
 	if restore {
+		s.PinCommand(pin)
 		s.Draft.Set(draft)
 		s.Attachments.Set(atts)
 		s.ErrorMsg.Set("")
@@ -578,15 +607,18 @@ func (s *ComposerState) OnSessionSwitching(prevID, nextID string) {
 	s.editOpGen++
 	s.draftDirEpoch++
 	if s.hasBranchStash {
+		s.PinCommand(s.stashedCommand)
 		s.draftsBySession[prevID] = s.stashedDraft
 		s.attachmentsBySession[prevID] = slices.Clone(s.stashedAttachments)
 		s.hasBranchStash = false
+		s.stashedCommand = compose.Candidate{}
 		s.stashedDraft = ""
 		s.stashedAttachments = nil
 	} else {
 		s.draftsBySession[prevID] = s.Draft.Peek()
 		s.attachmentsBySession[prevID] = slices.Clone(s.Attachments.Peek())
 	}
+	s.CommandDialog.Set(nil)
 	s.currentSessionID = nextID
 	s.Draft.Set(s.draftsBySession[nextID])
 	s.Attachments.Set(slices.Clone(s.attachmentsBySession[nextID]))
@@ -602,6 +634,7 @@ func (s *ComposerState) OnSessionDeleted(sessionID string) {
 	if sessionID == "" {
 		return
 	}
+	delete(s.draftCommands, sessionID)
 	delete(s.draftsBySession, sessionID)
 	delete(s.attachmentsBySession, sessionID)
 	delete(s.submittingBySession, sessionID)
@@ -613,6 +646,7 @@ func (s *ComposerState) OnSessionDeleted(sessionID string) {
 		s.editOpGen++
 		s.draftDirEpoch++
 		s.hasBranchStash = false
+		s.stashedCommand = compose.Candidate{}
 		s.stashedDraft = ""
 		s.stashedAttachments = nil
 		s.currentSessionID = ""
@@ -671,6 +705,7 @@ func (s *ComposerState) ReloadConfig(appCfg config.Config, catalog *config.Catal
 	s.defaultThinking = defaultThinking
 	s.mu.Unlock()
 
+	s.CompletionRevision.Update(func(n uint64) uint64 { return n + 1 })
 	s.AvailableModels.Set(entries)
 
 	if s.currentSessionID != "" {
@@ -717,6 +752,9 @@ func (s *ComposerState) submit(kind submitKind) {
 	if s.disposed.Load() || s.runner == nil || s.chat == nil {
 		return
 	}
+	if s.handleLocal() {
+		return
+	}
 	sid, ok := s.chat.DisplayedSessionID()
 	if !ok {
 		// Allow cold-launch draft mode only when no session is displayed and
@@ -751,16 +789,7 @@ func (s *ComposerState) submit(kind submitKind) {
 		return
 	}
 
-	submittedAttIDs := make(map[string]bool, len(atts))
-	imgs := make([]runner.ImageInput, len(atts))
-	for i, a := range atts {
-		submittedAttIDs[a.ID] = true
-		imgs[i] = runner.ImageInput{
-			Data:     slices.Clone(a.Bytes),
-			MIMEType: a.MIMEType,
-		}
-	}
-	req := runner.SendRequest{Text: text, Images: imgs}
+	req, submittedAttIDs := s.request(text, atts)
 
 	s.submittingBySession[sid] = true
 	s.Submitting.Set(true)
@@ -798,6 +827,7 @@ func (s *ComposerState) submit(kind submitKind) {
 			// preserve any new edits or attachments added while the request was in flight.
 			if s.currentSessionID == sid {
 				if s.Draft.Peek() == text {
+					delete(s.draftCommands, sid)
 					s.Draft.Set("")
 				}
 				curAtts := s.Attachments.Peek()
@@ -821,6 +851,7 @@ func (s *ComposerState) submit(kind submitKind) {
 				return
 			}
 			if s.draftsBySession[sid] == text {
+				delete(s.draftCommands, sid)
 				delete(s.draftsBySession, sid)
 			}
 			if saved := s.attachmentsBySession[sid]; len(saved) > 0 && len(submittedAttIDs) > 0 {
@@ -849,16 +880,7 @@ func (s *ComposerState) submitBranchEdit(sid string) {
 	if strings.TrimSpace(text) == "" && len(atts) == 0 {
 		return
 	}
-	submittedAttIDs := make(map[string]bool, len(atts))
-	imgs := make([]runner.ImageInput, len(atts))
-	for i, a := range atts {
-		submittedAttIDs[a.ID] = true
-		imgs[i] = runner.ImageInput{
-			Data:     slices.Clone(a.Bytes),
-			MIMEType: a.MIMEType,
-		}
-	}
-	req := runner.SendRequest{Text: text, Images: imgs}
+	req, submittedAttIDs := s.request(text, atts)
 	myEditGen := s.editOpGen
 	s.submittingBySession[sid] = true
 	s.Submitting.Set(true)
@@ -884,6 +906,7 @@ func (s *ComposerState) submitBranchEdit(sid string) {
 		// is still active — never wipe a restored original draft or newer edits.
 		if s.currentSessionID == sid && s.editOpGen == myEditGen {
 			if s.Draft.Peek() == text {
+				delete(s.draftCommands, sid)
 				s.Draft.Set("")
 			}
 			curAtts := s.Attachments.Peek()
@@ -966,16 +989,7 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 		return
 	}
 
-	submittedAttIDs := make(map[string]bool, len(atts))
-	imgs := make([]runner.ImageInput, len(atts))
-	for i, a := range atts {
-		submittedAttIDs[a.ID] = true
-		imgs[i] = runner.ImageInput{
-			Data:     slices.Clone(a.Bytes),
-			MIMEType: a.MIMEType,
-		}
-	}
-	req := runner.SendRequest{Text: text, Images: imgs}
+	req, submittedAttIDs := s.request(text, atts)
 
 	var navGen uint64
 	if launcher.BeginNavigation != nil {
@@ -1034,11 +1048,15 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 							remAtts = append(remAtts, a)
 						}
 					}
+					if remDraft == "" {
+						delete(s.draftCommands, "")
+					}
 					s.Draft.Set(remDraft)
 					s.Attachments.Set(remAtts)
 					s.ErrorMsg.Set("")
 				} else {
 					if s.draftsBySession[""] == text {
+						delete(s.draftCommands, "")
 						delete(s.draftsBySession, "")
 					}
 					if saved := s.attachmentsBySession[""]; len(saved) > 0 && len(submittedAttIDs) > 0 {
@@ -1065,6 +1083,7 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 					s.migrateColdDraftTo(snap.SessionID)
 					s.Draft.Set(s.draftsBySession[""])
 					s.Attachments.Set(s.attachmentsBySession[""])
+					delete(s.draftCommands, "")
 					delete(s.draftsBySession, "")
 					delete(s.attachmentsBySession, "")
 				}
@@ -1102,6 +1121,12 @@ func (s *ComposerState) resolveTarget(t decodeTarget) string {
 func (s *ComposerState) migrateColdDraftTo(newSID string) {
 	if newSID == "" {
 		return
+	}
+	if pin, ok := s.draftCommands[""]; ok {
+		if name, _ := compose.Slash(s.draftsBySession[""], ""); name == pin.Value {
+			s.draftCommands[newSID] = pin
+		}
+		delete(s.draftCommands, "")
 	}
 	s.migratedDrafts[s.coldDraftEpoch] = newSID
 	s.coldDraftEpoch++
@@ -1397,7 +1422,9 @@ func (s *ComposerState) RemoveAttachment(id string) {
 
 // ApplySelectedModel sends SetModel for the user's selected catalog entry,
 // blocking sends and subsequent config edits until the switch settles.
-func (s *ComposerState) ApplySelectedModel() {
+func (s *ComposerState) ApplySelectedModel() { s.applySelectedModel(nil) }
+
+func (s *ComposerState) applySelectedModel(done func()) {
 	if s.disposed.Load() || s.runner == nil || s.chat == nil {
 		return
 	}
@@ -1453,13 +1480,18 @@ func (s *ComposerState) ApplySelectedModel() {
 				s.SelectedModel.Set(findLabelForEntry(entries, labels, provider, modelID))
 				s.ErrorMsg.Set("")
 			}
+			if done != nil {
+				done()
+			}
 		})
 	}()
 }
 
 // ApplySelectedThinking sends SetThinkingLevel for the user's selection,
 // blocking sends and subsequent config edits until the switch settles.
-func (s *ComposerState) ApplySelectedThinking() {
+func (s *ComposerState) ApplySelectedThinking() { s.applySelectedThinking(nil) }
+
+func (s *ComposerState) applySelectedThinking(done func()) {
 	if s.disposed.Load() || s.runner == nil || s.chat == nil {
 		return
 	}
@@ -1497,6 +1529,9 @@ func (s *ComposerState) ApplySelectedThinking() {
 				s.SelectedThinking.Set(level)
 				s.ErrorMsg.Set("")
 			}
+			if done != nil {
+				done()
+			}
 		})
 	}()
 }
@@ -1522,7 +1557,9 @@ func (s *ComposerState) endConfigUpdate(sid string, gen uint64) {
 }
 
 // TriggerCompact manually compacts context for the active idle session.
-func (s *ComposerState) TriggerCompact() {
+func (s *ComposerState) TriggerCompact() { s.triggerCompact(nil) }
+
+func (s *ComposerState) triggerCompact(done func()) {
 	if s.disposed.Load() || s.runner == nil || s.chat == nil {
 		return
 	}
@@ -1531,9 +1568,11 @@ func (s *ComposerState) TriggerCompact() {
 		return
 	}
 
+	gen := s.beginConfigUpdate(sid)
 	go func() {
 		res, err := s.runner.Compact(s.baseCtx, sid, "")
 		s.postUI(func() {
+			s.endConfigUpdate(sid, gen)
 			if err != nil {
 				msg := "压缩失败：" + err.Error()
 				if cur, ok := s.chat.DisplayedSessionID(); ok && cur == sid {
@@ -1546,6 +1585,9 @@ func (s *ComposerState) TriggerCompact() {
 			}
 			if c := s.uiContext(); c != nil {
 				c.Toast(FormatCompactToast(res))
+			}
+			if done != nil {
+				done()
 			}
 		})
 	}()

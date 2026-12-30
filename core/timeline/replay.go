@@ -7,6 +7,20 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/session"
 )
 
+// ReferencePart preserves the second text block of a composed user message.
+// The composer validates the format before treating it as metadata.
+func ReferencePart(msg *session.Message) string {
+	if len(msg.Content) < 2 || msg.Content[0].Type != session.ContentTypeText || msg.Content[1].Type != session.ContentTypeText {
+		return ""
+	}
+	for _, block := range msg.Content[2:] {
+		if block.Type != session.ContentTypeImage {
+			return ""
+		}
+	}
+	return msg.Content[1].Text
+}
+
 // FromTranscript replays a persisted session transcript along res.Path (or
 // tr.Entries when res is nil) into a timeline Snapshot.
 func FromTranscript(tr *session.Transcript, res *session.BranchResolution) (Snapshot, error) {
@@ -77,8 +91,9 @@ func FromTranscriptAtLeaf(tr *session.Transcript, res *session.BranchResolution,
 					Kind:          ItemUser,
 					Timestamp:     e.Timestamp,
 					User: &UserItem{
-						Text:   textBuf.String(),
-						Images: images,
+						ReferenceHint: ReferencePart(msg),
+						Text:          textBuf.String(),
+						Images:        images,
 					},
 				})
 
