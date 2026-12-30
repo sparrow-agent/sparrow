@@ -33,6 +33,7 @@ jobs:
   build-macos:
     needs: prepare
     runs-on: macos-latest
+    environment: release
     permissions:
       contents: write
     outputs:
@@ -55,6 +56,9 @@ jobs:
 
   publish:
     needs: [prepare, build-macos]
+    concurrency:
+      group: sparrow-release-publish
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -53,7 +53,8 @@ jobs:
       - name: Test release tooling
         run: make release-check
 
-  macos-check:
+  macos-snapshot:
+    if: github.event_name == 'pull_request'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

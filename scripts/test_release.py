@@ -121,3 +121,29 @@ class DraftTests(unittest.TestCase):
     def test_version_order(self):
         versions = ["0.1.0-beta.2", "0.1.0-beta.10", "0.1.0", "0.2.0-beta.1"]
         self.assertEqual(sorted(reversed(versions), key=r.version_key), versions)
+
+    @patch.object(r, "releases")
+    def test_latest(self, releases):
+        releases.return_value = [
+            dict(tag_name="v1.10.0", draft=False, prerelease=False),
+            dict(tag_name="v2.0.0", draft=True, prerelease=False),
+            dict(tag_name="v2.0.0-beta.1", draft=False, prerelease=True),
+        ]
+        self.assertIn("make_latest=false", r.publish_flags("v2.0.0-beta.2"))
+        releases.assert_not_called()
+        self.assertIn("make_latest=false", r.publish_flags("v1.9.1"))
+        self.assertIn("make_latest=true", r.publish_flags("v1.10.1"))
+
+    @patch.object(r, "run", return_value="abc")
+    @patch.object(r, "api")
+    def test_tag_ancestry(self, api, run):
+        tag = "v" + json.loads(Path("mygo.json").read_text())["version"]
+        with patch.dict(os.environ, GITHUB_REPOSITORY=r.REPO, GITHUB_REF="refs/tags/" + tag):
+            api.side_effect = [{"sha": "def"}]
+            with self.assertRaisesRegex(SystemExit, "moved"):
+                r.validate_target(tag, "abc")
+            api.side_effect = [{"sha": "abc"}, {"merge_base_commit": {"sha": "parent"}}]
+            with self.assertRaisesRegex(SystemExit, "not on main"):
+                r.validate_target(tag, "abc")
+            api.side_effect = [{"sha": "abc"}, {"merge_base_commit": {"sha": "abc"}}]
+            r.validate_target(tag, "abc")

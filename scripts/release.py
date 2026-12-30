@@ -108,6 +108,8 @@ def validate_target(tag, commit):
     require(os.environ["GITHUB_REF"] == "refs/tags/" + tag, "not a tag push")
     require(run("git", "rev-parse", "HEAD") == commit, "wrong checkout")
     require(api(f"repos/{REPO}/commits/refs/tags/{tag}")["sha"] == commit, "tag moved")
+    comparison = api(f"repos/{REPO}/compare/{commit}...main?per_page=1")
+    require(comparison["merge_base_commit"]["sha"] == commit, "tag commit is not on main")
 
 
 def check_release(item, tag, commit, draft=True):
@@ -117,11 +119,27 @@ def check_release(item, tag, commit, draft=True):
     return item
 
 
-def prepare(tag, commit, body):
+def releases():
     pages = api(API + "?per_page=100", "--paginate", "--slurp")
     require(isinstance(pages, list) and pages and all(isinstance(p, list) for p in pages),
             "invalid release list")
-    matches = [r for page in pages for r in page if r["tag_name"] == tag]
+    return [r for page in pages for r in page]
+
+
+def publish_flags(tag):
+    flags = ["-F", "draft=false"]
+    if "-" in tag:
+        return flags + ["-F", "prerelease=true", "-f", "make_latest=false"]
+    # Compare all public stable releases, including any not currently marked latest.
+    stable = [version_key(item["tag_name"][1:]) for item in releases()
+              if not item["draft"] and not item["prerelease"]
+              and re.fullmatch("v" + VERSION, item["tag_name"])]
+    latest = not stable or version_key(tag[1:]) > max(stable)
+    return flags + ["-f", "make_latest=" + str(latest).lower()]
+
+
+def prepare(tag, commit, body):
+    matches = [r for r in releases() if r["tag_name"] == tag]
     require(len(matches) <= 1, "ambiguous release")
     if matches:
         item = check_release(matches[0], tag, commit)
@@ -197,11 +215,9 @@ def release(action):
     hashes = json.loads(os.environ["ASSET_HASHES"])
     require(hashes and MANIFEST in hashes, "missing build results")
     check_remote(item, hashes)
+    flags = publish_flags(tag)
     validate_target(tag, commit)
     check_remote(current(), hashes)
-    flags = ["-F", "draft=false"]
-    if "-" in tag:
-        flags += ["-F", "prerelease=true", "-f", "make_latest=false"]
     api(path, "-X", "PATCH", *flags)
     check_remote(current(False), hashes)
     url = f"https://github.com/{REPO}/releases/download/{tag}/{MANIFEST}"
