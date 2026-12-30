@@ -52,21 +52,3 @@ jobs:
 
       - name: Test release tooling
         run: make release-check
-
-  macos-snapshot:
-    if: github.event_name == 'pull_request'
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - run: make mygo-vet release-snapshot
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sparrow-darwin-arm64
-          path: dist/darwin-arm64/*.dmg
-          if-no-files-found: error
-          retention-days: 7

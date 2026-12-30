@@ -49,6 +49,15 @@ def bundle(directory, version):
     run("hdiutil", "verify", directory / f"sparrow-{version}-arm64.dmg")
 
 
+def verify_notarization(directory, version):
+    app = directory / "Sparrow.app"
+    dmg = directory / f"sparrow-{version}-arm64.dmg"
+    run("spctl", "--assess", "--type", "execute", app)
+    run("codesign", "--verify", "--strict", dmg)
+    for artifact in (app, dmg):
+        run("xcrun", "stapler", "validate", artifact)
+
+
 def assets(directory, version, signed):
     require(re.fullmatch(VERSION, version), "invalid version")
     sums = directory.parent / "SHA256SUMS"
@@ -176,7 +185,8 @@ def output(key, value):
 def release(action):
     tag, commit = os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_SHA"]
     validate_target(tag, commit)
-    body = notes(tag) + (f"\n\nmacOS 13+ Apple Silicon · ad-hoc 签名，尚未公证。"
+    signing = "ad-hoc 签名，尚未公证" if "-" in tag else "Developer ID 签名，已公证"
+    body = notes(tag) + (f"\n\nmacOS 13+ Apple Silicon · {signing}。"
                          f"请下载 sparrow-{tag[1:]}-arm64.dmg 和 SHA256SUMS，"
                          f"按[安装说明](https://github.com/{REPO}/blob/{tag}/README.md)校验后安装。")
     if action == "prepare":
@@ -239,5 +249,7 @@ if __name__ == "__main__":
     if args.action == "verify":
         assets(args.dir, args.version, args.with_updates)
         bundle(args.dir, args.version)
+        if args.with_updates and "-" not in args.version:
+            verify_notarization(args.dir, args.version)
     else:
         release(args.action)

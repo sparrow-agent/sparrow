@@ -47,6 +47,21 @@ jobs:
           go-version-file: go.mod
           cache: false
       - run: make check mygo-vet
+      - run: go build ./...
+      - name: Recheck draft before accessing signing credentials
+        env:
+          RELEASE_ID: ${{ needs.prepare.outputs.id }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release.py guard
+      - name: Configure Developer ID and notarization for stable releases
+        if: "!contains(github.ref_name, '-')"
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: bash scripts/configure-apple-release.sh
       - id: build
         env:
           RELEASE_ID: ${{ needs.prepare.outputs.id }}
