@@ -31,11 +31,7 @@ func main() {
 	var stop func()
 	// App.Run marks an unconfirmed update before WhenReady. No service
 	// failure may take the normal quit path, which would confirm the update.
-	guard := mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
-		if !e.SessionEnding {
-			e.PreventDefault()
-		}
-	})
+	guard := mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) { guardStartup(e, os.Exit) })
 	mygo.App.WhenReady(func() {
 		go func() {
 			opts, shutdown := initialize()
@@ -48,8 +44,7 @@ func main() {
 			mygo.App.WhenReady(func() {
 				off := desktop.Start(opts)
 				stop = func() { off(); shutdown() }
-				guard()
-				mygo.App.WhenReady(updates.Ready)
+				mygo.App.WhenReady(func() { guard(); updates.Ready() })
 			})
 		}()
 	})
@@ -149,4 +144,14 @@ func initialize() (desktop.Options, func()) {
 			log.Print("runner shutdown failed")
 		}
 	}
+}
+
+// endSession ignores PreventDefault and would emit OnQuit, proving an
+// incomplete first launch. Exit without invoking the normal quit sequence.
+func guardStartup(e *mygo.QuitEvent, exit func(int)) {
+	if e.SessionEnding {
+		exit(1)
+		return
+	}
+	e.PreventDefault()
 }

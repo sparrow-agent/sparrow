@@ -84,3 +84,50 @@ func TestRecoveryRemainsPendingUntilAcknowledged(t *testing.T) {
 		t.Fatal("acknowledged recovery still pending")
 	}
 }
+
+func TestLateNativeResponseAfterWindowClosed(t *testing.T) {
+	for _, desired := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "prefs.json")
+		p, _ := prefs.NewService(path)
+		plugin := !desired
+		writable := true
+		u := &nativeUpdater{prefs: p, downloads: downloadSettings{
+			read:   func() bool { return plugin },
+			write:  func(v bool) { plugin = v },
+			stored: func(v bool) bool { return writable && plugin == v },
+		}}
+		u.gate.beforeCheck = u.commitDownloads
+		ctx, closeWindow := context.WithCancel(t.Context())
+		if err := u.gate.begin(ctx); err != nil {
+			t.Fatal(err)
+		}
+		stale := plugin
+		closeWindow()
+		if err := u.SetAutomaticDownloads(desired); err != nil {
+			t.Fatal(err)
+		}
+		plugin = stale // the old worker commits its response after cancellation
+		if u.AutomaticDownloads() != desired {
+			t.Fatal("lost edit after window close")
+		}
+		u.prefs, _ = prefs.NewService(path)
+		if u.AutomaticDownloads() != desired {
+			t.Fatal("lost edit on restart")
+		}
+		writable = false
+		if !errors.Is(u.gate.begin(t.Context()), errDownloadPreference) || u.prefs.Get().PendingDownloads == nil {
+			t.Fatal("failed persistence discarded edit")
+		}
+		writable = true
+		if err := u.gate.begin(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if plugin != desired || u.prefs.Get().PendingDownloads != nil {
+			t.Fatal("next check would sample stale preference")
+		}
+		plugin = !desired
+		if u.AutomaticDownloads() != plugin {
+			t.Fatal("new native choice shadowed by old edit")
+		}
+	}
+}

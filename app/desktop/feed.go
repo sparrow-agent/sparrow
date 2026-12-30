@@ -24,8 +24,9 @@ var errUpdateBusy = errors.New("update session active")
 // first check through rechecks, the native checkbox response and install.
 // Keep the channel and download preference fixed throughout that session.
 type updateGate struct {
-	mu   sync.Mutex
-	done <-chan struct{}
+	mu          sync.Mutex
+	done        <-chan struct{}
+	beforeCheck func() error
 }
 
 func (g *updateGate) begin(ctx context.Context) error {
@@ -45,6 +46,9 @@ func (g *updateGate) begin(ctx context.Context) error {
 		}
 	}
 	g.done = ctx.Done()
+	if g.beforeCheck != nil {
+		return g.beforeCheck()
+	}
 	return nil
 }
 

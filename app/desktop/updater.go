@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"encoding/json"
 	"errors"
 	"log"
 	"os"
@@ -65,6 +66,7 @@ type nativeUpdater struct {
 	installed atomic.Bool
 	gate      updateGate
 	ready     chan struct{}
+	downloads downloadSettings
 }
 
 func includeBeta(version string, override *bool) bool {
@@ -78,6 +80,8 @@ func includeBeta(version string, override *bool) bool {
 // successful initialization and restoration of the user's channel.
 func RegisterUpdater() *nativeUpdater {
 	u := &nativeUpdater{ready: make(chan struct{})}
+	u.downloads = downloadSettings{read: updater.AutomaticDownloads, write: updater.SetAutomaticDownloads, stored: downloadsStored}
+	u.gate.beforeCheck = u.commitDownloads
 	repo, base := sparrow.UpdateLocation()
 	mygo.Updater.SetSource(&updateFeed{gate: &u.gate, ready: u.ready, github: repo, base: base, client: feedClient()})
 	mygo.Use(updater.New(updater.Options{Language: "zh-Hans", Interval: 24 * time.Hour, ErrorDetail: updateError}))
@@ -94,6 +98,9 @@ func (u *nativeUpdater) Prepare(info settings.VersionInfo, p *prefs.Service) {
 func (u *nativeUpdater) Ready() { close(u.ready) }
 
 func updateError(err error) string {
+	if errors.Is(err, errDownloadPreference) {
+		return "无法保存自动安装偏好，请检查设置目录权限后重试。"
+	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "not signed") || strings.Contains(msg, "signature") {
 		log.Print("update verification failed")
@@ -125,10 +132,65 @@ func (u *nativeUpdater) CheckForUpdates() {
 }
 func (u *nativeUpdater) AutomaticChecks() bool      { return updater.AutomaticChecks() }
 func (u *nativeUpdater) SetAutomaticChecks(on bool) { updater.SetAutomaticChecks(on) }
-func (u *nativeUpdater) AutomaticDownloads() bool   { return updater.AutomaticDownloads() }
-func (u *nativeUpdater) SetAutomaticDownloads(on bool) error {
-	return u.gate.edit(func() error { updater.SetAutomaticDownloads(on); return nil })
+
+// Closing a native window cancels its context before the worker necessarily
+// commits the last checkbox response. Journal a later settings edit until the
+// next Manifest: the plugin serializes sessions, so that worker has then
+// returned, and the next one hasn't sampled the checkbox yet.
+type downloadSettings struct {
+	read   func() bool
+	write  func(bool)
+	stored func(bool) bool
 }
+
+func (u *nativeUpdater) AutomaticDownloads() bool {
+	if pending := u.prefs.Get().PendingDownloads; pending != nil {
+		return *pending
+	}
+	return u.downloads.read()
+}
+
+func (u *nativeUpdater) SetAutomaticDownloads(on bool) error {
+	return u.gate.edit(func() error {
+		if err := u.prefs.Update(func(p *prefs.Preferences) { p.PendingDownloads = &on }); err != nil {
+			return err
+		}
+		u.downloads.write(on)
+		return nil
+	})
+}
+
+// The MyGo setter has no error result. Keep the journal on a failed write
+// rather than letting a stale opt-in survive the next process restart.
+func downloadsStored(on bool) bool {
+	dir, err := mygo.App.Path(mygo.PathUserData)
+	if err != nil {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "updater.json"))
+	var st struct {
+		AutomaticDownloads bool `json:"automaticDownloads"`
+	}
+	return err == nil && json.Unmarshal(data, &st) == nil && st.AutomaticDownloads == on
+}
+
+var errDownloadPreference = errors.New("update preference not persisted")
+
+func (u *nativeUpdater) commitDownloads() error {
+	pending := u.prefs.Get().PendingDownloads
+	if pending == nil {
+		return nil
+	}
+	u.downloads.write(*pending)
+	if !u.downloads.stored(*pending) {
+		return errDownloadPreference
+	}
+	if err := u.prefs.Update(func(p *prefs.Preferences) { p.PendingDownloads = nil }); err != nil {
+		return errDownloadPreference
+	}
+	return nil
+}
+
 func (u *nativeUpdater) IncludePrereleases() bool { return mygo.Updater.Prereleases() }
 func (u *nativeUpdater) SetIncludePrereleases(on bool) error {
 	return u.gate.edit(func() error {
@@ -201,7 +263,7 @@ func (d *desktop) updateControls(e *editor) *settings.UpdateControls {
 				if errors.Is(err, errUpdateBusy) {
 					e.ctx.Toast("请先关闭更新窗口或等待后台更新完成，再修改此选项。")
 				} else if err != nil {
-					e.ctx.Toast("无法保存 Beta 通道偏好，已保留原设置。")
+					e.ctx.Toast("无法保存更新偏好，已保留原设置。")
 				}
 				c.Ready.Set(false)
 				refresh()
