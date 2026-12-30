@@ -39,6 +39,8 @@ func (d *desktop) startSystem() {
 		d.shortcutError = "快捷键未注册，请检查冲突并重新录制。"
 	}
 	if mygo.App.WasOpenedAtLogin() && p.CloseToTray && d.tray != nil && d.tray.Visible() {
+		// No visible window will prove this login launch. Recovery actions are now live.
+		mygo.Updater.ConfirmStart()
 		return
 	}
 	d.restore()

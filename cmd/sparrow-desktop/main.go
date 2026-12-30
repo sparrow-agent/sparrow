@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -11,7 +12,6 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow-agent/trust"
 	"github.com/sparrow-agent/sparrow/app/desktop"
-	settingsview "github.com/sparrow-agent/sparrow/app/views/settings"
 	"github.com/sparrow-agent/sparrow/core/prefs"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
@@ -20,30 +20,41 @@ import (
 )
 
 func main() {
-	if !mygo.App.RequestSingleInstanceLock() {
-		return
+	if !run() {
+		os.Exit(1)
 	}
+}
+
+func run() bool {
+	if !mygo.App.RequestSingleInstanceLock() {
+		return true
+	}
+	logs, closeLogs := desktop.StartLogging()
+	defer closeLogs()
+	log.Print("desktop start")
 	// 1. Merge user login shell PATH so bash tool can invoke git/go/node when launched from Finder.
 	envRes := shellenv.Apply(context.Background(), shellenv.ProbeOptions{})
 	if envRes.Warning != "" {
-		log.Printf("shellenv warning: %s", envRes.Warning)
+		log.Print("shell environment unavailable")
 	}
 
 	// 2. Initialize shared stores (~/.sparrow/ or $SPARROW_HOME).
 	sessionStore, err := session.DefaultStore()
 	if err != nil {
-		log.Fatal(err)
+		log.Print("sessions initialization failed")
+		return false
 	}
 	cfgPath := config.DefaultPath()
 	cfgStore := config.NewStore(cfgPath)
 	loaded, err := cfgStore.Load()
 	if err != nil {
-		log.Printf("config load warning: %v", err)
+		log.Print("config load failed")
 	}
 	credMgr := config.NewCredentialManager(config.DefaultCredentialsPath())
 	trustMgr, err := trust.NewManager(trust.DefaultPath())
 	if err != nil {
-		log.Fatal(err)
+		log.Print("trust initialization failed")
+		return false
 	}
 
 	settingsSvc, err := settings.NewService(settings.Options{
@@ -52,7 +63,8 @@ func main() {
 		TrustMgr:    trustMgr,
 	})
 	if err != nil {
-		log.Fatal(err)
+		log.Print("settings initialization failed")
+		return false
 	}
 	catalog := settingsSvc.Catalog()
 
@@ -65,7 +77,8 @@ func main() {
 		TrustManager: trustMgr,
 	})
 	if err != nil {
-		log.Fatal(err)
+		log.Print("runner initialization failed")
+		return false
 	}
 	unsubCatalog := settingsSvc.Subscribe(func(ev settings.ChangeEvent) {
 		mgr.UpdateCatalogAtRevision(ev.Snapshot.Catalog, ev.Snapshot.Revision)
@@ -79,7 +92,8 @@ func main() {
 	}
 	projSvc, err := projects.NewService(sessionStore, registryPath)
 	if err != nil {
-		log.Fatal(err)
+		log.Print("projects initialization failed")
+		return false
 	}
 
 	// 4. Restore desktop preferences before opening the first window.
@@ -87,12 +101,12 @@ func main() {
 	var message string
 	if warn != nil {
 		message = "无法读取桌面偏好，已使用默认值。更改外观将重新写入偏好文件。"
-		log.Print(message)
+		log.Print("preferences load failed")
 	}
 	stop := desktop.Start(desktop.Options{
 		Runner: mgr, Projects: projSvc, Config: loaded.Config, Catalog: catalog,
 		Settings: settingsSvc, Environment: envRes, Prefs: preferences, PrefsWarning: message,
-		Updater: desktop.UnavailableUpdater{Info: settingsview.VersionInfo{Version: mygo.App.Version()}},
+		Updater: desktop.NewUpdater(versionInfo(), preferences), Logs: logs,
 	})
 	defer stop()
 
@@ -102,9 +116,11 @@ func main() {
 	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := mgr.Close(closeCtx); err != nil {
-		log.Printf("runner close warning: %v", err)
+		log.Print("runner shutdown failed")
 	}
 	if runErr != nil {
-		log.Fatal(runErr)
+		log.Print("desktop run failed")
+		return false
 	}
+	return true
 }

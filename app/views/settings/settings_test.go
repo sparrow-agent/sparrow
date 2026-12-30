@@ -418,3 +418,34 @@ func TestFailedSaveRetainsEditor(t *testing.T) {
 		t.Fatal("failed save lost changes")
 	}
 }
+
+func TestUpdateControls(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		var checked, downloads, beta, automatic bool
+		tt := ui.NewTesterWith(func() {
+			st := &state.SettingsState{Saving: ui.NewSignal(false)}
+			renderAboutTab(st, Options{Version: VersionInfo{Version: "0.1.0-beta.1"}, Updates: &UpdateControls{
+				Enabled: true, Ready: ui.NewSignal(true), Checks: ui.NewSignal(false), Downloads: ui.NewSignal(false), Beta: ui.NewSignal(false), Status: ui.NewSignal("发现新版本 0.1.0-beta.2"),
+				Check: func() { checked = true }, SetChecks: func(v bool) { automatic = v }, SetDownloads: func(v bool) { downloads = v }, SetBeta: func(v bool) { beta = v },
+			}})
+		}, 800, 600, ui.TesterOptions{Dark: dark})
+		tt.Frame()
+		for _, name := range []string{"自动检查更新", "自动下载安装", "接收 Beta 版本", "检查更新…"} {
+			if err := tt.Click(name); err != nil {
+				t.Fatal(err, tt.Texts())
+			}
+			tt.Frame()
+		}
+		if !checked || !downloads || !beta || !automatic {
+			t.Fatal("missing setting change")
+		}
+		tt.SetDark(!dark)
+		for _, zoom := range []float32{1.25, 1.5} {
+			tt.SetZoom(zoom)
+			if !tt.HasText("发现新版本 0.1.0-beta.2") || !tt.HasText("检查更新…") {
+				t.Fatal(tt.Texts())
+			}
+		}
+		tt.Close()
+	}
+}

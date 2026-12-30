@@ -74,6 +74,9 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 	}
 	if drafts+running+approvals+compacting > 0 {
 		detail := fmt.Sprintf("将中断 %d 个运行任务、%d 个压缩任务，取消 %d 项待审批，并丢弃 %d 个窗口中的未发送文字和附件。", running, compacting, approvals, drafts)
+		if d.opts.Updater != nil && d.opts.Updater.Installed() {
+			detail += " 更新已安装，取消后仍会在下次启动生效。可通过“检查更新…”再次重新启动。"
+		}
 		if !d.confirm(nil, "退出 Sparrow？", detail, "中断并退出") {
 			ev.PreventDefault()
 			return

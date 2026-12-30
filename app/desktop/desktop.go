@@ -26,6 +26,7 @@ type Options struct {
 	Prefs        *prefs.Service
 	PrefsWarning string
 	Updater      UpdaterBridge
+	Logs         LogInfo
 }
 
 type desktop struct {
@@ -47,6 +48,7 @@ type desktop struct {
 func Start(opts Options) func() {
 	d := &desktop{opts: opts}
 	unsubscribe := d.bindPreferences()
+	offRecovery := watchRecovery(opts.Updater.Version().Version)
 	offStatus := d.observeStatuses()
 	off := mygo.App.OnBeforeQuit(d.beforeQuit)
 	mygo.App.WhenReady(d.start)
@@ -61,6 +63,7 @@ func Start(opts Options) func() {
 	willQuit := mygo.App.OnWillQuit(func(*mygo.QuitEvent) { d.stopSystem() })
 	return func() {
 		willQuit()
+		offRecovery()
 		offStatus()
 		notification()
 		closed()
@@ -164,7 +167,8 @@ func (d *desktop) openSettings(cwd, category string) {
 			shell.DiagnosticsDialog(e.diagnostics, d.opts.Environment)
 			e.controls = d.controls(e)
 			settings.View(e.st, settings.Options{
-				System:      e.controls,
+				System:  e.controls,
+				Updates: d.updateControls(e), LogDirectory: d.opts.Logs.Directory, LogWarning: d.opts.Logs.Warning,
 				Resident:    e.resident,
 				SetResident: func(value bool) { d.savePreference(e, func(p *prefs.Preferences) { p.CloseToTray = value }) },
 				OnReady:     func(nav settings.Navigation) { e.nav = nav },

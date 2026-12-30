@@ -1,16 +1,25 @@
 package desktop
 
 import (
+	"log"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
+	"github.com/egoist/mygo/ui"
+	"golang.org/x/mod/semver"
+
 	"github.com/sparrow-agent/sparrow/app/views/settings"
+	"github.com/sparrow-agent/sparrow/core/prefs"
 )
 
 // UpdaterBridge is owned by the application. Views receive only display data.
-// Stage 3B supplies the native plugin and its preferences.
+// Preference IO runs on workers. Only the probe result is read by menus.
 type UpdaterBridge interface {
 	Enabled() bool
+	Installed() bool
 	Version() settings.VersionInfo
 	MenuItem() *mygo.MenuItem
 	CheckForUpdates()
@@ -19,7 +28,7 @@ type UpdaterBridge interface {
 	AutomaticDownloads() bool
 	SetAutomaticDownloads(bool)
 	IncludePrereleases() bool
-	SetIncludePrereleases(bool)
+	SetIncludePrereleases(bool) error
 	LastCheck() time.Time
 	AvailableVersion() string
 	OnChange(func()) func()
@@ -32,13 +41,198 @@ func (u UnavailableUpdater) Version() settings.VersionInfo { return u.Info }
 func (UnavailableUpdater) MenuItem() *mygo.MenuItem {
 	return &mygo.MenuItem{Label: "检查更新…", Disabled: true, ToolTip: "此构建未启用更新服务"}
 }
-func (UnavailableUpdater) CheckForUpdates()           {}
-func (UnavailableUpdater) AutomaticChecks() bool      { return false }
-func (UnavailableUpdater) SetAutomaticChecks(bool)    {}
-func (UnavailableUpdater) AutomaticDownloads() bool   { return false }
-func (UnavailableUpdater) SetAutomaticDownloads(bool) {}
-func (UnavailableUpdater) IncludePrereleases() bool   { return false }
-func (UnavailableUpdater) SetIncludePrereleases(bool) {}
-func (UnavailableUpdater) LastCheck() time.Time       { return time.Time{} }
-func (UnavailableUpdater) AvailableVersion() string   { return "" }
-func (UnavailableUpdater) OnChange(func()) func()     { return func() {} }
+func (UnavailableUpdater) CheckForUpdates()                 {}
+func (UnavailableUpdater) AutomaticChecks() bool            { return false }
+func (UnavailableUpdater) SetAutomaticChecks(bool)          {}
+func (UnavailableUpdater) AutomaticDownloads() bool         { return false }
+func (UnavailableUpdater) SetAutomaticDownloads(bool)       {}
+func (UnavailableUpdater) IncludePrereleases() bool         { return false }
+func (UnavailableUpdater) SetIncludePrereleases(bool) error { return nil }
+func (UnavailableUpdater) LastCheck() time.Time             { return time.Time{} }
+func (UnavailableUpdater) AvailableVersion() string         { return "" }
+func (UnavailableUpdater) OnChange(func()) func()           { return func() {} }
+
+func (UnavailableUpdater) Installed() bool { return false }
+
+type nativeUpdater struct {
+	info      settings.VersionInfo
+	prefs     *prefs.Service
+	enabled   bool
+	installed atomic.Bool
+}
+
+func includeBeta(version string, override *bool) bool {
+	if override != nil {
+		return *override
+	}
+	return semver.Prerelease("v"+strings.TrimPrefix(version, "v")) != ""
+}
+
+// NewUpdater runs once before the event loop, including the writable-location probe.
+func NewUpdater(info settings.VersionInfo, p *prefs.Service) UpdaterBridge {
+	u := &nativeUpdater{info: info, prefs: p, enabled: mygo.Updater.Enabled()}
+	mygo.Updater.SetPrereleases(includeBeta(info.Version, p.Get().IncludePrereleases))
+	mygo.Use(updater.New(updater.Options{Language: "zh-Hans", Interval: 24 * time.Hour, ErrorDetail: updateError}))
+	updater.OnInstalled(func() { u.installed.Store(true); log.Print("update installed") })
+	return u
+}
+
+func updateError(err error) string {
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "not signed") || strings.Contains(msg, "signature") {
+		log.Print("update verification failed")
+		return "更新签名验证失败，已保留当前版本。请稍后重试。"
+	}
+	log.Print("update check failed")
+	if strings.Contains(msg, "checking for updates") && (strings.Contains(msg, "404 not found") || strings.Contains(msg, "no release is published")) {
+		if !mygo.Updater.Prereleases() {
+			return "暂无可用的稳定版更新清单。可在设置中接收 Beta 版本，或稍后重试。"
+		}
+		return "暂无可用的更新清单，请稍后重试。"
+	}
+	return "无法完成更新，请检查网络连接和安装目录权限后重试。"
+}
+func (u *nativeUpdater) Enabled() bool                 { return u.enabled }
+func (u *nativeUpdater) Version() settings.VersionInfo { return u.info }
+func (u *nativeUpdater) MenuItem() *mygo.MenuItem {
+	item := updater.MenuItem()
+	item.Disabled = !u.enabled
+	if !u.enabled {
+		item.ToolTip = "更新不可用，请将打包应用复制到可写的应用目录"
+	}
+	return item
+}
+func (u *nativeUpdater) CheckForUpdates() {
+	if u.enabled {
+		updater.CheckForUpdates()
+	}
+}
+func (u *nativeUpdater) AutomaticChecks() bool         { return updater.AutomaticChecks() }
+func (u *nativeUpdater) SetAutomaticChecks(on bool)    { updater.SetAutomaticChecks(on) }
+func (u *nativeUpdater) AutomaticDownloads() bool      { return updater.AutomaticDownloads() }
+func (u *nativeUpdater) SetAutomaticDownloads(on bool) { updater.SetAutomaticDownloads(on) }
+func (u *nativeUpdater) IncludePrereleases() bool      { return mygo.Updater.Prereleases() }
+func (u *nativeUpdater) SetIncludePrereleases(on bool) error {
+	if err := u.prefs.Update(func(p *prefs.Preferences) { p.IncludePrereleases = &on }); err != nil {
+		return err
+	}
+	mygo.Updater.SetPrereleases(on)
+	return nil
+}
+func (u *nativeUpdater) LastCheck() time.Time     { return updater.LastCheck() }
+func (u *nativeUpdater) AvailableVersion() string { return updater.AvailableVersion() }
+func (u *nativeUpdater) Installed() bool          { return u.installed.Load() }
+func (u *nativeUpdater) OnChange(fn func()) func() {
+	off := updater.OnChange(fn)
+	installed := updater.OnInstalled(fn)
+	return func() { off(); installed() }
+}
+
+func (d *desktop) updateControls(e *editor) *settings.UpdateControls {
+	u := d.opts.Updater
+	c := &settings.UpdateControls{
+		Enabled: u.Enabled(), Check: u.CheckForUpdates, Ready: ui.NewSignal(false),
+		Checks: ui.NewSignal(false), Downloads: ui.NewSignal(false),
+		Beta: ui.NewSignal(false), Status: ui.NewSignal(""),
+	}
+	if !c.Enabled {
+		return c
+	}
+
+	// A preference write or a newer notification invalidates older reads.
+	var generation int
+	refresh := func() {
+		generation++
+		id := generation
+		go func() {
+			checks, downloads, beta := u.AutomaticChecks(), u.AutomaticDownloads(), u.IncludePrereleases()
+			label := "尚未成功检查更新"
+			if t := u.LastCheck(); !t.IsZero() {
+				label = "上次成功检查 " + t.Local().Format("2006-01-02 15:04")
+			}
+			if v := u.AvailableVersion(); v != "" {
+				if u.Installed() {
+					label += "　已安装 " + v + "，下次启动生效。选择“检查更新…”可重新启动。"
+				} else {
+					label += "　发现新版本 " + v
+				}
+			}
+			e.post(func() {
+				if id != generation {
+					return
+				}
+				c.Checks.Set(checks)
+				c.Downloads.Set(downloads)
+				c.Beta.Set(beta)
+				c.Status.Set(label)
+				c.Ready.Set(true)
+			})
+		}()
+	}
+	ui.OnCleanup(u.OnChange(func() { e.post(refresh) }))
+	e.ctx.Post(refresh)
+	save := func(write func() error) {
+		generation++
+		e.st.Saving.Set(true)
+		go func() {
+			err := write()
+			e.post(func() {
+				e.st.Saving.Set(false)
+				if err != nil {
+					e.ctx.Toast("无法保存 Beta 通道偏好，已保留原设置。")
+				}
+				c.Ready.Set(false)
+				refresh()
+			})
+		}()
+	}
+	c.SetChecks = func(on bool) { save(func() error { u.SetAutomaticChecks(on); return nil }) }
+	c.SetDownloads = func(on bool) { save(func() error { u.SetAutomaticDownloads(on); return nil }) }
+	c.SetBeta = func(on bool) { save(func() error { return u.SetIncludePrereleases(on) }) }
+	return c
+}
+
+// RolledBack consumes a persistent marker. Wait for a visible window so even
+// quitting directly from the tray cannot discard an unseen notice.
+func watchRecovery(current string) func() {
+	var read bool
+	var failed string
+	var parent *mygo.Window
+	show := func() {
+		if failed == "" || parent == nil || parent.IsDestroyed() || !parent.IsVisible() {
+			return
+		}
+		version := failed
+		failed = ""
+		_, err := mygo.Dialog.Message(mygo.MessageOptions{
+			Parent: parent, Message: "已恢复 Sparrow " + current,
+			Detail:  "版本 " + version + " 首次启动失败，已恢复到之前可用的版本。",
+			Buttons: []string{"知道了"},
+		})
+		if err != nil {
+			failed = version
+		}
+	}
+	return mygo.App.OnWindowCreated(func(w *mygo.Window) {
+		w.OnClosed(func() {
+			if parent == w {
+				parent = nil
+			}
+		})
+		w.OnShow(func() {
+			parent = w
+			if read {
+				mygo.App.WhenReady(show)
+				return
+			}
+			read = true
+			go func() {
+				v := mygo.Updater.RolledBack()
+				if v != "" {
+					log.Print("update rolled back")
+					mygo.App.WhenReady(func() { failed = v; show() })
+				}
+			}()
+		})
+	})
+}

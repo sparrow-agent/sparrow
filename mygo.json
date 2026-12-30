@@ -2,11 +2,17 @@
   "name": "Sparrow",
   "slug": "sparrow",
   "identifier": "dev.sparrow-agent.sparrow",
-  "version": "0.0.1-stage0",
+  "version": "0.1.0-beta.1",
   "main": "./cmd/sparrow-desktop",
   "out": "dist",
   "macos": {
     "minimumSystemVersion": "13.0",
-    "formats": ["dmg"]
+    "formats": [
+      "dmg"
+    ]
+  },
+  "updates": {
+    "github": "sparrow-agent/sparrow",
+    "publicKey": "1sZZXxS50nQt3tzN/ZjVRNHNxY8jHst0m9A2Zb8f+rE="
   }
 }
