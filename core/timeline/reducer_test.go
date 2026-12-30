@@ -35,7 +35,7 @@ func TestReducerAll17EventsAndMultiTurn(t *testing.T) {
 
 	// 2. ThinkingDeltaEvent
 	p1 := r.Apply(agent.ThinkingDeltaEvent{TurnID: "turn-1", MessageID: "msg-1", Text: "Checking "})
-	if len(p1) != 1 || p1[0].Op != OpAppend || p1[0].Item.ID != "thinking:turn-1:msg-1" || !p1[0].Item.Thinking.Streaming {
+	if len(p1) != 1 || p1[0].Op != OpAppend || p1[0].Item.ID != "thinking:run-1:turn-1:msg-1" || !p1[0].Item.Thinking.Streaming {
 		t.Fatalf("unexpected thinking append: %+v", p1)
 	}
 	p2 := r.Apply(agent.ThinkingDeltaEvent{TurnID: "turn-1", MessageID: "msg-1", Text: "files"})
@@ -51,7 +51,7 @@ func TestReducerAll17EventsAndMultiTurn(t *testing.T) {
 	if p3[0].Op != OpUpdate || p3[0].Item.Kind != ItemThinking || p3[0].Item.Thinking.Streaming {
 		t.Fatalf("expected thinking closed: %+v", p3[0])
 	}
-	if p3[1].Op != OpAppend || p3[1].Item.ID != "assistant:turn-1:msg-1" || !p3[1].Item.Assistant.Streaming {
+	if p3[1].Op != OpAppend || p3[1].Item.ID != "assistant:run-1:turn-1:msg-1" || !p3[1].Item.Assistant.Streaming {
 		t.Fatalf("expected assistant append: %+v", p3[1])
 	}
 	r.Apply(agent.MessageDeltaEvent{TurnID: "turn-1", MessageID: "msg-1", Text: "partial dup again"})
@@ -247,11 +247,56 @@ func TestReducerAll17EventsAndMultiTurn(t *testing.T) {
 	}
 }
 
+func TestReducerRepeatedMessageIDsAcrossRuns(t *testing.T) {
+	r := NewReducer(fixedClock(time.Unix(0, 0)))
+	for _, prompt := range []string{"first", "second"} {
+		r.AppendUserMessage(prompt, nil, "")
+		r.Apply(agent.AgentStartEvent{SessionID: "s1"})
+		r.Apply(agent.ThinkingDeltaEvent{TurnID: "turn-1", MessageID: "msg-1", Text: "plan " + prompt})
+		r.Apply(agent.MessageDeltaEvent{TurnID: "turn-1", MessageID: "msg-1", Text: "partial"})
+		r.Apply(agent.MessageEndEvent{TurnID: "turn-1", MessageID: "msg-1", Text: "answer " + prompt})
+		r.Apply(agent.UsageEvent{
+			TurnID: "turn-1", MessageID: "msg-1", Provider: "provider-" + prompt, Model: "model-" + prompt,
+			Usage: agent.Usage{OutputTokens: 3},
+		})
+		r.Apply(agent.AgentSettledEvent{Reason: "completed"})
+	}
+
+	snap := r.Snapshot()
+	if len(snap.Items) != 6 || snap.Usage.TotalOutputTokens != 6 {
+		t.Fatalf("expected two complete runs, got %+v", snap)
+	}
+	for i, prompt := range []string{"first", "second"} {
+		user, thought, reply := snap.Items[3*i], snap.Items[3*i+1], snap.Items[3*i+2]
+		if user.User == nil || user.User.Text != prompt || thought.Thinking == nil ||
+			thought.Thinking.Text != "plan "+prompt || thought.Thinking.Streaming {
+			t.Fatalf("unexpected user or thinking for %q: %+v, %+v", prompt, user.User, thought.Thinking)
+		}
+		want := AssistantItem{Text: "answer " + prompt, Provider: "provider-" + prompt, Model: "model-" + prompt}
+		if reply.Assistant == nil || *reply.Assistant != want {
+			t.Fatalf("reply for %q = %+v, want %+v", prompt, reply.Assistant, want)
+		}
+	}
+	if snap.Items[1].ID == snap.Items[4].ID || snap.Items[2].ID == snap.Items[5].ID {
+		t.Fatal("different runs reused live row IDs")
+	}
+}
+
 func TestReducerToolOnlyMessageEndSkipsBlankBubble(t *testing.T) {
 	r := NewReducer(fixedClock(time.Unix(0, 0)))
+	r.Apply(agent.AgentStartEvent{SessionID: "s1"})
+	r.Apply(agent.MessageEndEvent{TurnID: "turn-1", MessageID: "msg-1", Text: "keep me"})
+	r.Apply(agent.AgentSettledEvent{Reason: "completed"})
+
+	r.Apply(agent.AgentStartEvent{SessionID: "s1"})
 	patches := r.Apply(agent.MessageEndEvent{TurnID: "turn-1", MessageID: "msg-1", Text: ""})
 	if len(patches) != 0 {
 		t.Fatalf("expected no blank assistant bubble, got %+v", patches)
+	}
+	r.Apply(agent.UsageEvent{TurnID: "turn-1", MessageID: "msg-1", Model: "tool-model"})
+	items := r.Snapshot().Items
+	if len(items) != 1 || items[0].Assistant == nil || items[0].Assistant.Text != "keep me" || items[0].Assistant.Model != "" {
+		t.Fatalf("tool-only run changed previous reply: %+v", items)
 	}
 }
 

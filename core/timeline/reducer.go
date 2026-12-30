@@ -24,6 +24,7 @@ type Reducer struct {
 
 	lastProvider             string
 	seq                      uint64
+	runSeq                   uint64
 	activeThinkingFallbackID string
 	activeAssistFallbackID   string
 	activeCompactionNoticeID string
@@ -332,6 +333,9 @@ func (r *Reducer) Apply(ev agent.Event) []Patch {
 }
 
 func (r *Reducer) applyAgentStart() []Patch {
+	// The SDK restarts TurnID and MessageID for each run, while idIndex
+	// retains earlier runs and their persisted entry bindings.
+	r.runSeq++
 	r.activeThinkingFallbackID = ""
 	r.activeAssistFallbackID = ""
 	r.activeCompactionNoticeID = ""
@@ -720,20 +724,18 @@ func (r *Reducer) applyUsage(ev agent.UsageEvent) []Patch {
 		"",
 	)
 
-	if ev.Source == "" {
-		id := fmt.Sprintf("assistant:%s:%s", ev.TurnID, ev.MessageID)
-		if ev.TurnID != "" || ev.MessageID != "" {
-			if idx, ok := r.idIndex[id]; ok {
-				item := &r.items[idx]
-				if item.Assistant != nil {
-					if ev.Provider != "" {
-						item.Assistant.Provider = ev.Provider
-					}
-					if ev.Model != "" {
-						item.Assistant.Model = ev.Model
-					}
-					return []Patch{r.updatePatch(item)}
+	if ev.Source == "" && (ev.TurnID != "" || ev.MessageID != "") {
+		id := r.assistantID(ev.TurnID, ev.MessageID, false)
+		if idx, ok := r.idIndex[id]; ok {
+			item := &r.items[idx]
+			if item.Assistant != nil {
+				if ev.Provider != "" {
+					item.Assistant.Provider = ev.Provider
 				}
+				if ev.Model != "" {
+					item.Assistant.Model = ev.Model
+				}
+				return []Patch{r.updatePatch(item)}
 			}
 		}
 	}
@@ -916,7 +918,7 @@ func (r *Reducer) closeThinkingFor(turnID, messageID string, now time.Time) (Pat
 
 func (r *Reducer) thinkingID(turnID, messageID string, createFallback bool) string {
 	if turnID != "" || messageID != "" {
-		return fmt.Sprintf("thinking:%s:%s", turnID, messageID)
+		return fmt.Sprintf("thinking:run-%d:%s:%s", r.runSeq, turnID, messageID)
 	}
 	if r.activeThinkingFallbackID == "" && createFallback {
 		r.activeThinkingFallbackID = r.nextID("thinking")
@@ -926,7 +928,7 @@ func (r *Reducer) thinkingID(turnID, messageID string, createFallback bool) stri
 
 func (r *Reducer) assistantID(turnID, messageID string, createFallback bool) string {
 	if turnID != "" || messageID != "" {
-		return fmt.Sprintf("assistant:%s:%s", turnID, messageID)
+		return fmt.Sprintf("assistant:run-%d:%s:%s", r.runSeq, turnID, messageID)
 	}
 	if r.activeAssistFallbackID == "" && createFallback {
 		r.activeAssistFallbackID = r.nextID("assistant")

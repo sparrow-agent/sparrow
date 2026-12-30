@@ -122,6 +122,10 @@ base_url = %q
 		t.Fatalf("Send 2: %v", err)
 	}
 	waitIdle(mgr, snap.SessionID, 2)
+	live, err := mgr.Snapshot(snap.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// 3. Close and Resume with a fresh SessionManager.
 	if err := mgr.Close(ctx); err != nil {
@@ -137,9 +141,12 @@ base_url = %q
 	}
 	defer func() { _ = mgr2.Close(ctx) }()
 
-	if _, err := mgr2.OpenSession(ctx, snap.SessionID, OpenOptions{}); err != nil {
+	reopened, err := mgr2.OpenSession(ctx, snap.SessionID, OpenOptions{})
+	if err != nil {
 		t.Fatalf("OpenSession (resume): %v", err)
 	}
+	assertResumedPromptPairs(t, live, reopened)
+
 	if err := mgr2.Send(ctx, snap.SessionID, SendRequest{Text: "turn 3"}); err != nil {
 		t.Fatalf("Send 3: %v", err)
 	}
@@ -154,6 +161,33 @@ base_url = %q
 	for i, p := range gotPaths {
 		if p != "POST /v1/responses" {
 			t.Fatalf("request %d = %q, want POST /v1/responses (all=%v)", i, p, gotPaths)
+		}
+	}
+}
+
+// Both SDK runs start at turn-1/msg-1 and return the same text. Each live
+// reply must still target its own persisted entry after resume.
+func assertResumedPromptPairs(t *testing.T, live, reopened *SessionSnapshot) {
+	t.Helper()
+	rows, replay := live.Timeline.Items, reopened.Timeline.Items
+	if len(rows) != 4 || len(replay) != 4 {
+		t.Fatalf("expected two prompt/reply pairs, got %d live and %d replayed rows", len(rows), len(replay))
+	}
+	for i, row := range rows {
+		want := replay[i]
+		if row.Kind != want.Kind || row.EntryID == "" || row.EntryID != want.EntryID || row.ParentEntryID != want.ParentEntryID {
+			t.Fatalf("row %d binding differs: live=%+v replay=%+v", i, row, want)
+		}
+	}
+	if rows[1].EntryID == rows[3].EntryID {
+		t.Fatal("identical replies share a persisted entry")
+	}
+	for i, prompt := range []string{"turn 1", "turn 2"} {
+		for _, snap := range []*SessionSnapshot{live, reopened} {
+			user, reply := snap.Timeline.Items[2*i].User, snap.Timeline.Items[2*i+1].Assistant
+			if user == nil || user.Text != prompt || reply == nil || reply.Text != "ok" {
+				t.Fatalf("expected %q followed by ok, got %+v and %+v", prompt, user, reply)
+			}
 		}
 	}
 }
