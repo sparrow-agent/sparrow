@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -20,18 +21,52 @@ import (
 )
 
 func main() {
-	if !run() {
+	if !mygo.App.RequestSingleInstanceLock() {
+		return
+	}
+	logs, drain := desktop.StartLogging()
+	closeLogs := sync.OnceFunc(drain)
+	log.Print("desktop start")
+	updates := desktop.RegisterUpdater()
+	var stop func()
+	// App.Run marks an unconfirmed update before WhenReady. No service
+	// failure may take the normal quit path, which would confirm the update.
+	guard := mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		if !e.SessionEnding {
+			e.PreventDefault()
+		}
+	})
+	mygo.App.WhenReady(func() {
+		go func() {
+			opts, shutdown := initialize()
+			if shutdown == nil {
+				closeLogs()
+				os.Exit(1)
+			}
+			updates.Prepare(versionInfo(), opts.Prefs)
+			opts.Logs, opts.Updater = logs, updates
+			mygo.App.WhenReady(func() {
+				off := desktop.Start(opts)
+				stop = func() { off(); shutdown() }
+				guard()
+				mygo.App.WhenReady(updates.Ready)
+			})
+		}()
+	})
+	err := mygo.App.Run()
+	if stop != nil {
+		stop()
+	}
+	if err != nil {
+		log.Print("desktop run failed")
+	}
+	closeLogs()
+	if err != nil {
 		os.Exit(1)
 	}
 }
 
-func run() bool {
-	if !mygo.App.RequestSingleInstanceLock() {
-		return true
-	}
-	logs, closeLogs := desktop.StartLogging()
-	defer closeLogs()
-	log.Print("desktop start")
+func initialize() (desktop.Options, func()) {
 	// 1. Merge user login shell PATH so bash tool can invoke git/go/node when launched from Finder.
 	envRes := shellenv.Apply(context.Background(), shellenv.ProbeOptions{})
 	if envRes.Warning != "" {
@@ -42,7 +77,7 @@ func run() bool {
 	sessionStore, err := session.DefaultStore()
 	if err != nil {
 		log.Print("sessions initialization failed")
-		return false
+		return desktop.Options{}, nil
 	}
 	cfgPath := config.DefaultPath()
 	cfgStore := config.NewStore(cfgPath)
@@ -54,7 +89,7 @@ func run() bool {
 	trustMgr, err := trust.NewManager(trust.DefaultPath())
 	if err != nil {
 		log.Print("trust initialization failed")
-		return false
+		return desktop.Options{}, nil
 	}
 
 	settingsSvc, err := settings.NewService(settings.Options{
@@ -64,7 +99,7 @@ func run() bool {
 	})
 	if err != nil {
 		log.Print("settings initialization failed")
-		return false
+		return desktop.Options{}, nil
 	}
 	catalog := settingsSvc.Catalog()
 
@@ -78,12 +113,11 @@ func run() bool {
 	})
 	if err != nil {
 		log.Print("runner initialization failed")
-		return false
+		return desktop.Options{}, nil
 	}
 	unsubCatalog := settingsSvc.Subscribe(func(ev settings.ChangeEvent) {
 		mgr.UpdateCatalogAtRevision(ev.Snapshot.Catalog, ev.Snapshot.Revision)
 	})
-	defer unsubCatalog()
 
 	registryPath, prefsPath := "", ""
 	if cfgPath != "" {
@@ -93,7 +127,7 @@ func run() bool {
 	projSvc, err := projects.NewService(sessionStore, registryPath)
 	if err != nil {
 		log.Print("projects initialization failed")
-		return false
+		return desktop.Options{}, nil
 	}
 
 	// 4. Restore desktop preferences before opening the first window.
@@ -103,24 +137,16 @@ func run() bool {
 		message = "无法读取桌面偏好，已使用默认值。更改外观将重新写入偏好文件。"
 		log.Print("preferences load failed")
 	}
-	stop := desktop.Start(desktop.Options{
+	return desktop.Options{
 		Runner: mgr, Projects: projSvc, Config: loaded.Config, Catalog: catalog,
 		Settings: settingsSvc, Environment: envRes, Prefs: preferences, PrefsWarning: message,
-		Updater: desktop.NewUpdater(versionInfo(), preferences), Logs: logs,
-	})
-	defer stop()
-
-	runErr := mygo.App.Run()
-
-	// 5. Graceful shutdown: abort active runs and pending approvals.
-	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := mgr.Close(closeCtx); err != nil {
-		log.Print("runner shutdown failed")
+	}, func() {
+		defer unsubCatalog()
+		// 5. Graceful shutdown: abort active runs and pending approvals.
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := mgr.Close(closeCtx); err != nil {
+			log.Print("runner shutdown failed")
+		}
 	}
-	if runErr != nil {
-		log.Print("desktop run failed")
-		return false
-	}
-	return true
 }

@@ -1,7 +1,10 @@
 package desktop
 
 import (
+	"errors"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -11,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"golang.org/x/mod/semver"
 
+	"github.com/sparrow-agent/sparrow"
 	"github.com/sparrow-agent/sparrow/app/views/settings"
 	"github.com/sparrow-agent/sparrow/core/prefs"
 )
@@ -26,7 +30,7 @@ type UpdaterBridge interface {
 	AutomaticChecks() bool
 	SetAutomaticChecks(bool)
 	AutomaticDownloads() bool
-	SetAutomaticDownloads(bool)
+	SetAutomaticDownloads(bool) error
 	IncludePrereleases() bool
 	SetIncludePrereleases(bool) error
 	LastCheck() time.Time
@@ -45,7 +49,7 @@ func (UnavailableUpdater) CheckForUpdates()                 {}
 func (UnavailableUpdater) AutomaticChecks() bool            { return false }
 func (UnavailableUpdater) SetAutomaticChecks(bool)          {}
 func (UnavailableUpdater) AutomaticDownloads() bool         { return false }
-func (UnavailableUpdater) SetAutomaticDownloads(bool)       {}
+func (UnavailableUpdater) SetAutomaticDownloads(bool) error { return nil }
 func (UnavailableUpdater) IncludePrereleases() bool         { return false }
 func (UnavailableUpdater) SetIncludePrereleases(bool) error { return nil }
 func (UnavailableUpdater) LastCheck() time.Time             { return time.Time{} }
@@ -59,6 +63,8 @@ type nativeUpdater struct {
 	prefs     *prefs.Service
 	enabled   bool
 	installed atomic.Bool
+	gate      updateGate
+	ready     chan struct{}
 }
 
 func includeBeta(version string, override *bool) bool {
@@ -68,14 +74,24 @@ func includeBeta(version string, override *bool) bool {
 	return semver.Prerelease("v"+strings.TrimPrefix(version, "v")) != ""
 }
 
-// NewUpdater runs once before the event loop, including the writable-location probe.
-func NewUpdater(info settings.VersionInfo, p *prefs.Service) UpdaterBridge {
-	u := &nativeUpdater{info: info, prefs: p, enabled: mygo.Updater.Enabled()}
-	mygo.Updater.SetPrereleases(includeBeta(info.Version, p.Get().IncludePrereleases))
+// RegisterUpdater installs the plugin before Run. The feed waits for
+// successful initialization and restoration of the user's channel.
+func RegisterUpdater() *nativeUpdater {
+	u := &nativeUpdater{ready: make(chan struct{})}
+	repo, base := sparrow.UpdateLocation()
+	mygo.Updater.SetSource(&updateFeed{gate: &u.gate, ready: u.ready, github: repo, base: base, client: feedClient()})
 	mygo.Use(updater.New(updater.Options{Language: "zh-Hans", Interval: 24 * time.Hour, ErrorDetail: updateError}))
 	updater.OnInstalled(func() { u.installed.Store(true); log.Print("update installed") })
 	return u
 }
+
+// Prepare performs the writable-location probe on the initialization worker.
+func (u *nativeUpdater) Prepare(info settings.VersionInfo, p *prefs.Service) {
+	u.info, u.prefs, u.enabled = info, p, mygo.Updater.Enabled()
+	mygo.Updater.SetPrereleases(includeBeta(info.Version, p.Get().IncludePrereleases))
+}
+
+func (u *nativeUpdater) Ready() { close(u.ready) }
 
 func updateError(err error) string {
 	msg := strings.ToLower(err.Error())
@@ -107,17 +123,21 @@ func (u *nativeUpdater) CheckForUpdates() {
 		updater.CheckForUpdates()
 	}
 }
-func (u *nativeUpdater) AutomaticChecks() bool         { return updater.AutomaticChecks() }
-func (u *nativeUpdater) SetAutomaticChecks(on bool)    { updater.SetAutomaticChecks(on) }
-func (u *nativeUpdater) AutomaticDownloads() bool      { return updater.AutomaticDownloads() }
-func (u *nativeUpdater) SetAutomaticDownloads(on bool) { updater.SetAutomaticDownloads(on) }
-func (u *nativeUpdater) IncludePrereleases() bool      { return mygo.Updater.Prereleases() }
+func (u *nativeUpdater) AutomaticChecks() bool      { return updater.AutomaticChecks() }
+func (u *nativeUpdater) SetAutomaticChecks(on bool) { updater.SetAutomaticChecks(on) }
+func (u *nativeUpdater) AutomaticDownloads() bool   { return updater.AutomaticDownloads() }
+func (u *nativeUpdater) SetAutomaticDownloads(on bool) error {
+	return u.gate.edit(func() error { updater.SetAutomaticDownloads(on); return nil })
+}
+func (u *nativeUpdater) IncludePrereleases() bool { return mygo.Updater.Prereleases() }
 func (u *nativeUpdater) SetIncludePrereleases(on bool) error {
-	if err := u.prefs.Update(func(p *prefs.Preferences) { p.IncludePrereleases = &on }); err != nil {
-		return err
-	}
-	mygo.Updater.SetPrereleases(on)
-	return nil
+	return u.gate.edit(func() error {
+		if err := u.prefs.Update(func(p *prefs.Preferences) { p.IncludePrereleases = &on }); err != nil {
+			return err
+		}
+		mygo.Updater.SetPrereleases(on)
+		return nil
+	})
 }
 func (u *nativeUpdater) LastCheck() time.Time     { return updater.LastCheck() }
 func (u *nativeUpdater) AvailableVersion() string { return updater.AvailableVersion() }
@@ -150,7 +170,7 @@ func (d *desktop) updateControls(e *editor) *settings.UpdateControls {
 			if t := u.LastCheck(); !t.IsZero() {
 				label = "上次成功检查 " + t.Local().Format("2006-01-02 15:04")
 			}
-			if v := u.AvailableVersion(); v != "" {
+			if v := u.AvailableVersion(); v != "" && (u.Installed() || beta || !includeBeta(v, nil)) {
 				if u.Installed() {
 					label += "　已安装 " + v + "，下次启动生效。选择“检查更新…”可重新启动。"
 				} else {
@@ -178,7 +198,9 @@ func (d *desktop) updateControls(e *editor) *settings.UpdateControls {
 			err := write()
 			e.post(func() {
 				e.st.Saving.Set(false)
-				if err != nil {
+				if errors.Is(err, errUpdateBusy) {
+					e.ctx.Toast("请先关闭更新窗口或等待后台更新完成，再修改此选项。")
+				} else if err != nil {
 					e.ctx.Toast("无法保存 Beta 通道偏好，已保留原设置。")
 				}
 				c.Ready.Set(false)
@@ -187,7 +209,7 @@ func (d *desktop) updateControls(e *editor) *settings.UpdateControls {
 		}()
 	}
 	c.SetChecks = func(on bool) { save(func() error { u.SetAutomaticChecks(on); return nil }) }
-	c.SetDownloads = func(on bool) { save(func() error { u.SetAutomaticDownloads(on); return nil }) }
+	c.SetDownloads = func(on bool) { save(func() error { return u.SetAutomaticDownloads(on) }) }
 	c.SetBeta = func(on bool) { save(func() error { return u.SetIncludePrereleases(on) }) }
 	return c
 }
@@ -211,6 +233,8 @@ func watchRecovery(current string) func() {
 		})
 		if err != nil {
 			failed = version
+		} else {
+			go mygo.Updater.RolledBack()
 		}
 	}
 	return mygo.App.OnWindowCreated(func(w *mygo.Window) {
@@ -227,7 +251,11 @@ func watchRecovery(current string) func() {
 			}
 			read = true
 			go func() {
-				v := mygo.Updater.RolledBack()
+				dir, err := mygo.App.Path(mygo.PathUserData)
+				if err != nil {
+					return
+				}
+				v := pendingRecovery(dir)
 				if v != "" {
 					log.Print("update rolled back")
 					mygo.App.WhenReady(func() { failed = v; show() })
@@ -235,4 +263,18 @@ func watchRecovery(current string) func() {
 			}()
 		})
 	})
+}
+
+// beta.16 updater_rollback.go has only a consuming API. Peek at its marker
+// read-only and let RolledBack acknowledge it after the user saw the dialog.
+func pendingRecovery(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, "mygo-rolled-back"))
+	if err != nil {
+		return ""
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) != 1 {
+		return ""
+	}
+	return fields[0]
 }
