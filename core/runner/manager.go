@@ -112,6 +112,11 @@ type managedSession struct {
 	runDone       chan struct{}
 	reducer       *timeline.Reducer
 
+	// Protected by mu. Drain pending SDK queue calls before ending the run.
+	finishing      bool
+	enqueuing      int
+	enqueueDrained chan struct{}
+
 	// Ordered per-session event queue ensuring Patch/Status/Global events are
 	// delivered strictly in the order produced under ms.mu.
 	epoch       uint64
@@ -762,6 +767,22 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 
 func (ms *managedSession) finishRun(runErr error) {
 	ms.mu.Lock()
+	// Close admission before settling. A reserved SDK enqueue may re-enter
+	// handleAgentEvent, so wait without either manager or session lock. The
+	// run stays busy through row insertion and the final entry-ID sync.
+	ms.finishing = true
+	if ms.enqueuing > 0 {
+		drained := make(chan struct{})
+		ms.enqueueDrained = drained
+		ms.mu.Unlock()
+		select {
+		case <-drained:
+		case <-ms.mgr.baseCtx.Done():
+			// A queue event subscriber can call Close synchronously.
+			return
+		}
+		ms.mu.Lock()
+	}
 	var fallbackDispatch bool
 	if !ms.settledSeen {
 		reason := "completed"
@@ -884,7 +905,7 @@ func (m *SessionManager) enqueue(ctx context.Context, sessionID string, req Send
 		ms.mu.Unlock()
 		return agent.ErrSessionBusy
 	}
-	if ms.state == StateIdle || !ms.runInFlight {
+	if ms.state == StateIdle || !ms.runInFlight || ms.finishing || ms.settledSeen {
 		ms.mu.Unlock()
 		return agent.ErrSessionIdle
 	}
@@ -900,10 +921,11 @@ func (m *SessionManager) enqueue(ctx context.Context, sessionID string, req Send
 
 	// Resolving a reference can outlast the run that accepted this input.
 	ms.mu.Lock()
-	if ms.closed || !ms.runInFlight || ms.runID != runID {
+	if ms.closed || ms.state == StateIdle || !ms.runInFlight || ms.finishing || ms.settledSeen || ms.runID != runID {
 		ms.mu.Unlock()
 		return agent.ErrSessionIdle
 	}
+	ms.enqueuing++
 	sess := ms.sess
 	ms.mu.Unlock()
 	if isSteer {
@@ -911,15 +933,24 @@ func (m *SessionManager) enqueue(ctx context.Context, sessionID string, req Send
 	} else {
 		err = sess.FollowUpContent(ctx, parts)
 	}
-	if err != nil {
-		return err
-	}
 
+	ms.mu.Lock()
+	ms.enqueuing--
+	if ms.enqueuing == 0 && ms.enqueueDrained != nil {
+		close(ms.enqueueDrained)
+		ms.enqueueDrained = nil
+	}
+	if err != nil || ms.closed {
+		ms.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		return agent.ErrSessionClosed
+	}
 	kind := "follow_up"
 	if isSteer {
 		kind = "steer"
 	}
-	ms.mu.Lock()
 	ms.lastActiveAt = m.clock()
 	patch := ms.reducer.AppendUserMessage(req.Text, imgRefs, kind)
 	shouldDispatch := ms.enqueueLocked([]SessionEvent{{SessionID: sessionID, Kind: SessionEventPatch, Patch: &patch}}, nil)
@@ -2309,6 +2340,7 @@ const (
 )
 
 func (ms *managedSession) beginResultLocked() {
+	ms.finishing = false
 	ms.settledSeen = false
 	ms.aborted = false
 	ms.failed = false

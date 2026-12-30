@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,16 +113,119 @@ func TestComposerResolvesBeforeSendingQueuingAndEditing(t *testing.T) {
 	if err := m.EditFromEntry(ctx, sid, target, SendRequest{Text: "@missing"}, false); err == nil {
 		t.Fatal("invalid edit accepted")
 	}
-	if err := m.EditFromEntry(ctx, sid, target, SendRequest{Text: text + " edited"}, false); err != nil {
+	if err := m.EditFromEntry(ctx, sid, target, SendRequest{Text: "edited " + text}, false); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case got := <-received:
-		if got != text+" edited" {
+		if got != "edited "+text {
 			t.Fatalf("re-expanded edit %q", got)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
 	waitIdle(t, m, sid)
+}
+
+// Pause at the SDK boundary, after resolving and reserving an enqueue.
+type pausedQueue struct {
+	*fakeSession
+	entered, release chan struct{}
+}
+
+func (f *pausedQueue) SteerContent(ctx context.Context, _ []agent.ContentPart) error {
+	close(f.entered)
+	select {
+	case <-f.release:
+		return agent.ErrSessionIdle
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (f *pausedQueue) FollowUpContent(ctx context.Context, p []agent.ContentPart) error {
+	return f.SteerContent(ctx, p)
+}
+
+func TestEnqueueCannotCrossRunBoundary(t *testing.T) {
+	for _, kind := range []string{"steer", "follow-up"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			stopA := make(chan struct{})
+			m := newTestManager(t, session.NewMemoryStore(), trust.NewMemoryManager(), time.Now, nil)
+			newHandle := m.newHandleFunc
+			gate := &pausedQueue{entered: make(chan struct{}), release: make(chan struct{})}
+			m.newHandleFunc = func(opts ...agent.Option) (sessionHandle, error) {
+				h, err := newHandle(opts...)
+				if err != nil {
+					return nil, err
+				}
+				gate.fakeSession = h.(*fakeSession)
+				gate.streamHook = func(ctx context.Context, f *fakeSession, parts []agent.ContentPart) (string, error) {
+					if parts[0].Text == "A" {
+						select {
+						case <-stopA:
+						case <-ctx.Done():
+							return "", ctx.Err()
+						}
+					}
+					f.emit(agent.AgentSettledEvent{Reason: "completed"})
+					return "", nil
+				}
+				return gate, nil
+			}
+			snap, err := m.CreateSession(ctx, CreateOptions{Cwd: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid := snap.SessionID
+			if err := m.Send(ctx, sid, SendRequest{Text: "A"}); err != nil {
+				t.Fatal(err)
+			}
+			queue := m.Steer
+			if kind == "follow-up" {
+				queue = m.FollowUp
+			}
+			result := make(chan error, 1)
+			go func() { result <- queue(ctx, sid, SendRequest{Text: "only for A"}) }()
+			select {
+			case <-gate.entered:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			close(stopA)
+			ms := m.getSession(sid)
+			for {
+				ms.mu.Lock()
+				waiting := ms.enqueueDrained != nil
+				ms.mu.Unlock()
+				if waiting {
+					break
+				}
+				if ctx.Err() != nil {
+					t.Fatal("settlement did not wait for SDK call")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if err := m.Send(ctx, sid, SendRequest{Text: "B"}); !errors.Is(err, agent.ErrSessionBusy) {
+				t.Fatalf("new run admitted: %v", err)
+			}
+			close(gate.release)
+			if err := <-result; !errors.Is(err, agent.ErrSessionIdle) {
+				t.Fatalf("late enqueue: %v", err)
+			}
+			waitIdle(t, m, sid)
+			if err := m.Send(ctx, sid, SendRequest{Text: "B"}); err != nil {
+				t.Fatal(err)
+			}
+			waitIdle(t, m, sid)
+			after, err := m.Snapshot(sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(after.Timeline.Items) != 2 || after.Timeline.Items[1].User.Text != "B" {
+				t.Fatalf("stale queue row: %+v", after.Timeline.Items)
+			}
+		})
+	}
 }

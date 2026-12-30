@@ -107,7 +107,7 @@ func children(ctx context.Context, cwd, query string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(parent)
+	f, err := os.OpenFile(parent, os.O_RDONLY|openFlags, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +225,7 @@ func walkPaths(ctx context.Context, cwd string) ([]string, error) {
 			return err
 		}
 		dir := filepath.Join(cwd, rel)
-		f, err := os.Open(dir)
+		f, err := os.OpenFile(dir, os.O_RDONLY|openFlags, 0)
 		if err != nil {
 			if rel == "" {
 				return err
@@ -235,7 +235,11 @@ func walkPaths(ctx context.Context, cwd string) ([]string, error) {
 		defer f.Close()
 		ignore := filepath.Join(dir, ".gitignore")
 		if st, err := os.Lstat(ignore); err == nil && st.Mode().IsRegular() && st.Size() <= 64<<10 {
-			data, _ := os.ReadFile(ignore)
+			var data []byte
+			if file, _, err := openReference(ignore); err == nil {
+				data, _ = io.ReadAll(io.LimitReader(cancellableReader{ctx, file}, 64<<10))
+				file.Close()
+			}
 			for line := range strings.SplitSeq(string(data), "\n") {
 				line = strings.TrimSpace(line)
 				if line == "" || strings.HasPrefix(line, "#") {

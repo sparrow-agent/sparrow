@@ -123,7 +123,7 @@ type ComposerState struct {
 	extensions             compose.Extensions
 	index                  compose.Index
 	newDraft               func()
-	commandBySession       map[string]compose.Candidate
+	draftCommands          map[string]compose.Candidate
 	Draft                  *ui.Signal[string]
 	DraftCwd               *ui.Signal[string]
 	DraftCwdIsFallback     *ui.Signal[bool]
@@ -172,6 +172,7 @@ type ComposerState struct {
 	deletedSessions        map[string]bool
 
 	hasBranchStash     bool
+	stashedCommand     compose.Candidate
 	editOpGen          uint64
 	stashedDraft       string
 	stashedAttachments []*ImageAttachment
@@ -344,7 +345,7 @@ func NewComposerStateWithConfig(r ComposerRunner, chat *ChatState, appCfg config
 	return &ComposerState{
 		CommandDialog:          ui.NewSignal[*CommandDialog](nil),
 		CompletionRevision:     ui.NewSignal[uint64](0),
-		commandBySession:       make(map[string]compose.Candidate),
+		draftCommands:          make(map[string]compose.Candidate),
 		Draft:                  ui.NewSignal(""),
 		DraftCwd:               ui.NewSignal(""),
 		DraftCwdIsFallback:     ui.NewSignal(false),
@@ -426,8 +427,18 @@ func (s *ComposerState) Bind(c *ui.Context) {
 		return
 	}
 	s.mu.Lock()
+	first := s.ctx == nil
 	s.ctx = c
 	s.mu.Unlock()
+	if first {
+		// Keep the source only while the same command token is being edited.
+		ui.Watch(s.Draft.Get, func(text, _ string) {
+			name, _ := compose.Slash(text, "")
+			if pin, ok := s.draftCommands[s.currentSessionID]; ok && name != pin.Value {
+				delete(s.draftCommands, s.currentSessionID)
+			}
+		})
+	}
 }
 
 // Dispose cancels pending operations and clears focus callbacks. Idempotent.
@@ -552,11 +563,13 @@ func (s *ComposerState) DefaultNewSessionSelection() (ModelSelection, bool) {
 func (s *ComposerState) EnterBranchEdit(originalText string) {
 	s.editOpGen++
 	if !s.hasBranchStash {
+		s.stashedCommand = s.draftCommands[s.currentSessionID]
 		s.stashedDraft = s.Draft.Peek()
 		s.stashedAttachments = slices.Clone(s.Attachments.Peek())
 		s.hasBranchStash = true
 	}
-	s.Draft.Set(originalText)
+	delete(s.draftCommands, s.currentSessionID)
+	s.Draft.Set(compose.EditableText(originalText))
 	s.Attachments.Set(nil)
 	s.ErrorMsg.Set("")
 	s.FocusInput()
@@ -569,12 +582,16 @@ func (s *ComposerState) ExitBranchEdit(restore bool) {
 	if !s.hasBranchStash {
 		return
 	}
+	pin := s.stashedCommand
+	delete(s.draftCommands, s.currentSessionID)
 	draft := s.stashedDraft
 	atts := s.stashedAttachments
 	s.hasBranchStash = false
+	s.stashedCommand = compose.Candidate{}
 	s.stashedDraft = ""
 	s.stashedAttachments = nil
 	if restore {
+		s.PinCommand(pin)
 		s.Draft.Set(draft)
 		s.Attachments.Set(atts)
 		s.ErrorMsg.Set("")
@@ -590,9 +607,11 @@ func (s *ComposerState) OnSessionSwitching(prevID, nextID string) {
 	s.editOpGen++
 	s.draftDirEpoch++
 	if s.hasBranchStash {
+		s.PinCommand(s.stashedCommand)
 		s.draftsBySession[prevID] = s.stashedDraft
 		s.attachmentsBySession[prevID] = slices.Clone(s.stashedAttachments)
 		s.hasBranchStash = false
+		s.stashedCommand = compose.Candidate{}
 		s.stashedDraft = ""
 		s.stashedAttachments = nil
 	} else {
@@ -615,7 +634,7 @@ func (s *ComposerState) OnSessionDeleted(sessionID string) {
 	if sessionID == "" {
 		return
 	}
-	delete(s.commandBySession, sessionID)
+	delete(s.draftCommands, sessionID)
 	delete(s.draftsBySession, sessionID)
 	delete(s.attachmentsBySession, sessionID)
 	delete(s.submittingBySession, sessionID)
@@ -627,6 +646,7 @@ func (s *ComposerState) OnSessionDeleted(sessionID string) {
 		s.editOpGen++
 		s.draftDirEpoch++
 		s.hasBranchStash = false
+		s.stashedCommand = compose.Candidate{}
 		s.stashedDraft = ""
 		s.stashedAttachments = nil
 		s.currentSessionID = ""
@@ -807,6 +827,7 @@ func (s *ComposerState) submit(kind submitKind) {
 			// preserve any new edits or attachments added while the request was in flight.
 			if s.currentSessionID == sid {
 				if s.Draft.Peek() == text {
+					delete(s.draftCommands, sid)
 					s.Draft.Set("")
 				}
 				curAtts := s.Attachments.Peek()
@@ -830,6 +851,7 @@ func (s *ComposerState) submit(kind submitKind) {
 				return
 			}
 			if s.draftsBySession[sid] == text {
+				delete(s.draftCommands, sid)
 				delete(s.draftsBySession, sid)
 			}
 			if saved := s.attachmentsBySession[sid]; len(saved) > 0 && len(submittedAttIDs) > 0 {
@@ -884,6 +906,7 @@ func (s *ComposerState) submitBranchEdit(sid string) {
 		// is still active — never wipe a restored original draft or newer edits.
 		if s.currentSessionID == sid && s.editOpGen == myEditGen {
 			if s.Draft.Peek() == text {
+				delete(s.draftCommands, sid)
 				s.Draft.Set("")
 			}
 			curAtts := s.Attachments.Peek()
@@ -1025,11 +1048,15 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 							remAtts = append(remAtts, a)
 						}
 					}
+					if remDraft == "" {
+						delete(s.draftCommands, "")
+					}
 					s.Draft.Set(remDraft)
 					s.Attachments.Set(remAtts)
 					s.ErrorMsg.Set("")
 				} else {
 					if s.draftsBySession[""] == text {
+						delete(s.draftCommands, "")
 						delete(s.draftsBySession, "")
 					}
 					if saved := s.attachmentsBySession[""]; len(saved) > 0 && len(submittedAttIDs) > 0 {
@@ -1056,6 +1083,7 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 					s.migrateColdDraftTo(snap.SessionID)
 					s.Draft.Set(s.draftsBySession[""])
 					s.Attachments.Set(s.attachmentsBySession[""])
+					delete(s.draftCommands, "")
 					delete(s.draftsBySession, "")
 					delete(s.attachmentsBySession, "")
 				}
@@ -1094,9 +1122,11 @@ func (s *ComposerState) migrateColdDraftTo(newSID string) {
 	if newSID == "" {
 		return
 	}
-	if pin, ok := s.commandBySession[""]; ok {
-		s.commandBySession[newSID] = pin
-		delete(s.commandBySession, "")
+	if pin, ok := s.draftCommands[""]; ok {
+		if name, _ := compose.Slash(s.draftsBySession[""], ""); name == pin.Value {
+			s.draftCommands[newSID] = pin
+		}
+		delete(s.draftCommands, "")
 	}
 	s.migratedDrafts[s.coldDraftEpoch] = newSID
 	s.coldDraftEpoch++

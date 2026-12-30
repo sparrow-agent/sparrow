@@ -31,14 +31,18 @@ func (s *ComposerState) Candidates(ctx context.Context, cwd string, t compose.To
 }
 
 func (s *ComposerState) PinCommand(c compose.Candidate) {
-	s.commandBySession[s.currentSessionID] = c
+	if c.CommandPath == "" {
+		delete(s.draftCommands, s.currentSessionID)
+		return
+	}
+	s.draftCommands[s.currentSessionID] = c
 }
 
 func (s *ComposerState) request(text string, atts []*ImageAttachment) (runner.SendRequest, map[string]bool) {
 	ids := make(map[string]bool, len(atts))
 	req := runner.SendRequest{Text: text}
 	name, _ := compose.Slash(text, "")
-	if c := s.commandBySession[s.currentSessionID]; name == c.Value {
+	if c := s.draftCommands[s.currentSessionID]; name == c.Value {
 		req.CommandPath = c.CommandPath
 	}
 	for _, a := range atts {

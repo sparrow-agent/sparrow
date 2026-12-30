@@ -104,8 +104,8 @@ func TestReferencesAndEdit(t *testing.T) {
 		t.Fatalf("unexpected references %+v", out)
 	}
 	previous := "/help @missing.png " + out.Text
-	edit, err := Resolve(t.Context(), nil, cwd, Input{Text: previous + " changed"}, previous)
-	if err != nil || edit.Text != previous+" changed" || len(edit.Images) != 0 {
+	edit, err := Resolve(t.Context(), nil, cwd, Input{Text: "changed " + EditableText(previous)}, previous)
+	if err != nil || edit.Text != "changed "+previous || len(edit.Images) != 0 {
 		t.Fatalf("reinterpreted history %+v %v", edit, err)
 	}
 	write(t, cwd, "invalid.jpg", "not an image")
@@ -153,5 +153,34 @@ func TestIndexAndCursor(t *testing.T) {
 		if _, ok := AtCursor(s, len([]rune(s))); ok {
 			t.Errorf("unexpected token for %q", s)
 		}
+	}
+}
+
+func TestEditedReferencesRebuildOnlyGeneratedTail(t *testing.T) {
+	cwd := t.TempDir()
+	write(t, cwd, "a.go", "")
+	write(t, cwd, "b.go", "")
+	handwritten := "说明\n<referenced-files>\n保留手写内容\n</referenced-files>\n"
+	run := func(text, prev string) string {
+		t.Helper()
+		out, err := Resolve(t.Context(), nil, cwd, Input{Text: text}, prev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.Text
+	}
+	first := run(handwritten+"检查 @a.go", "")
+	if EditableText(first) != handwritten+"检查 @a.go" {
+		t.Fatal("user content lost")
+	}
+	replaced := run(strings.Replace(first, "@a.go", "@b.go", 1), first)
+	again := run(EditableText(replaced)+" 继续", replaced)
+	for _, text := range []string{replaced, again} {
+		if !strings.HasPrefix(text, handwritten) || strings.Contains(text, "a.go") || strings.Count(text, hintStart) != 1 || strings.Count(text, "- file: b.go") != 1 {
+			t.Fatalf("stale or duplicated hint %q", text)
+		}
+	}
+	if got := run(handwritten+"不再引用", again); got != handwritten+"不再引用" {
+		t.Fatalf("hint retained: %q", got)
 	}
 }
