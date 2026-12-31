@@ -1,6 +1,7 @@
 package sidebar
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sync/atomic"
@@ -17,9 +18,16 @@ import (
 type treeProjects struct {
 	stubProjects
 	registrations atomic.Int32
+	before        func()
 }
 
-func (p *treeProjects) RegisterProject(string) error { p.registrations.Add(1); return nil }
+func (p *treeProjects) RegisterProject(string) error {
+	if p.before != nil {
+		p.before()
+	}
+	p.registrations.Add(1)
+	return nil
+}
 
 func TestWorktreeDialog(t *testing.T) {
 	dir, e := filepath.EvalSymlinks(t.TempDir())
@@ -32,7 +40,13 @@ func TestWorktreeDialog(t *testing.T) {
 	p := &treeProjects{}
 	p.groups = []projects.ProjectView{{Cwd: dir, Name: "project", Exists: true, Sessions: []session.Summary{{ID: "test", Title: "测试", Cwd: dir}}}}
 	var opened, window string
-	sb := state.NewSidebarState(&stubRunner{}, p, state.SidebarOptions{OnOpenSession: func(id string, _ runner.OpenOptions) { opened = id }})
+	var fallback atomic.Bool
+	sb := state.NewSidebarState(&stubRunner{}, p, state.SidebarOptions{SnapshotSession: func(string) (*runner.SessionSnapshot, error) {
+		if fallback.Load() {
+			return &runner.SessionSnapshot{Cwd: "/fallback"}, nil
+		}
+		return nil, runner.ErrSessionNotOpen
+	}, OnOpenSession: func(id string, _ runner.OpenOptions) { opened = id }})
 	sb.OpenWindow = func(path string) { window = path }
 	tt := ui.NewTester(func() { ui.OnCleanup(sb.Dispose); View(sb, nil, Options{}) }, 800, 600)
 	defer tt.Close()
@@ -69,4 +83,30 @@ func TestWorktreeDialog(t *testing.T) {
 		t.Fatal(e)
 	}
 	waitFrame(t, tt, 15*time.Second, func() bool { return opened == "test" }, "existing session")
+
+	show()
+	fallback.Store(true)
+	opened = ""
+	if e := tt.Click("打开会话 · 测试"); e != nil {
+		t.Fatal(e)
+	}
+	waitFrame(t, tt, 15*time.Second, func() bool { return sb.Trees.Peek() != nil && sb.Trees.Peek().Error.Peek() != "" }, "reject fallback")
+	if opened != "" || p.registrations.Load() != 2 {
+		t.Fatal("wrong session opened")
+	}
+	window = ""
+	moved := dir + "-moved"
+	t.Cleanup(func() { os.Rename(moved, dir) })
+	p.before = func() {
+		if err := os.Rename(dir, moved); err != nil {
+			t.Error(err)
+		}
+	}
+	if e := tt.Click("在新窗口新建草稿"); e != nil {
+		t.Fatal(e)
+	}
+	waitFrame(t, tt, 15*time.Second, func() bool { return sb.Trees.Peek() != nil && sb.Trees.Peek().Error.Peek() != "" }, "reject swapped path")
+	if window != "" || p.registrations.Load() != 3 {
+		t.Fatal("opened replaced directory")
+	}
 }

@@ -89,3 +89,23 @@ func TestRejectSiblingGitDir(t *testing.T) {
 	}
 	t.Fatal("missing worktree")
 }
+
+func TestWorktreeRefValidation(t *testing.T) {
+	d, g := repo(t)
+	r := open(t, d)
+	list, e := Worktrees(t.Context(), r)
+	if e != nil {
+		t.Fatal(e)
+	}
+	tree := list.Trees[0]
+	if e = verifyRefs(t.Context(), r, list.Repository, tree); e != nil {
+		t.Fatal("unborn", e)
+	}
+	if e = list.Verify(t.Context(), tree); e != nil {
+		t.Fatal(e)
+	}
+	g("commit", "--allow-empty", "-qm", "advance")
+	if e = verifyRefs(t.Context(), r, list.Repository, tree); !errors.Is(e, ErrStale) {
+		t.Fatal(e)
+	}
+}

@@ -3,11 +3,14 @@ package state
 import (
 	"context"
 	"errors"
+	"github.com/sparrow-agent/sparrow/core/runner"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow/core/gitx"
 	"github.com/sparrow-agent/sparrow/core/workspace"
 )
+
+type TreeTarget = gitx.TreeTarget
 
 type WorktreeDialog struct {
 	Source string
@@ -58,18 +61,41 @@ func (s *SidebarState) OpenWorktree(d *WorktreeDialog, t gitx.Worktree, id strin
 	nav := s.navGen
 	s.mu.Unlock()
 	go func() {
-		err := list.Verify(s.baseCtx, t)
+		target := &TreeTarget{List: *list, Tree: t}
+		check := func() error { return target.Check(s.baseCtx, t.Path) }
+		var consume func() bool
+		err := check()
 		if err == nil && id != "" {
 			err = s.checkTreeSession(id, t.Path)
+			if err == nil && s.opts.SnapshotSession != nil {
+				snap, e := s.opts.SnapshotSession(id)
+				if e == nil && snap != nil {
+					err = target.Check(s.baseCtx, snap.Cwd)
+				} else if !errors.Is(e, runner.ErrSessionNotOpen) {
+					err = gitx.ErrStale
+				}
+			}
 		}
 		if err == nil && s.baseCtx.Err() == nil {
-			err = s.projects.RegisterProject(t.Path)
+			if p, ok := s.projects.(interface {
+				RegisterChecked(string, func() error) error
+			}); ok {
+				err = p.RegisterChecked(t.Path, check)
+			} else {
+				err = s.projects.RegisterProject(t.Path)
+			}
+			if err == nil {
+				consume, err = target.Handoff(s.baseCtx, t.Path)
+			}
 		}
 		s.postUI(func() {
 			if s.Trees.Peek() != d {
 				return
 			}
 			d.Busy.Set(false)
+			if err == nil && (consume == nil || !consume()) {
+				err = gitx.ErrStale
+			}
 			if err != nil {
 				d.Error.Set(err.Error())
 				return
@@ -79,10 +105,17 @@ func (s *SidebarState) OpenWorktree(d *WorktreeDialog, t gitx.Worktree, id strin
 				return
 			}
 			if id == "" {
-				s.OpenWindow(t.Path)
+				if s.OpenTreeWindow != nil {
+					s.OpenTreeWindow(target)
+				} else {
+					s.OpenWindow(t.Path)
+				}
 				return
 			}
-			s.OpenSession(id)
+			s.nextNavGen()
+			if s.opts.OnOpenSession != nil {
+				s.opts.OnOpenSession(id, runner.OpenOptions{Expected: target})
+			}
 			if after != nil {
 				after()
 			}

@@ -13,6 +13,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow-agent/trust"
 	"github.com/sparrow-agent/sparrow/core/compose"
+	"github.com/sparrow-agent/sparrow/core/gitx"
 	"github.com/sparrow-agent/sparrow/core/timeline"
 )
 
@@ -78,6 +79,7 @@ type CreateOptions struct {
 
 // OpenOptions configures SessionManager.OpenSession.
 type OpenOptions struct {
+	Expected         *gitx.TreeTarget
 	MissingCwdPolicy session.MissingCwdPolicy
 	FallbackCwd      string
 }

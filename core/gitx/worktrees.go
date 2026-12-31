@@ -175,7 +175,7 @@ func (l WorktreeList) Verify(ctx context.Context, t Worktree) error {
 		}
 		defer dst.Close()
 		repo, e := Discover(ctx, dst)
-		if e != nil || repo.Root != t.Path || repo.pinned[0] != t.id || repo.CommonDir != l.CommonDir || repo.pinned[2] != l.pinned[2] || !matchesTree(repo, t) {
+		if e != nil || repo.Root != t.Path || repo.pinned[0] != t.id || repo.CommonDir != l.CommonDir || repo.pinned[2] != l.pinned[2] || verifyRefs(ctx, dst, repo, t) != nil {
 			return ErrStale
 		}
 		return src.Validate()
@@ -210,4 +210,88 @@ func matchesTree(repo Repository, t Worktree) bool {
 		p = filepath.Join(repo.GitDir, p)
 	}
 	return p == filepath.Join(t.Path, ".git")
+}
+
+// TreeTarget accompanies a selection through project registration, window
+// creation and the first use of a draft. It conveys no trust.
+type TreeTarget struct {
+	List WorktreeList
+	Tree Worktree
+}
+
+func (t *TreeTarget) Check(ctx context.Context, path string) error {
+	if t == nil {
+		return nil
+	}
+	if path != t.Tree.Path {
+		return fmt.Errorf("实际工作目录为 %q，与所选工作树不符，请刷新", path)
+	}
+	return t.List.Verify(ctx, t.Tree)
+}
+
+func verifyRefs(ctx context.Context, r *workspace.Root, repo Repository, t Worktree) error {
+	o, e := observe(repo.Root)
+	if e != nil {
+		return e
+	}
+	defer o.close()
+	if e = o.add(repo.paths()...); e != nil {
+		return e
+	}
+	v := version{}
+	if e = v.add(filepath.Join(repo.GitDir, "HEAD"), filepath.Join(repo.CommonDir, "packed-refs"), filepath.Join(repo.Root, ".git"), filepath.Join(repo.GitDir, "gitdir")); e != nil {
+		return e
+	}
+	if t.Branch != "" {
+		if !filepath.IsLocal(t.Branch) || filepath.Clean(t.Branch) != t.Branch {
+			return ErrInvalid
+		}
+		if e = v.add(filepath.Join(repo.CommonDir, "refs", "heads", t.Branch)); e != nil {
+			return e
+		}
+	}
+	ctx, cancel := context.WithTimeout(bind(ctx, r), 8*time.Second)
+	defer cancel()
+	ref, e := run(ctx, repo.Root, "symbolic-ref", "--quiet", "HEAD")
+	expected := ""
+	if !t.Detached {
+		expected = "refs/heads/" + t.Branch + "\n"
+	}
+	if e != nil || ref != expected {
+		return ErrStale
+	}
+	head, e := run(ctx, repo.Root, "rev-parse", "--verify", "--quiet", "HEAD")
+	expected = t.Head + "\n"
+	if strings.Trim(t.Head, "0") == "" {
+		expected = ""
+	}
+	if e != nil || head != expected || !matchesTree(repo, t) || o.changed() || v.check() != nil {
+		return ErrStale
+	}
+	return r.Validate()
+}
+
+// Handoff observes directory moves until a queued UI callback consumes the
+// selection. The callback only polls a nonblocking event queue. A dropped
+// callback releases its descriptors on timeout.
+func (t *TreeTarget) Handoff(ctx context.Context, path string) (func() bool, error) {
+	o, e := observe(t.Tree.Path)
+	if e != nil {
+		return nil, e
+	}
+	if e = o.add(t.List.CommonDir); e == nil {
+		e = t.Check(ctx, path)
+	}
+	if e != nil {
+		o.close()
+		return nil, e
+	}
+	timer := time.AfterFunc(30*time.Second, o.close)
+	return func() bool {
+		if !timer.Stop() {
+			return false
+		}
+		defer o.close()
+		return !o.changed()
+	}, nil
 }
