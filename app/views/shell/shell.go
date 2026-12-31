@@ -20,6 +20,7 @@ import (
 	"github.com/sparrow-agent/sparrow/app/views/composer"
 	"github.com/sparrow-agent/sparrow/app/views/inspector"
 	"github.com/sparrow-agent/sparrow/app/views/sidebar"
+	"github.com/sparrow-agent/sparrow/app/views/workspace"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 )
 
@@ -37,6 +38,7 @@ var diagCommands = []cmdCheck{
 
 // Commands exposes UI-thread-safe shell actions to the native application menu.
 type Commands struct {
+	OnFiles           func()
 	OnNewSession      func()
 	OnOpenSearch      func()
 	OnOpenExport      func()
@@ -102,8 +104,51 @@ func View(
 			}
 			return 0
 		}
+		files := state.NewFiles()
+		ui.OnCleanup(files.Dispose)
+		target := func() state.FileTarget {
+			id := appStore.Chat.SessionID.Get()
+			dir := appStore.Chat.Cwd.Get()
+			if id == "" {
+				return state.FileTarget{Dir: appStore.Composer.DraftCwd.Get(), Draft: appStore.Composer.CaptureDraftEpoch()}
+			}
+			return state.FileTarget{Session: id, Dir: dir}
+		}
+		narrow := func() bool { return effectiveWinW()-effectiveS() < 840 }
+		var restore func()
+		back := func() {
+			files.Exit()
+			ui.AfterFrame(func() {
+				if restore != nil {
+					restore()
+				}
+			})
+		}
+		ui.Watch(target, func(t, _ state.FileTarget) {
+			if files.Active.Peek() && t != files.Target {
+				files.Exit()
+			}
+		})
+		ui.Watch(func() uint64 { return uint64(appStore.Chat.ScrollToApproval.Get().Seq) }, func(_, _ uint64) {
+			if files.Active.Peek() {
+				files.Exit()
+			}
+		})
+		openFiles := func() {
+			if files.Active.Peek() {
+				back()
+				return
+			}
+			t := target()
+			if t.Dir == "" {
+				c.Toast("请先选择项目目录")
+				return
+			}
+			overlayPanel.Set("")
+			files.Start(t, t.Session != "" || appStore.Composer.DraftExplicit && !appStore.Composer.DraftCwdIsFallback.Peek())
+		}
 		inspectorAllowed := func() bool {
-			return appStore.Chat.SessionID.Get() != ""
+			return !files.Active.Get() && appStore.Chat.SessionID.Get() != ""
 		}
 		inspectorDocked := func() bool {
 			return inspectorPrefOpen.Get() && inspectorAllowed() && (effectiveWinW()-effectiveS()-theme.InspectorWidth >= theme.MidMinDockedW)
@@ -183,14 +228,24 @@ func View(
 				}
 			}
 		}
-		newSession := func() { closeOverlay(); appStore.StartNewDraft() }
+		newSession := func() { closeOverlay(); files.Exit(); appStore.StartNewDraft() }
 		search := func() { closeOverlay(); appStore.Sidebar.SearchOpen.Update(func(v bool) bool { return !v }) }
 		settings := openSettings("")
 		ui.Shortcut(ui.Cmd, ui.KeyN, newSession)
 		ui.Shortcut(ui.Cmd, ui.KeyK, search)
 		ui.Shortcut(ui.Cmd, ui.KeyComma, settings)
 		ui.Shortcut(ui.Cmd|ui.Alt, ui.KeyS, toggleSidebar)
-		ui.Shortcut(0, ui.KeyEscape, closeOverlay)
+		ui.Shortcut(0, ui.KeyEscape, func() {
+			if overlayPanel.Peek() != "" {
+				closeOverlay()
+			} else if files.Active.Peek() && !c.FocusInOverlay() {
+				if narrow() && files.Preview.Peek() != nil {
+					files.ReturnToTree()
+					return
+				}
+				back()
+			}
+		})
 		if opts.OnReady != nil {
 			command := func(fn func()) func() {
 				return func() {
@@ -202,17 +257,20 @@ func View(
 				}
 			}
 			opts.OnReady(Commands{
+				OnFiles:        command(openFiles),
 				OnNewSession:   command(newSession),
 				OnOpenSearch:   command(search),
 				OnOpenSettings: command(settings),
 				OnOpenExport: command(func() {
 					if appStore.Chat.SessionID.Peek() != "" && len(appStore.Chat.Items.Peek()) > 0 {
+						files.Exit()
 						exportOpen.Set(true)
 					}
 				}),
 				OnToggleSidebar: command(toggleSidebar),
 				OnToggleInspector: command(func() {
 					if appStore.Chat.SessionID.Peek() != "" {
+						files.Exit()
 						toggleInspector()
 					}
 				}),
@@ -239,7 +297,13 @@ func View(
 		sidebarOpts.PickDirectory = pickDir
 		sidebarOpts.OnOpenSettings = settings
 		sidebarOpts.OnToggleSidebar = toggleSidebar
-		sidebarOpts.OnAfterNavigate = closeOverlay
+		sidebarOpts.OnAfterNavigate = func() {
+			closeOverlay()
+			if files.Active.Peek() {
+				files.Exit()
+				appStore.Composer.FocusInput()
+			}
+		}
 		sidebarOpts.ExternalDialogs = true
 
 		// Mount global search, pending approvals, delete, and missing-cwd dialogs
@@ -288,30 +352,36 @@ func View(
 		mainWorkspace := func() {
 			ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 				ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
-					chat.ViewWithOptions(appStore.Chat, func() {
-						composer.ViewWithOptions(appStore.Composer, appStore.Chat, composer.Options{
-							PickDirectory:  pickDir,
-							PickImages:     pickImages,
-							OnManageModels: openSettings(state.SettingsModels),
-							OnManageTrust:  openSettings(state.SettingsTrust),
-						})
-					}, chat.Options{
-						SaveFile:           saveFile,
-						KeepAliveOnUnmount: true,
-						SidebarHidden:      func() bool { return !sidebarDocked() },
-						OnToggleSidebar:    toggleSidebar,
-						PendingCount:       appStore.Sidebar.PendingCount.Get,
-						OnOpenPending:      func() { appStore.Sidebar.PendingOpen.Set(true) },
-						InspectorOpen:      func() bool { return inspectorDocked() || overlayPanel.Get() == "inspector" },
-						OnToggleInspector:  toggleInspector,
-						TreeOpenSignal:     treeOpen,
-						ExportOpenSignal:   exportOpen,
-						ComposerState:      appStore.Composer,
-						PickDirectory:      pickDir,
-						OnOpenSettings:     openSettings(state.SettingsModels),
+					ui.Show(files.Active, func() {
+						workspace.View(files, appStore, back, toggleSidebar, func() bool { return !sidebarDocked() }, narrow)
 					})
-				})
+					ui.Box().Style(theme.Page).Hidden(files.Active).Children(func() {
+						chat.ViewWithOptions(appStore.Chat, func() {
+							composer.ViewWithOptions(appStore.Composer, appStore.Chat, composer.Options{
+								PickDirectory:  pickDir,
+								PickImages:     pickImages,
+								OnManageModels: openSettings(state.SettingsModels),
+								OnManageTrust:  openSettings(state.SettingsTrust),
+							})
+						}, chat.Options{
+							OnFiles: openFiles, RegisterFilesFocus: func(fn func()) { restore = fn },
+							SaveFile:           saveFile,
+							KeepAliveOnUnmount: true,
+							SidebarHidden:      func() bool { return !sidebarDocked() },
+							OnToggleSidebar:    toggleSidebar,
+							PendingCount:       appStore.Sidebar.PendingCount.Get,
+							OnOpenPending:      func() { appStore.Sidebar.PendingOpen.Set(true) },
+							InspectorOpen:      func() bool { return inspectorDocked() || overlayPanel.Get() == "inspector" },
+							OnToggleInspector:  toggleInspector,
+							TreeOpenSignal:     treeOpen,
+							ExportOpenSignal:   exportOpen,
+							ComposerState:      appStore.Composer,
+							PickDirectory:      pickDir,
+							OnOpenSettings:     openSettings(state.SettingsModels),
+						})
+					})
 
+				})
 				// Docked right inspector (296pt) when space allows.
 				ui.Show(inspectorDocked, func() {
 					ui.Box().Style(s.Width(theme.InspectorWidth), s.Height(s.Fill), s.NoShrink(true)).Children(func() {

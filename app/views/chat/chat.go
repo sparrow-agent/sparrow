@@ -22,6 +22,8 @@ import (
 
 // Options configures optional host integrations for the chat view.
 type Options struct {
+	OnFiles            func()
+	RegisterFilesFocus func(func())
 	SaveFile           func(mygo.SaveDialogOptions) (string, error)
 	MarkdownOptions    *markdown.Options
 	KeepAliveOnUnmount bool
@@ -351,6 +353,12 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), opts Options, o
 				}).Style(theme.TypeLabel, s.SingleLine(true), s.MinWidth(0))
 			})
 
+			if opts.OnFiles != nil {
+				btn := ui.Button("工作区").OnClick(opts.OnFiles)
+				if opts.RegisterFilesFocus != nil {
+					opts.RegisterFilesFocus(func() { btn.Focus() })
+				}
+			}
 			// Right-side controls (hidden on New Session screen)
 			ui.Show(func() bool { return chat.SessionID.Get() != "" }, func() {
 				ui.Row().Style(s.Gap(4), s.Align(s.Center), s.NoShrink(true)).Children(func() {

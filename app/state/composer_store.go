@@ -161,6 +161,7 @@ type ComposerState struct {
 	currentSessionID       string
 	coldDraftEpoch         uint64
 	draftDirEpoch          uint64
+	DraftExplicit          bool
 	confirmProject         bool
 	migratedDrafts         map[uint64]string
 	draftsBySession        map[string]string
@@ -482,6 +483,7 @@ func (s *ComposerState) SetDraftLauncher(l *DraftSessionLauncher) {
 func (s *ComposerState) SetDraftCwd(cwd string) {
 	s.draftDirEpoch++
 	s.confirmProject = false
+	s.DraftExplicit = true
 	s.DraftCwd.Set(strings.TrimSpace(cwd))
 	s.DraftCwdIsFallback.Set(false)
 	s.PendingDraftDirConfirm.Set(nil)
@@ -496,12 +498,14 @@ func (s *ComposerState) SeedDefaultDraftCwd(groups []projects.ProjectView) {
 	}
 	for _, g := range groups {
 		if strings.TrimSpace(g.Cwd) != "" && g.Exists {
+			s.DraftExplicit = false
 			s.DraftCwd.Set(g.Cwd)
 			s.DraftCwdIsFallback.Set(false)
 			return
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		s.DraftExplicit = false
 		s.DraftCwd.Set(home)
 		s.DraftCwdIsFallback.Set(true)
 	}
@@ -958,6 +962,7 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 				return
 			}
 			cwd = home
+			s.DraftExplicit = false
 			s.DraftCwd.Set(home)
 			s.DraftCwdIsFallback.Set(false)
 		}
