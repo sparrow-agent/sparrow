@@ -21,6 +21,7 @@ import (
 	"github.com/sparrow-agent/sparrow/app/views/inspector"
 	"github.com/sparrow-agent/sparrow/app/views/sidebar"
 	"github.com/sparrow-agent/sparrow/app/views/workspace"
+	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 )
 
@@ -106,6 +107,21 @@ func View(
 		}
 		files := state.NewFiles()
 		ui.OnCleanup(files.Dispose)
+		ui.Watch(c.WindowHidden().Get, func(v, _ bool) { files.Review.Hide(v) })
+		ui.Watch(c.WindowActive().Get, func(v, prev bool) {
+			if v && !prev && files.Review.Snapshot.Peek() != nil {
+				files.Review.Refresh()
+			}
+		})
+		ui.Watch(func() bool {
+			st := appStore.Chat.Status.Get().State
+			return st == runner.StateRunning || st == runner.StateAwaitingApproval
+		}, func(v, prev bool) {
+			if prev && !v {
+				files.Review.Refresh()
+			}
+		})
+
 		target := func() state.FileTarget {
 			id := appStore.Chat.SessionID.Get()
 			dir := appStore.Chat.Cwd.Get()
@@ -239,7 +255,11 @@ func View(
 			if overlayPanel.Peek() != "" {
 				closeOverlay()
 			} else if files.Active.Peek() && !c.FocusInOverlay() {
-				if narrow() && files.Preview.Peek() != nil {
+				if narrow() && files.Review.Visible.Peek() && files.Review.Path.Peek() != "" {
+					files.Review.SelectGroup(files.Review.Mode.Peek())
+					return
+				}
+				if narrow() && !files.Review.Visible.Peek() && files.Preview.Peek() != nil {
 					files.ReturnToTree()
 					return
 				}

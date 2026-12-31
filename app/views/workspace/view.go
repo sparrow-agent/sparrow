@@ -13,7 +13,8 @@ import (
 )
 
 func View(f *state.Files, a *state.AppStore, back, sidebar func(), hidden, narrow func() bool) {
-	bar := ui.Current().TitleBar()
+	c := ui.Current()
+	bar := c.TitleBar()
 	ui.Column().Style(theme.Page, s.MinWidth(0), s.Gap(8)).Children(func() {
 		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Dynamic(func() s.Attr {
 			pad := float32(16)
@@ -51,11 +52,29 @@ func View(f *state.Files, a *state.AppStore, back, sidebar func(), hidden, narro
 			ui.PrimaryButton("确认浏览").OnClick(f.ConfirmRoot)
 		}, func() {
 			ui.Show(func() bool { return f.Message.Get() != "" }, func() { ui.Text(f.Message) })
-			ui.Show(f.Local, func() { ui.Text("仅应用本地忽略规则，无法核对 Git 已跟踪文件。") })
-			location(f, narrow)
-			ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
-				tree(f, narrow)
-				preview(f, narrow)
+			ui.Row().Style(s.Padding(0, 16), s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.Button("项目文件").Disabled(func() bool { return !f.Review.Visible.Get() }).OnClick(f.Review.FilesTab)
+				ui.Button("变更").Disabled(f.Review.Visible).OnClick(func() { f.Review.Open("") })
+				ui.Show(f.Review.Visible, func() {
+					ui.Button("刷新变更").OnClick(f.Review.Refresh)
+					ui.Text(func() string {
+						if snap := f.Review.Snapshot.Get(); snap != nil {
+							if snap.Head == "" {
+								return snap.Branch + " · 尚无首次提交"
+							}
+							return snap.Branch + " · " + snap.Head[:8]
+						}
+						return ""
+					}).Style(s.SingleLine(true), s.Grow(1))
+				})
+			})
+			ui.Show(f.Review.Visible, func() { review(f.Review, narrow) }, func() {
+				ui.Show(f.Local, func() { ui.Text("仅应用本地忽略规则，无法核对 Git 已跟踪文件。") })
+				location(f, narrow)
+				ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+					tree(f, narrow)
+					preview(f, narrow)
+				})
 			})
 		})
 	})
