@@ -682,70 +682,100 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	// Content preparation may involve files, extensions and image scaling.
 	// Verify after it, then observe directory moves up to SDK admission.
 	var consume func() bool
-	var admitted chan error
+
 	if tree := SelectedTree(ctx); tree != nil {
 		consume, err = tree.Handoff(ctx, sess.WorkingDir())
 		if err != nil {
 			releaseBusy()
 			return err
 		}
-		admitted = make(chan error, 1)
-	}
-	runCtx, runCancel := context.WithCancel(m.baseCtx)
-	runDone := make(chan struct{})
 
-	// Acquire m.mu before ms.mu so bgWG.Add is strictly serialized with Close's
-	// m.closed = true transition and cannot race with bgWG.Wait.
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		releaseBusy()
-		runCancel()
-		close(runDone)
-		return agent.ErrSessionClosed
 	}
-	ms.mu.Lock()
-	if ms.closed {
-		ms.runInFlight = false
+	return m.startPrepared(ms, sess, preparedSend{consume, req, rawTitle, parts, imgRefs, currentStamp})
+}
+
+type preparedSend struct {
+	consume func() bool
+	request SendRequest
+	title   string
+	parts   []agent.ContentPart
+	images  []timeline.ImageRef
+	stamp   storeStamp
+}
+
+// The streaming goroutine consumes the selection before publishing any
+// optimistic state. Send waits only for admission, never for the stream.
+func (m *SessionManager) startPrepared(ms *managedSession, sess sessionHandle, p preparedSend) error {
+	sessionID := ms.id
+	req, rawTitle, imgRefs, currentStamp := p.request, p.title, p.images, p.stamp
+	var autoTitle string
+	var shouldDispatch bool
+	ready := make(chan error, 1)
+	go func() {
+		m.mu.Lock()
+		ms.mu.Lock()
+		var err error
+		if m.closed || ms.closed {
+			err = agent.ErrSessionClosed
+		} else if p.consume != nil && !p.consume() {
+			err = gitx.ErrStale
+		}
+		if err != nil {
+			ms.runInFlight = false
+			ms.mu.Unlock()
+			m.mu.Unlock()
+			ready <- err
+			return
+		}
+		runCtx, runCancel := context.WithCancel(m.baseCtx)
+		runDone := make(chan struct{})
+		ms.state = StateRunning
+		ms.lastActiveAt = m.clock()
+		ms.lastError = ""
+		ms.preRunStamp = currentStamp
+		ms.beginResultLocked()
+		ms.runCancel = runCancel
+		ms.runDone = runDone
+
+		userPatch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, ReferenceHint: req.ReferenceHint})
+
+		if !ms.hasSentMsg && ms.title == "" {
+			if trimmed := strings.TrimSpace(rawTitle); trimmed != "" {
+				autoTitle = truncateTitle(trimmed, 80)
+				ms.title = autoTitle
+			}
+		}
+		ms.hasSentMsg = true
+		st := ms.statusLocked()
+		shouldDispatch = ms.enqueueLocked(
+			[]SessionEvent{
+				{SessionID: sessionID, Kind: SessionEventPatch, Patch: &userPatch},
+				{SessionID: sessionID, Kind: SessionEventStatus, Status: &st},
+			},
+			[]GlobalEvent{{SessionID: sessionID, Status: &st}},
+		)
+
+		m.bgWG.Add(1)
+		if autoTitle != "" {
+			m.bgWG.Add(1)
+		}
 		ms.mu.Unlock()
 		m.mu.Unlock()
-		runCancel()
-		close(runDone)
-		return agent.ErrSessionClosed
-	}
-	ms.state = StateRunning
-	ms.lastActiveAt = m.clock()
-	ms.lastError = ""
-	ms.preRunStamp = currentStamp
-	ms.beginResultLocked()
-	ms.runCancel = runCancel
-	ms.runDone = runDone
 
-	userPatch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, ReferenceHint: req.ReferenceHint})
-	var autoTitle string
-	if !ms.hasSentMsg && ms.title == "" {
-		if trimmed := strings.TrimSpace(rawTitle); trimmed != "" {
-			autoTitle = truncateTitle(trimmed, 80)
-			ms.title = autoTitle
+		defer m.bgWG.Done()
+		defer close(runDone)
+		defer runCancel()
+		ready <- nil
+		if err := runCtx.Err(); err != nil {
+			ms.finishRun(err)
+			return
 		}
+		_, runErr := sess.StreamContent(runCtx, p.parts, nil)
+		ms.finishRun(runErr)
+	}()
+	if e := <-ready; e != nil {
+		return e
 	}
-	ms.hasSentMsg = true
-	st := ms.statusLocked()
-	shouldDispatch := ms.enqueueLocked(
-		[]SessionEvent{
-			{SessionID: sessionID, Kind: SessionEventPatch, Patch: &userPatch},
-			{SessionID: sessionID, Kind: SessionEventStatus, Status: &st},
-		},
-		[]GlobalEvent{{SessionID: sessionID, Status: &st}},
-	)
-
-	m.bgWG.Add(1)
-	if autoTitle != "" {
-		m.bgWG.Add(1)
-	}
-	ms.mu.Unlock()
-	m.mu.Unlock()
-
 	// Start registered background goroutines BEFORE flushing callbacks so a
 	// subscriber calling Close() synchronously inside StateRunning cannot
 	// deadlock waiting on unstarted bgWG work.
@@ -763,33 +793,8 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 		}(sessionID, autoTitle)
 	}
 
-	go func() {
-		defer m.bgWG.Done()
-		defer close(runDone)
-		defer runCancel()
-
-		if consume != nil {
-			if !consume() {
-				admitted <- gitx.ErrStale
-				ms.finishRun(gitx.ErrStale)
-				return
-			}
-			admitted <- runCtx.Err()
-		}
-		if err := runCtx.Err(); err != nil {
-			ms.finishRun(err)
-			return
-		}
-		_, runErr := sess.StreamContent(runCtx, parts, nil)
-		ms.finishRun(runErr)
-	}()
-
 	if shouldDispatch {
 		ms.flushEvents()
-	}
-
-	if admitted != nil {
-		return <-admitted
 	}
 	return nil
 }
