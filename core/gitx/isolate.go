@@ -105,6 +105,12 @@ func isolate(ctx context.Context, repo Repository, dir string, execGit command) 
 	for i, p := range repo.paths() {
 		g.checks = append(g.checks, p, repo.pinned[i])
 	}
-	g.env = []string{"GIT_DIR=" + tmp, "GIT_WORK_TREE=" + repo.Root, "GIT_INDEX_FILE=" + filepath.Join(repo.GitDir, "index"), "GIT_OBJECT_DIRECTORY=" + filepath.Join(repo.CommonDir, "objects")}
+	opts, e := prepare(ctx, tmp, dir, repo, execGit)
+	if e != nil {
+		cleanup()
+		return ctx, "", nil, e
+	}
+	g.env = []string{"GIT_DIR=" + tmp, "GIT_WORK_TREE=" + repo.Root, "GIT_OBJECT_DIRECTORY=" + filepath.Join(repo.CommonDir, "objects")}
+	g.env = append(g.env, opts...)
 	return context.WithValue(ctx, guardKey{}, g), branch, cleanup, nil
 }

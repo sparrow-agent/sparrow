@@ -142,11 +142,19 @@ func Status(ctx context.Context, r *workspace.Root) (Snapshot, error) {
 	return status(ctx, r, run)
 }
 func status(ctx context.Context, r *workspace.Root, execGit command) (Snapshot, error) {
+	v := version{}
+	if e := v.add(r.Identity().Path); e != nil {
+		return Snapshot{}, e
+	}
 	ctx = bind(ctx, r)
 	repo, e := discover(ctx, r, execGit)
 	if e != nil {
 		return Snapshot{}, e
 	}
+	if e = v.track(repo); e != nil {
+		return Snapshot{}, e
+	}
+	original := ctx
 	s := Snapshot{Repository: repo, identity: r.Identity()}
 	dir := s.identity.Path
 	names, e := execGit(ctx, dir, "config", "--null", "--name-only", "--list")
@@ -192,6 +200,23 @@ func status(ctx context.Context, r *workspace.Root, execGit command) (Snapshot, 
 	}
 	if e = rebuilt(ctx, r, &s, execGit); e != nil {
 		return Snapshot{}, e
+	}
+	head, err := execGit(original, dir, "rev-parse", "--verify", "--quiet", "HEAD")
+	if err != nil || strings.TrimSuffix(head, "\n") != s.Head {
+		return Snapshot{}, ErrStale
+	}
+	branchNow, err := execGit(original, dir, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if branchNow == "" {
+		branchNow = "(detached)"
+	}
+	if strings.TrimSuffix(branchNow, "\n") != branch {
+		return Snapshot{}, ErrStale
+	}
+	if err = v.check(); err != nil {
+		return Snapshot{}, err
 	}
 	return s, r.Validate()
 }

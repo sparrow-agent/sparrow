@@ -227,13 +227,17 @@ func TestIsolated(t *testing.T) {
 		return run(ctx, dir, args...)
 	}
 	s, e := status(t.Context(), r, inject)
-	if e != nil {
+	if !errors.Is(e, ErrStale) {
 		t.Fatal(e)
 	}
 	if _, e = os.Stat(filepath.Join(d, "called")); !errors.Is(e, os.ErrNotExist) {
 		t.Fatal("external filter ran")
 	}
 	g("config", "--unset", "filter.example.clean")
+	s, e = Status(t.Context(), r)
+	if e != nil {
+		t.Fatal(e)
+	}
 	v, e := Compare(t.Context(), r, s, Net, "a")
 	if e != nil || v.Warning == "" || v.Notice == "" {
 		t.Fatal(v, e)
@@ -259,5 +263,84 @@ func TestSwapBeforeExec(t *testing.T) {
 	}
 	if _, e := status(t.Context(), r, inject); !errors.Is(e, workspace.ErrRootChanged) {
 		t.Fatal(e)
+	}
+}
+
+func TestConfigAndExecutable(t *testing.T) {
+	d, g := repo(t)
+	p := filepath.Join(d, "a")
+	put(t, p, "base\n")
+	g("add", ".")
+	g("commit", "-qm", "base")
+	g("config", "core.filemode", "false")
+	g("config", "core.autocrlf", "true")
+	if e := os.Chmod(p, 0755); e != nil {
+		t.Fatal(e)
+	}
+	put(t, filepath.Join(d, ".git/info/exclude"), "hidden\n")
+	put(t, filepath.Join(d, "hidden"), "x")
+	r := open(t, d)
+	s, e := Status(t.Context(), r)
+	if e != nil || len(s.Files) != 0 {
+		t.Fatal(s, e)
+	}
+	g("config", "core.filemode", "true")
+	g("rm", "-f", "a")
+	put(t, p, "base\n")
+	if e = os.Chmod(p, 0755); e != nil {
+		t.Fatal(e)
+	}
+	s, e = Status(t.Context(), r)
+	f, _ := s.Find("a")
+	if e != nil || !f.Net || f.work != "100755" {
+		t.Fatal(s, e)
+	}
+	g("add", "a")
+	g("commit", "-qm", "exec")
+	g("rm", "-f", "a")
+	put(t, p, "base\n")
+	if e = os.Chmod(p, 0755); e != nil {
+		t.Fatal(e)
+	}
+	s, e = Status(t.Context(), r)
+	f, _ = s.Find("a")
+	if e != nil || f.Net || f.work != "100755" {
+		t.Fatal(s, e)
+	}
+}
+func TestMidStatusChanges(t *testing.T) {
+	for _, step := range []string{"symbolic-ref", "diff", "status"} {
+		t.Run(step, func(t *testing.T) {
+			d, g := repo(t)
+			p := filepath.Join(d, "a")
+			put(t, p, "base")
+			g("add", ".")
+			g("commit", "-qm", "base")
+			put(t, p, "changed")
+			r := open(t, d)
+			once := true
+			inject := func(ctx context.Context, dir string, args ...string) (string, error) {
+				if args[0] == step && once {
+					once = false
+					switch step {
+					case "symbolic-ref":
+						g("checkout", "-qb", "new")
+					case "diff":
+						g("add", ".")
+					case "status":
+						if e := os.Rename(d, d+".old"); e != nil {
+							t.Fatal(e)
+						}
+						if e := os.Rename(d+".old", d); e != nil {
+							t.Fatal(e)
+						}
+					}
+				}
+				return run(ctx, dir, args...)
+			}
+			if _, e := status(t.Context(), r, inject); !errors.Is(e, ErrStale) {
+				t.Fatal(e)
+			}
+		})
 	}
 }

@@ -52,6 +52,13 @@ func (s Snapshot) lookup(p string, newOnly bool) (File, bool) {
 func Compare(ctx context.Context, r *workspace.Root, s Snapshot, m Mode, p string) (Comparison, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	versionStamp := version{}
+	if e := versionStamp.add(r.Identity().Path); e != nil {
+		return Comparison{}, e
+	}
+	if e := versionStamp.track(s.Repository); e != nil {
+		return Comparison{}, e
+	}
 	var v Comparison
 	f, ok := s.lookup(p, m == NewFile)
 	if !ok || !r.Identity().Same(s.identity) || local("", p) != p || p == "" {
@@ -151,6 +158,9 @@ func Compare(ctx context.Context, r *workspace.Root, s Snapshot, m Mode, p strin
 			return Comparison{}, ErrStale
 		}
 	}
+	if e := versionStamp.check(); e != nil {
+		return Comparison{}, e
+	}
 	if v.Old.Text == v.New.Text {
 		switch {
 		case !v.Old.Exists:
@@ -199,13 +209,17 @@ func rebuilt(ctx context.Context, r *workspace.Root, s *Snapshot, execGit comman
 		if !untracked[f.Path] || f.XY[0] != 'D' {
 			continue
 		}
-		f.work = "100644"
+		f.work = "special"
 		if !strings.HasPrefix(f.head, "100") {
 			continue
 		}
 		data, e := r.ReadPreview(ctx, f.Path)
 		if e != nil || data.Truncated {
 			continue
+		}
+		f.work = "100644"
+		if data.Mode&0100 != 0 {
+			f.work = "100755"
 		}
 		old, e := execGit(ctx, s.identity.Path, "cat-file", "blob", f.headID)
 		if e == nil {
