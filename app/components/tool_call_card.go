@@ -13,7 +13,7 @@ import (
 // ToolCallCard renders a collapsible tool result row matching DESIGN-SYSTEM.md §01 & §04:
 // info spinner while running, hand icon while awaiting approval, green check on success,
 // red alert on error, inline copy for arguments and full output, and 8 KiB preview cap.
-func ToolCallCard(row *state.TimelineRow, onToggle func(*state.TimelineRow)) {
+func ToolCallCard(row *state.TimelineRow, onToggle func(*state.TimelineRow), review func(func())) {
 	headerLabel := func() string {
 		t := row.Tool.Get()
 		if t.Summary != "" {
@@ -104,6 +104,21 @@ func ToolCallCard(row *state.TimelineRow, onToggle func(*state.TimelineRow)) {
 				})
 			})
 
+		if review != nil {
+			ui.Show(func() bool { return row.Tool.Get().ReviewPath != "" }, func() {
+				btn := ui.Button("查看当前变更")
+				btn.OnClick(func() {
+					review(func() {
+						if btn.Valid() {
+							btn.Focus()
+						}
+					})
+				})
+			})
+			ui.Show(func() bool { return row.Tool.Get().ReviewReason != "" }, func() {
+				ui.Text(func() string { return "无法查看变更：" + row.Tool.Get().ReviewReason }).Style(theme.TypeCaption)
+			})
+		}
 		ui.Show(func() bool { return row.Tool.Get().SubagentActivity != "" }, func() {
 			ui.Text(func() string {
 				t := row.Tool.Get()

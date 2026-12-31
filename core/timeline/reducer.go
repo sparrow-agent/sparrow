@@ -540,6 +540,7 @@ func (r *Reducer) applyToolEnd(ev agent.ToolExecutionEndEvent) []Patch {
 		item.ToolCall.FinalOutput = output
 		item.ToolCall.IsError = ev.IsError
 		item.ToolCall.Status = status
+		item.ToolCall.ResultMatched = !ev.IsError && (ev.ToolName == "" || ev.ToolName == item.ToolCall.ToolName)
 		item.ToolCall.EndedAt = now
 		return []Patch{r.updatePatch(item)}
 	}

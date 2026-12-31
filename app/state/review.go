@@ -128,6 +128,10 @@ func (r *Review) Refresh() {
 				return
 			}
 			if e != nil {
+				if errors.Is(e, ws.ErrRootChanged) {
+					r.invalidate()
+					return
+				}
 				if errors.Is(e, gitx.ErrNoRepo) && r.jump != "" {
 					r.Path.Set(r.jump)
 					r.Preview()
@@ -179,6 +183,10 @@ func (r *Review) Choose(p string) {
 		r.Diff.Set(&gitx.Comparison{Notice: "当前没有差异，文件可能已提交或还原"})
 		return
 	}
+	if !available(*s, m, p) {
+		r.Diff.Set(&gitx.Comparison{Notice: "此组已无该文件的变更，请切换比较基准"})
+		return
+	}
 	root := r.files.source.(*ws.Root)
 	go func() {
 		v, e := r.compare(ctx, root, *s, m, p)
@@ -190,6 +198,10 @@ func (r *Review) Choose(p string) {
 		}
 		r.files.post(func() {
 			if ctx.Err() == nil {
+				if errors.Is(e, ws.ErrRootChanged) {
+					r.invalidate()
+					return
+				}
 				r.Diff.Set(&v)
 			}
 		})
@@ -212,10 +224,25 @@ func (r *Review) Switch(m gitx.Mode) {
 	if s == nil {
 		return
 	}
+	if available(*s, m, p) {
+		r.Choose(p)
+	}
+}
+func available(s gitx.Snapshot, m gitx.Mode, p string) bool {
 	for _, it := range s.Files {
 		if it.Path == p && (m == gitx.Net && !it.Untracked && s.Head != "" || m == gitx.Staged && it.Staged() || m == gitx.Unstaged && it.Unstaged() || m == gitx.NewFile && it.Untracked) {
-			r.Choose(p)
-			return
+			return true
 		}
 	}
+	return false
+}
+func (r *Review) invalidate() {
+	f := r.files
+	f.Dispose()
+	r.FilesTab()
+	f.revoked = true
+	f.cache = nil
+	f.bump()
+	f.Preview.Set(nil)
+	f.Message.Set(ws.ErrRootChanged.Error())
 }

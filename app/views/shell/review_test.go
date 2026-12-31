@@ -4,7 +4,9 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow/app/state"
+	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
+	"github.com/sparrow-agent/sparrow/core/timeline"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,7 +38,8 @@ func TestReviewWorkspace(t *testing.T) {
 	git("add", ".")
 	write("work")
 	var app *state.AppStore
-	tt := ui.NewTester(View(nil, stubAppRunner{}, stubProjects{}, config.Config{}, config.NewCatalog(nil), nil, shellenv.ProbeResult{}, Options{Configure: func(a *state.AppStore, _ *ui.Context) { app = a }}), 1440, 900)
+	snap := &runner.SessionSnapshot{SessionID: "s1", Cwd: dir, Status: runner.SessionStatus{SessionID: "s1", State: runner.StateIdle}, Timeline: timeline.Snapshot{Items: []timeline.Item{{ID: "tool:c", Kind: timeline.ItemToolCall, ToolCall: &timeline.ToolCallItem{ToolName: "edit", ToolCallID: "c", Status: timeline.ToolCompleted, ResultMatched: true, Arguments: []byte(`{"path":"demo.txt"}`)}}}}}
+	tt := ui.NewTester(View(nil, stubAppRunner{openSnap: snap}, stubProjects{}, config.Config{}, config.NewCatalog(nil), nil, shellenv.ProbeResult{}, Options{Configure: func(a *state.AppStore, _ *ui.Context) { app = a }}), 1440, 900)
 	defer tt.Close()
 	tt.Frame()
 	app.Composer.SetDraftCwd(dir)
@@ -84,6 +87,21 @@ func TestReviewWorkspace(t *testing.T) {
 	tt.SetDark(false)
 	click("返回变更")
 	click("返回对话")
+	tt.Resize(1440, 900)
+	tt.Frame()
+	write("base")
+	wait("Hello Sparrow")
+	click("Hello Sparrow")
+	wait("查看当前变更")
+	click("查看当前变更")
+	wait("Git 规范化后无净变化")
+	click("刷新变更")
+	wait("Git 规范化后无净变化")
+	click("已暂存 (1)")
+	wait("只读差异，新增 1 行，删除 1 行")
+	click("返回对话")
+	tt.Frame()
+	wait("查看当前变更")
 	if len(tt.OwnedWrites()) != 0 || len(tt.Untracked()) != 0 {
 		t.Fatal(tt.OwnedWrites(), tt.Untracked())
 	}

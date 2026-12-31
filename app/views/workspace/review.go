@@ -18,7 +18,10 @@ func review(r *state.Review, narrow func() bool) {
 		ui.Row().Style(s.Gap(4), s.Padding(0, 12)).Children(func() {
 			for m, name := range []string{"与 HEAD 对比", "已暂存", "未暂存", "未跟踪"} {
 				mode := gitx.Mode(m)
-				ui.Button(func() string { return fmt.Sprintf("%s (%d)", name, len(r.Rows(mode))) }).Disabled(func() bool { return r.Mode.Get() == mode || mode == gitx.Net && r.Snapshot.Get().Head == "" }).OnClick(func() { r.Switch(mode) })
+				ui.Button(func() string { return fmt.Sprintf("%s (%d)", name, len(r.Rows(mode))) }).Disabled(func() bool {
+					s := r.Snapshot.Get()
+					return s == nil || r.Mode.Get() == mode || mode == gitx.Net && s.Head == ""
+				}).OnClick(func() { r.Switch(mode) })
 			}
 		})
 		ui.Dynamic(func() {

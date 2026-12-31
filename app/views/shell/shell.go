@@ -131,10 +131,18 @@ func View(
 			return state.FileTarget{Session: id, Dir: dir}
 		}
 		narrow := func() bool { return effectiveWinW()-effectiveS() < 840 }
-		var restore func()
+		var restore, returnCard func()
+		var origin *state.TimelineRow
 		back := func() {
+			card := returnCard
+			returnCard = nil
+			origin = nil
 			files.Exit()
 			ui.AfterFrame(func() {
+				if card != nil {
+					card()
+					return
+				}
 				if restore != nil {
 					restore()
 				}
@@ -150,6 +158,41 @@ func View(
 				files.Exit()
 			}
 		})
+		ui.Watch(func() bool {
+			active := files.Active.Get()
+			items := appStore.Chat.Items.Get()
+			if !active || origin == nil {
+				return false
+			}
+			for _, it := range items {
+				if it == origin {
+					return false
+				}
+			}
+			return true
+		}, func(lost, _ bool) {
+			if lost {
+				files.Exit()
+			}
+		})
+		openReview := func(row *state.TimelineRow, restoreCard func()) {
+			tool := row.Tool.Peek()
+			id, ok := appStore.Chat.DisplayedSessionID()
+			t := target()
+			if !ok || id != t.Session || tool.ReviewSession != id || tool.ReviewDir != t.Dir || tool.ReviewPath == "" || files.Active.Peek() {
+				return
+			}
+			for _, it := range appStore.Chat.Items.Peek() {
+				if it == row {
+					overlayPanel.Set("")
+					origin = row
+					returnCard = restoreCard
+					files.Start(t, true)
+					files.Review.Open(tool.ReviewPath)
+					return
+				}
+			}
+		}
 		openFiles := func() {
 			if files.Active.Peek() {
 				back()
@@ -161,6 +204,8 @@ func View(
 				return
 			}
 			overlayPanel.Set("")
+			returnCard = nil
+			origin = nil
 			files.Start(t, t.Session != "" || appStore.Composer.DraftExplicit && !appStore.Composer.DraftCwdIsFallback.Peek())
 		}
 		inspectorAllowed := func() bool {
@@ -384,7 +429,7 @@ func View(
 								OnManageTrust:  openSettings(state.SettingsTrust),
 							})
 						}, chat.Options{
-							OnFiles: openFiles, RegisterFilesFocus: func(fn func()) { restore = fn },
+							OnReview: openReview, OnFiles: openFiles, RegisterFilesFocus: func(fn func()) { restore = fn },
 							SaveFile:           saveFile,
 							KeepAliveOnUnmount: true,
 							SidebarHidden:      func() bool { return !sidebarDocked() },

@@ -48,6 +48,11 @@ func FromTranscriptAtLeaf(tr *session.Transcript, res *session.BranchResolution,
 		}, nil
 	}
 
+	source := tr.Header.Cwd
+	// A fork copies entries verbatim without a per-call working directory.
+	if tr.Header.ParentSession != "" || tr.Header.ContextFrom != "" {
+		source = ""
+	}
 	entries := tr.Entries
 	if res != nil {
 		entries = res.Path
@@ -156,11 +161,11 @@ func FromTranscriptAtLeaf(tr *session.Transcript, res *session.BranchResolution,
 							Kind:          ItemToolCall,
 							Timestamp:     e.Timestamp,
 							ToolCall: &ToolCallItem{
-								ToolCallID: callID,
-								ToolName:   b.Name,
-								Arguments:  cloneRaw(b.Arguments),
-								Status:     ToolCompleted,
-								StartedAt:  e.Timestamp,
+								ToolCallID: callID, History: true, SourceDir: source,
+								ToolName:  b.Name,
+								Arguments: cloneRaw(b.Arguments),
+								Status:    ToolCompleted,
+								StartedAt: e.Timestamp,
 							},
 						})
 					}
@@ -207,6 +212,7 @@ func FromTranscriptAtLeaf(tr *session.Transcript, res *session.BranchResolution,
 						tc.FinalOutput = output
 						tc.IsError = msg.IsError
 						tc.Status = status
+						tc.ResultMatched = !msg.IsError && (msg.ToolName == "" || msg.ToolName == tc.ToolName)
 						tc.EndedAt = e.Timestamp
 						delete(unmatched, msg.ToolCallID)
 						continue
