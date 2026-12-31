@@ -4,16 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/sparrow-agent/sparrow/core/runner"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow/core/gitx"
+	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/workspace"
 )
 
 type TreeTarget = gitx.TreeTarget
 
 type WorktreeDialog struct {
+	Removal              *ui.Signal[*gitx.Removal]
+	Repair               *ui.Signal[*gitx.Origin]
+	Managed              map[string]gitx.Origin
 	Creating             *ui.Signal[bool]
 	Plan                 *ui.Signal[*gitx.Creation]
 	Parent, Name, Branch *ui.Signal[string]
@@ -24,10 +27,21 @@ type WorktreeDialog struct {
 }
 
 func (s *SidebarState) ShowWorktrees(cwd string) {
-	d := &WorktreeDialog{Source: cwd, List: ui.NewSignal[*gitx.WorktreeList](nil), Busy: ui.NewSignal(true), Error: ui.NewSignal(""), Creating: ui.NewSignal(false), Plan: ui.NewSignal[*gitx.Creation](nil), Parent: ui.NewSignal(""), Name: ui.NewSignal(""), Branch: ui.NewSignal("")}
+	d := &WorktreeDialog{Removal: ui.NewSignal[*gitx.Removal](nil), Repair: ui.NewSignal[*gitx.Origin](nil), Source: cwd, List: ui.NewSignal[*gitx.WorktreeList](nil), Busy: ui.NewSignal(true), Error: ui.NewSignal(""), Creating: ui.NewSignal(false), Plan: ui.NewSignal[*gitx.Creation](nil), Parent: ui.NewSignal(""), Name: ui.NewSignal(""), Branch: ui.NewSignal("")}
 	s.Trees.Set(d)
 	go func() {
 		list, err := loadTrees(s.baseCtx, cwd)
+		managed := map[string]gitx.Origin{}
+		if p, ok := s.projects.(treeRegistry); ok && err == nil {
+			for _, t := range list.Trees {
+				if t.Main || t.Path == list.Root || t.Locked || t.Detached || t.Unavailable != "" {
+					continue
+				}
+				if origin, ok := p.ManagedOrigin(s.baseCtx, t.Path); ok && origin.Removable() {
+					managed[t.Path] = origin
+				}
+			}
+		}
 		s.postUI(func() {
 			if s.Trees.Peek() != d {
 				return
@@ -37,6 +51,7 @@ func (s *SidebarState) ShowWorktrees(cwd string) {
 				d.Error.Set(err.Error())
 				return
 			}
+			d.Managed = managed
 			d.List.Set(&list)
 		})
 	}()

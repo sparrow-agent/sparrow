@@ -23,6 +23,7 @@ import (
 	"github.com/sparrow-agent/sparrow/core/compose"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/workspace"
 )
 
 const (
@@ -158,6 +159,7 @@ type ComposerState struct {
 	decodeThumbFn func(raw []byte, maxSide int) (ui.ImageSource, error)
 
 	// UI-thread only state.
+	sessionDirs            map[string]string
 	currentSessionID       string
 	coldDraftEpoch         uint64
 	draftDirEpoch          uint64
@@ -487,6 +489,12 @@ func (s *ComposerState) SetDraftCwd(cwd string) {
 }
 func (s *ComposerState) SetTreeProject(t *TreeTarget) { s.setDraftTarget(t.Tree.Path, t) }
 func (s *ComposerState) setDraftTarget(cwd string, t *TreeTarget) {
+	leave, e := workspace.Admit()
+	if e != nil {
+		s.ErrorMsg.Set(e.Error())
+		return
+	}
+	defer leave()
 	s.draftDirEpoch++
 	s.DraftTree = t
 	s.TreePending = false
@@ -501,6 +509,12 @@ func (s *ComposerState) setDraftTarget(cwd string, t *TreeTarget) {
 // (or the user's home directory, marked as a fallback requiring confirmation
 // before first send) if no draft directory has been picked yet.
 func (s *ComposerState) SeedDefaultDraftCwd(groups []projects.ProjectView) {
+	leave, e := workspace.Admit()
+	if e != nil {
+		s.ErrorMsg.Set(e.Error())
+		return
+	}
+	defer leave()
 	if s.TreePending || strings.TrimSpace(s.DraftCwd.Peek()) != "" {
 		return
 	}
@@ -646,6 +660,7 @@ func (s *ComposerState) OnSessionDeleted(sessionID string) {
 	if sessionID == "" {
 		return
 	}
+	delete(s.sessionDirs, sessionID)
 	delete(s.draftCommands, sessionID)
 	delete(s.draftsBySession, sessionID)
 	delete(s.attachmentsBySession, sessionID)

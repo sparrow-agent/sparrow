@@ -11,6 +11,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/agent"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow/core/timeline"
+	"github.com/sparrow-agent/sparrow/core/workspace"
 )
 
 // SwitchBranch switches an idle session to targetLeafID (empty string switches
@@ -430,6 +431,11 @@ func (m *SessionManager) replayAtLeaf(sessionID, sessLeaf string, explicitRoot b
 // ForkSession forks sessionID at fromEntryID into a new independent session.
 // When opts.Cwd is empty, the source session's Cwd is inherited.
 func (m *SessionManager) ForkSession(ctx context.Context, sessionID, fromEntryID string, opts session.ForkOptions) (*session.Summary, error) {
+	leave, gateErr := workspace.Admit()
+	if gateErr != nil {
+		return nil, gateErr
+	}
+	defer leave()
 	if ctx == nil {
 		ctx = context.Background()
 	}

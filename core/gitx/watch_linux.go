@@ -1,6 +1,10 @@
 package gitx
 
-import "golang.org/x/sys/unix"
+import (
+	"fmt"
+
+	"golang.org/x/sys/unix"
+)
 
 type moves struct{ fd int }
 
@@ -14,3 +18,11 @@ func (m *moves) watch(path string) error {
 }
 func (m *moves) changed() bool { _, e := unix.Read(m.fd, make([]byte, 4096)); return e != unix.EAGAIN }
 func (m *moves) close()        { unix.Close(m.fd) }
+
+func birth(path string) string {
+	var st unix.Statx_t
+	if unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BTIME, &st) != nil || st.Mask&unix.STATX_BTIME == 0 {
+		return ""
+	}
+	return fmt.Sprint(st.Btime.Sec, ":", st.Btime.Nsec)
+}

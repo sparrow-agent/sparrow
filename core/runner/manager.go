@@ -20,6 +20,7 @@ import (
 	"github.com/sparrow-agent/sparrow/core/gitx"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/timeline"
+	"github.com/sparrow-agent/sparrow/core/workspace"
 )
 
 type sessionSubscriber struct {
@@ -247,6 +248,11 @@ func (m *SessionManager) currentCatalog() *config.Catalog {
 // CreateSession validates opts.Cwd, creates a new persisted agent session,
 // attaches event/approval plumbing, and returns its initial SessionSnapshot.
 func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) (*SessionSnapshot, error) {
+	leave, gateErr := workspace.Admit()
+	if gateErr != nil {
+		return nil, gateErr
+	}
+	defer leave()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -430,6 +436,11 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 // OpenSession returns the snapshot of an already-open session or resumes it from
 // session.Store and replays its history into a timeline.Snapshot.
 func (m *SessionManager) OpenSession(ctx context.Context, sessionID string, opts OpenOptions) (*SessionSnapshot, error) {
+	leave, gateErr := workspace.Admit()
+	if gateErr != nil {
+		return nil, gateErr
+	}
+	defer leave()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -610,6 +621,11 @@ func (m *SessionManager) Snapshot(sessionID string) (*SessionSnapshot, error) {
 // images, appends the user item immediately, and starts streaming the agent run
 // in a background goroutine.
 func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendRequest) error {
+	leave, e := workspace.Admit()
+	if e != nil {
+		return e
+	}
+	defer leave()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1236,6 +1252,11 @@ func (m *SessionManager) Compact(ctx context.Context, sessionID, instructions st
 // ReloadSession closes the existing in-memory handle (if idle), clears any
 // conflict flag, replays fresh state from session.Store, and broadcasts SessionEventReloaded.
 func (m *SessionManager) ReloadSession(ctx context.Context, sessionID string) (*SessionSnapshot, error) {
+	leave, gateErr := workspace.Admit()
+	if gateErr != nil {
+		return nil, gateErr
+	}
+	defer leave()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1319,6 +1340,11 @@ func (m *SessionManager) ReloadSession(ctx context.Context, sessionID string) (*
 // DeleteSession closes an idle session handle (if loaded) and deletes it from
 // session.Store while blocking concurrent Open/Reload for the same session ID.
 func (m *SessionManager) DeleteSession(ctx context.Context, sessionID string) error {
+	leave, gateErr := workspace.Admit()
+	if gateErr != nil {
+		return gateErr
+	}
+	defer leave()
 	if ctx == nil {
 		ctx = context.Background()
 	}
