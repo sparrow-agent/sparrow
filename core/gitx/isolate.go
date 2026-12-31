@@ -65,6 +65,17 @@ func bind(ctx context.Context, r *workspace.Root) context.Context {
 // Data-reading commands see only a private Git directory. Do not copy local
 // configuration, includes, hooks or refs. Pin HEAD to a resolved object.
 func isolate(ctx context.Context, repo Repository, dir string, execGit command) (context.Context, string, func(), error) {
+	format, e := execGit(ctx, dir, "rev-parse", "--show-object-format")
+	if e != nil || format != "sha1\n" && format != "sha256\n" {
+		return ctx, "", nil, ErrRestricted
+	}
+	shared, e := execGit(ctx, dir, "rev-parse", "--shared-index-path")
+	if e != nil {
+		return ctx, "", nil, e
+	}
+	if strings.TrimSpace(shared) != "" {
+		return ctx, "", nil, ErrSplitIndex
+	}
 	head, e := execGit(ctx, dir, "rev-parse", "--verify", "--quiet", "HEAD")
 	if e != nil {
 		return ctx, "", nil, e
@@ -94,7 +105,7 @@ func isolate(ctx context.Context, repo Repository, dir string, execGit command) 
 	if e = os.Mkdir(filepath.Join(tmp, "refs"), 0700); e == nil {
 		e = os.WriteFile(filepath.Join(tmp, "HEAD"), []byte(head+"\n"), 0600)
 	}
-	if e == nil && len(head) == 64 {
+	if e == nil && format == "sha256\n" {
 		e = os.WriteFile(filepath.Join(tmp, "config"), []byte("[core]\n repositoryformatversion = 1\n[extensions]\n objectformat = sha256\n"), 0600)
 	}
 	if e != nil {

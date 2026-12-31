@@ -13,6 +13,7 @@ import (
 )
 
 var (
+	ErrSplitIndex = errors.New("分离索引仓库暂不支持隔离审查")
 	ErrNoGit      = errors.New("未找到 Git，请检查环境诊断")
 	ErrNoRepo     = errors.New("当前目录不属于 Git 仓库")
 	ErrRestricted = errors.New("仓库配置可能调用外部程序，已停用变更审查")
@@ -103,7 +104,16 @@ func run(ctx context.Context, dir string, args ...string) (string, error) {
 func Discover(ctx context.Context, r *workspace.Root) (Repository, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return discover(bind(ctx, r), r, run)
+	o, err := observe(r.Identity().Path)
+	if err != nil {
+		return Repository{}, err
+	}
+	defer o.close()
+	repo, e := discover(bind(ctx, r), r, run)
+	if e == nil && o.changed() {
+		return Repository{}, ErrStale
+	}
+	return repo, e
 }
 func discover(ctx context.Context, r *workspace.Root, execGit command) (Repository, error) {
 	var repo Repository
@@ -142,6 +152,11 @@ func Status(ctx context.Context, r *workspace.Root) (Snapshot, error) {
 	return status(ctx, r, run)
 }
 func status(ctx context.Context, r *workspace.Root, execGit command) (Snapshot, error) {
+	o, err := observe(r.Identity().Path)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	defer o.close()
 	v := version{}
 	if e := v.add(r.Identity().Path); e != nil {
 		return Snapshot{}, e
@@ -149,6 +164,9 @@ func status(ctx context.Context, r *workspace.Root, execGit command) (Snapshot, 
 	ctx = bind(ctx, r)
 	repo, e := discover(ctx, r, execGit)
 	if e != nil {
+		return Snapshot{}, e
+	}
+	if e = o.add(repo.paths()...); e != nil {
 		return Snapshot{}, e
 	}
 	if e = v.track(repo); e != nil {
@@ -217,6 +235,9 @@ func status(ctx context.Context, r *workspace.Root, execGit command) (Snapshot, 
 	}
 	if err = v.check(); err != nil {
 		return Snapshot{}, err
+	}
+	if o.changed() {
+		return Snapshot{}, ErrStale
 	}
 	return s, r.Validate()
 }

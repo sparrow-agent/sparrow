@@ -127,3 +127,44 @@ func prepare(ctx context.Context, tmp, dir string, repo Repository, execGit comm
 	}
 	return append(env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(env)/2)), nil
 }
+
+// Git reopens absolute paths. Observe ancestor moves for the whole query
+// and discard results, even if paths were restored. This detects changes,
+// not descriptor-relative I/O or exclusion of concurrent filesystem writes.
+type observation struct {
+	*moves
+	seen map[string]bool
+}
+
+func observe(p string) (*observation, error) {
+	m, e := newMoves()
+	if e != nil {
+		return nil, ErrRestricted
+	}
+	o := &observation{m, map[string]bool{}}
+	if e = o.add(p); e != nil {
+		m.close()
+		return nil, e
+	}
+	return o, nil
+}
+func (o *observation) add(paths ...string) error {
+	for _, p := range paths {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+			return ErrRestricted
+		}
+		if o.seen[p] {
+			continue
+		}
+		if parent := filepath.Dir(p); parent != p {
+			if e := o.add(parent); e != nil {
+				return e
+			}
+		}
+		if e := o.watch(p); e != nil {
+			return ErrRestricted
+		}
+		o.seen[p] = true
+	}
+	return nil
+}

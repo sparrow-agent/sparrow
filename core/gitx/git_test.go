@@ -344,3 +344,61 @@ func TestMidStatusChanges(t *testing.T) {
 		})
 	}
 }
+
+func TestAncestorSwap(t *testing.T) {
+	parent := t.TempDir()
+	p := filepath.Join(parent, "project")
+	put(t, filepath.Join(p, "a"), "base")
+	cmd := exec.Command("git", "init", "-q")
+	cmd.Dir = p
+	if e := cmd.Run(); e != nil {
+		t.Fatal(e)
+	}
+	r := open(t, p)
+	inject := func(ctx context.Context, dir string, args ...string) (string, error) {
+		data, e := run(ctx, dir, args...)
+		if args[0] == "status" {
+			if err := os.Rename(parent, parent+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(parent+".old", parent); err != nil {
+				t.Fatal(err)
+			}
+			data += "? other-repo\x00"
+		}
+		return data, e
+	}
+	if _, e := status(t.Context(), r, inject); !errors.Is(e, ErrStale) {
+		t.Fatal(e)
+	}
+}
+func TestIndexFormats(t *testing.T) {
+	d, g := repo(t)
+	put(t, filepath.Join(d, "a"), "text")
+	g("add", "a")
+	g("update-index", "--split-index")
+	if _, e := Status(t.Context(), open(t, d)); !errors.Is(e, ErrSplitIndex) {
+		t.Fatal(e)
+	}
+	other := t.TempDir()
+	cmd := exec.Command("git", "init", "--object-format=sha256", "-q")
+	cmd.Dir = other
+	if e := cmd.Run(); e != nil {
+		t.Skip(e)
+	}
+	put(t, filepath.Join(other, "a"), "hello")
+	cmd = exec.Command("git", "add", "a")
+	cmd.Dir = other
+	if e := cmd.Run(); e != nil {
+		t.Fatal(e)
+	}
+	r := open(t, other)
+	s, e := Status(t.Context(), r)
+	if e != nil {
+		t.Fatal(e)
+	}
+	v, e := Compare(t.Context(), r, s, Staged, "a")
+	if e != nil || v.New.Text != "hello" {
+		t.Fatal(v, e)
+	}
+}

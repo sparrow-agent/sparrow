@@ -49,7 +49,21 @@ func (s Snapshot) lookup(p string, newOnly bool) (File, bool) {
 	}
 	return fallback, fallback.Path != ""
 }
-func Compare(ctx context.Context, r *workspace.Root, s Snapshot, m Mode, p string) (Comparison, error) {
+func Compare(ctx context.Context, r *workspace.Root, s Snapshot, m Mode, p string) (result Comparison, err error) {
+	o, err := observe(r.Identity().Path)
+	if err != nil {
+		return Comparison{}, err
+	}
+	defer o.close()
+	if err = o.add(s.Repository.paths()...); err != nil {
+		return Comparison{}, err
+	}
+	defer func() {
+		if err == nil && o.changed() {
+			result = Comparison{}
+			err = ErrStale
+		}
+	}()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	versionStamp := version{}
