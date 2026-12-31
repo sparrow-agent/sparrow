@@ -72,6 +72,26 @@ func TestProtectedRemoval(t *testing.T) {
 		t.Fatal("locked")
 	}
 	g("worktree", "unlock", o.Path)
+	// A normal commit and local fetch leave per-worktree Git metadata.
+	put(t, filepath.Join(o.Path, "file"), "committed")
+	g("-C", o.Path, "commit", "-qam", "topic change")
+	g("-C", o.Path, "fetch", "--no-tags", d, "HEAD")
+	target.List, e = Worktrees(ctx, src)
+	if e != nil {
+		t.Fatal(e)
+	}
+	target.Tree = target.List.Trees[1]
+	if target.Tree.Head == o.Head {
+		t.Fatal("commit missing")
+	}
+	afterCommit, e := inspect()
+	if e != nil {
+		t.Fatal(e)
+	}
+	put(t, filepath.Join(o.GitDir, "COMMIT_EDITMSG"), "edited after confirmation")
+	if e = afterCommit.Remove(ctx, func() error { return nil }); !errors.Is(e, ErrStale) {
+		t.Fatal(e)
+	}
 	clean, e := inspect()
 	if e != nil {
 		t.Fatal(e)
@@ -80,6 +100,7 @@ func TestProtectedRemoval(t *testing.T) {
 		t.Fatal(e)
 	}
 	g("rev-parse", "--verify", "refs/heads/topic")
+	g("merge-base", "--is-ancestor", target.Tree.Head, "refs/heads/topic")
 	if _, e = os.Stat(filepath.Join(d, "file")); e != nil {
 		t.Fatal(e)
 	}

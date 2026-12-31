@@ -87,7 +87,7 @@ func (p Removal) checkAdmin() error {
 			if !d.IsDir() {
 				return ErrRestricted
 			}
-		case "HEAD", "ORIG_HEAD", "commondir", "gitdir", "index", "logs/HEAD":
+		case "HEAD", "ORIG_HEAD", "COMMIT_EDITMSG", "FETCH_HEAD", "commondir", "gitdir", "index", "logs/HEAD":
 			if !d.Type().IsRegular() {
 				return ErrRestricted
 			}
@@ -181,7 +181,7 @@ func (p Removal) checkContents(ctx context.Context, r *workspace.Root, repo Repo
 		}
 		fmt.Fprintf(h, "blob %d\x00", st.Size())
 		if n, e := io.Copy(h, io.LimitReader(checkedReader{ctx, f}, st.Size()+1)); e != nil || n != st.Size() || fmt.Sprintf("%x", h.Sum(nil)) != id {
-			return fmt.Errorf("文件内容已变化 %q", name)
+			return fmt.Errorf("文件 %q 与提交的原始字节不同，请检查本地修改或换行转换设置", name)
 		}
 		delete(blobs, name)
 		return nil

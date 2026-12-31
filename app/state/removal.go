@@ -102,31 +102,37 @@ func (s *SidebarState) removalCheck(d *WorktreeDialog, t gitx.Worktree, commit b
 	d.Error.Set("")
 	d.Busy.Set(true)
 	go func() {
-		unused := func() error {
-			live, err := runner.DirectoryUses()
-			if err != nil {
-				return err
-			}
-			return workspace.CheckUses(t.Path, append(live, uses...))
-		}
-		origin, found := p.ManagedOrigin(s.baseCtx, t.Path)
+		var origin gitx.Origin
 		var inspected gitx.Removal
 		var repair bool
 		var err error
-		if !found || commit && origin != plan.Origin() {
-			err = errors.New("无法核实创建来源，请刷新")
-		} else if commit {
-			err = plan.Remove(s.baseCtx, unused)
-			if err == nil {
-				if err = p.ForgetRemoved(origin); err != nil {
-					repair = true
-					err = fmt.Errorf("工作树已移除，本地登记清理失败。%w", err)
+		func() {
+			defer release()
+			unused := func() error {
+				live, err := runner.DirectoryUses()
+				if err != nil {
+					return err
 				}
+				return workspace.CheckUses(t.Path, append(live, uses...))
 			}
-		} else if err = unused(); err == nil {
-			inspected, err = list.InspectRemoval(s.baseCtx, t, origin)
-		}
-		release()
+			var found bool
+			origin, found = p.ManagedOrigin(s.baseCtx, t.Path)
+
+			if !found || commit && origin != plan.Origin() {
+				err = errors.New("无法核实创建来源，请刷新")
+			} else if commit {
+				err = plan.Remove(s.baseCtx, unused)
+				if err == nil {
+					if err = p.ForgetRemoved(origin); err != nil {
+						repair = true
+						err = fmt.Errorf("工作树已移除，本地登记清理失败。%w", err)
+					}
+				}
+			} else if err = unused(); err == nil {
+				inspected, err = list.InspectRemoval(s.baseCtx, t, origin)
+			}
+		}()
+
 		s.postUI(func() {
 			if s.Trees.Peek() != d {
 				if err != nil {
