@@ -1,9 +1,12 @@
 package sidebar
 
 import (
+	"errors"
+	"github.com/sparrow-agent/sparrow/core/gitx"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -108,5 +111,59 @@ func TestWorktreeDialog(t *testing.T) {
 	waitFrame(t, tt, 15*time.Second, func() bool { return sb.Trees.Peek() != nil && sb.Trees.Peek().Error.Peek() != "" }, "reject swapped path")
 	if window != "" || p.registrations.Load() != 3 {
 		t.Fatal("opened replaced directory")
+	}
+}
+
+type createProjects struct{ stubProjects }
+
+func (*createProjects) RegisterCreated(gitx.Origin, func() error) error {
+	return errors.New("登记失败")
+}
+
+func TestCreateTreeRegistrationRecovery(t *testing.T) {
+	dir, e := filepath.EvalSymlinks(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	parent, e := filepath.EvalSymlinks(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "test"}} {
+		if out, e := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); e != nil {
+			t.Fatal(string(out), e)
+		}
+	}
+	sb := state.NewSidebarState(&stubRunner{}, &createProjects{}, state.SidebarOptions{})
+	sb.OpenTreeWindow = func(*state.TreeTarget) { t.Fatal("opened despite registration failure") }
+	tt := ui.NewTester(func() { ui.OnCleanup(sb.Dispose); View(sb, nil, Options{}) }, 800, 600)
+	defer tt.Close()
+	tt.Frame()
+	sb.ShowWorktrees(dir)
+	d := sb.Trees.Peek()
+	waitFrame(t, tt, 15*time.Second, func() bool { return d.List.Peek() != nil }, "load")
+	if e := tt.Click("新建 Git 工作树…"); e != nil {
+		t.Fatal(e)
+	}
+	d.Parent.Set(parent)
+	d.Name.Set("second")
+	d.Branch.Set("topic")
+	tt.SetDark(true)
+	tt.SetZoom(1.5)
+	tt.Frame()
+	sb.PlanTree(d)
+	waitFrame(t, tt, 15*time.Second, func() bool { return d.Plan.Peek() != nil || d.Error.Peek() != "" }, "plan")
+	if d.Plan.Peek() == nil || !tt.HasText("创建并在新窗口打开") {
+		t.Fatal(tt.Texts())
+	}
+	sb.CreateTree(d)
+	tt.Frame()
+	if !tt.HasText("正在创建 Git 工作树并检出文件…") {
+		t.Fatal(tt.Texts())
+	}
+	sb.CreateTree(d)
+	waitFrame(t, tt, 30*time.Second, func() bool { return !d.Busy.Peek() }, "creation")
+	if !strings.Contains(d.Error.Peek(), "打开已有工作树") || len(d.List.Peek().Trees) != 2 {
+		t.Fatal(tt.Texts())
 	}
 }

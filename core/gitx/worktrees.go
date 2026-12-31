@@ -215,8 +215,9 @@ func matchesTree(repo Repository, t Worktree) bool {
 // TreeTarget accompanies a selection through project registration, window
 // creation and the first use of a draft. It conveys no trust.
 type TreeTarget struct {
-	List WorktreeList
-	Tree Worktree
+	Origin *Origin
+	List   WorktreeList
+	Tree   Worktree
 }
 
 func (t *TreeTarget) Check(ctx context.Context, path string) error {
@@ -225,6 +226,9 @@ func (t *TreeTarget) Check(ctx context.Context, path string) error {
 	}
 	if path != t.Tree.Path {
 		return fmt.Errorf("实际工作目录为 %q，与所选工作树不符，请刷新", path)
+	}
+	if t.Origin != nil && (t.Origin.Path != path || !t.Origin.Matches(ctx)) {
+		return ErrStale
 	}
 	return t.List.Verify(ctx, t.Tree)
 }

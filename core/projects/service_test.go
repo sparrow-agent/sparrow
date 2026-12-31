@@ -3,7 +3,10 @@ package projects
 import (
 	"context"
 	"errors"
+	"github.com/sparrow-agent/sparrow/core/gitx"
+	"github.com/sparrow-agent/sparrow/core/workspace"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -360,5 +363,71 @@ func TestRegisterBroadcastAfterCommit(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("got %d broadcasts", calls)
+	}
+}
+
+func TestManagedOriginAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	d := t.TempDir()
+	parent, e := filepath.EvalSymlinks(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "base"}} {
+		if out, e := exec.Command("git", append([]string{"-C", d}, args...)...).CombinedOutput(); e != nil {
+			t.Fatal(string(out), e)
+		}
+	}
+	root, e := workspace.Open(d)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer root.Close()
+	list, e := gitx.Worktrees(ctx, root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	plan, e := list.Plan(ctx, parent, "linked", "topic")
+	if e != nil {
+		t.Fatal(e)
+	}
+	target, origin, e := plan.Create(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	registry := filepath.Join(t.TempDir(), "projects.json")
+	load := func() *Service {
+		svc, e := NewService(session.NewMemoryStore(), registry)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return svc
+	}
+	svc := load()
+	if e = svc.RegisterCreated(origin, func() error { return target.Check(ctx, origin.Path) }); e != nil {
+		t.Fatal(e)
+	}
+	svc = load()
+	if e = svc.RegisterProject(origin.Path); e != nil {
+		t.Fatal(e)
+	}
+	if got, ok := svc.ManagedOrigin(ctx, origin.Path); !ok || got != origin {
+		t.Fatal(got)
+	}
+	moved := origin.Path + "-old"
+	if e = os.Rename(origin.Path, moved); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Mkdir(origin.Path, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if _, ok := load().ManagedOrigin(ctx, origin.Path); ok {
+		t.Fatal("replaced directory claimed")
+	}
+	if e = svc.RegisterProject(origin.Path); e != nil {
+		t.Fatal(e)
+	}
+	if got := load().registry.snapshot(); len(got) != 1 || got[0].Origin != nil {
+		t.Fatal(got)
 	}
 }

@@ -8,11 +8,14 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/sparrow-agent/sparrow/core/gitx"
 )
 
 type registryRecord struct {
-	Cwd          string    `json:"cwd"`
-	RegisteredAt time.Time `json:"registeredAt"`
+	Origin       *gitx.Origin `json:"origin,omitempty"`
+	Cwd          string       `json:"cwd"`
+	RegisteredAt time.Time    `json:"registeredAt"`
 }
 
 type registryFile struct {
@@ -56,13 +59,13 @@ func newProjectRegistry(path string) (*projectRegistry, error) {
 		key := normalizeCwd(cleaned)
 		r.entries[key] = registryRecord{
 			Cwd:          cleaned,
-			RegisteredAt: rec.RegisteredAt,
+			RegisteredAt: rec.RegisteredAt, Origin: rec.Origin,
 		}
 	}
 	return r, nil
 }
 
-func (r *projectRegistry) register(cwd string, now time.Time, check func() error) error {
+func (r *projectRegistry) register(cwd string, now time.Time, check func() error, origin *gitx.Origin) error {
 	cleaned := filepath.Clean(cwd)
 	key := cleaned
 	if check == nil {
@@ -80,7 +83,10 @@ func (r *projectRegistry) register(cwd string, now time.Time, check func() error
 	for k, v := range r.entries {
 		next[k] = v
 	}
-	next[key] = registryRecord{
+	if prev := next[key].Origin; origin == nil && prev != nil && prev.Path == cleaned && prev.SameDirectories() {
+		origin = prev
+	}
+	next[key] = registryRecord{Origin: origin,
 		Cwd:          cleaned,
 		RegisteredAt: now.UTC(),
 	}

@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sparrow-agent/sparrow/core/gitx"
+
 	"github.com/sparrow-agent/sparrow-agent/session"
 )
 
@@ -65,11 +67,17 @@ func (s *Service) RegisterProject(cwd string) error {
 
 // RegisterChecked validates a selected identity under the registry lock.
 func (s *Service) RegisterChecked(cwd string, check func() error) error {
+	return s.register(cwd, check, nil)
+}
+func (s *Service) RegisterCreated(origin gitx.Origin, check func() error) error {
+	return s.register(origin.Path, check, &origin)
+}
+func (s *Service) register(cwd string, check func() error, origin *gitx.Origin) error {
 	trimmed := strings.TrimSpace(cwd)
 	if trimmed == "" {
 		return fmt.Errorf("projects: project directory must not be empty")
 	}
-	if err := s.registry.register(trimmed, s.clock(), check); err != nil {
+	if err := s.registry.register(trimmed, s.clock(), check, origin); err != nil {
 		return err
 	}
 	s.subMu.Lock()
@@ -325,4 +333,14 @@ func dirExists(cwd string) bool {
 	}
 	info, err := os.Stat(cwd)
 	return err == nil && info.IsDir()
+}
+
+// ManagedOrigin is only a claim after restart until Git verifies both links.
+func (s *Service) ManagedOrigin(ctx context.Context, path string) (gitx.Origin, bool) {
+	for _, rec := range s.registry.snapshot() {
+		if rec.Cwd == path && rec.Origin != nil && rec.Origin.Path == path && rec.Origin.Matches(ctx) {
+			return *rec.Origin, true
+		}
+	}
+	return gitx.Origin{}, false
 }

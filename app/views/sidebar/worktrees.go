@@ -11,7 +11,7 @@ import (
 	"github.com/sparrow-agent/sparrow/core/gitx"
 )
 
-func renderWorktrees(sb *state.SidebarState, after func()) {
+func renderWorktrees(sb *state.SidebarState, after func(), pick func(string, func(string))) {
 	ui.DialogFor(sb.Trees, func(d *state.WorktreeDialog, panel ui.Element) {
 		panel.Style(s.Width(620), s.MaxWidth(s.Percent(92)), s.MaxHeight(s.Percent(85)), s.Padding(18), s.Gap(10))
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -19,7 +19,14 @@ func renderWorktrees(sb *state.SidebarState, after func()) {
 			ui.Button("刷新").Disabled(d.Busy).OnClick(func() { sb.ShowWorktrees(d.Source) })
 			ui.Button("关闭").OnClick(func() { sb.Trees.Set(nil) })
 		})
-		ui.Show(d.Busy.Get, func() { ui.Text("正在核对工作树…") })
+		ui.Show(d.Busy.Get, func() {
+			ui.Text(func() string {
+				if d.Plan.Get() != nil {
+					return "正在创建 Git 工作树并检出文件…"
+				}
+				return "正在核对工作树…"
+			})
+		})
 		ui.Show(func() bool { return d.Error.Get() != "" }, func() { ui.Text(d.Error.Get).Style(s.TextColor(s.Palette.Danger)) })
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.MaxHeight(380)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
@@ -32,6 +39,11 @@ func renderWorktrees(sb *state.SidebarState, after func()) {
 						ui.Text("当前项目仅包含 " + d.Source + "。打开后将使用所选工作树的完整目录。").Style(s.TextColor(s.Palette.Warning))
 					}
 					ui.Text("源仓库 " + list.Root).Style(theme.TypeMeta)
+					if d.Creating.Get() {
+						renderCreation(sb, d, pick)
+						return
+					}
+					ui.Button("新建 Git 工作树…").Disabled(d.Busy).OnClick(func() { d.Error.Set(""); d.Creating.Set(true) })
 					groups := sb.Groups.Get()
 					for _, t := range list.Trees {
 						ui.Column().Style(s.Width(s.Fill), s.Padding(10), s.Gap(5), s.Background(s.Palette.Surface), s.Radius(8)).Children(func() {
@@ -89,4 +101,29 @@ func treeLabel(t gitx.Worktree) string {
 		parts = append(parts, "可清理 "+t.PruneReason)
 	}
 	return strings.Join(parts, " · ")
+}
+
+func renderCreation(sb *state.SidebarState, d *state.WorktreeDialog, pick func(string, func(string))) {
+	if plan := d.Plan.Get(); plan != nil {
+		ui.Text("基准提交 " + plan.Head())
+		ui.Text("新 Git 分支 " + plan.Branch())
+		ui.Text("目标目录 " + plan.Path())
+		ui.Text("只检出基准提交。源目录未提交的改动、未跟踪和被忽略的文件不会复制。工作树共享 Git 对象与引用。").Style(s.TextColor(s.Palette.Warning))
+		ui.Button("取消").Disabled(d.Busy).OnClick(func() { d.Plan.Set(nil) })
+		ui.PrimaryButton("创建并在新窗口打开").Disabled(d.Busy).OnClick(func() { sb.CreateTree(d) })
+		return
+	}
+	ui.Text("从当前 HEAD 新建 Git 分支")
+	ui.TextInput(d.Branch).Placeholder("新 Git 分支名").Disabled(d.Busy)
+	ui.Button("选择仓库外的父目录…").Disabled(d.Busy).OnClick(func() {
+		pick("选择父目录", func(p string) {
+			if sb.Trees.Peek() == d && !d.Busy.Peek() && d.Plan.Peek() == nil {
+				d.Parent.Set(p)
+			}
+		})
+	})
+	ui.Text(d.Parent.Get)
+	ui.TextInput(d.Name).Placeholder("新目录名").Disabled(d.Busy)
+	ui.Button("返回列表").Disabled(d.Busy).OnClick(func() { d.Error.Set(""); d.Creating.Set(false) })
+	ui.Button("核对创建信息").Disabled(d.Busy).OnClick(func() { sb.PlanTree(d) })
 }
