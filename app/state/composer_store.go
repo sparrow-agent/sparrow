@@ -1033,18 +1033,30 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 		if err == nil {
 			ctx := s.baseCtx
 			if tree != nil {
-				ctx = context.WithValue(ctx, draftTreeKey{}, tree)
+				ctx = runner.WithTreeTarget(ctx, tree)
 			}
 			snap, err = launcher.CreateSession(ctx, cwd, sel)
 			if err == nil && tree != nil {
 				err = tree.Check(ctx, snap.Cwd)
 			}
 		}
+		if err == nil && tree != nil {
+			err = s.runner.Send(runner.WithTreeTarget(s.baseCtx, tree), snap.SessionID, req)
+		}
 		if err != nil {
 			s.postUI(func() {
 				delete(s.submittingBySession, "")
 				s.Submitting.Set(s.submittingBySession[s.currentSessionID])
 				msg := "新建会话失败：" + err.Error()
+				if tree != nil && snap != nil {
+					msg = fmt.Sprintf("会话 %s 已创建，首次发送未完成。草稿已保留，请从侧栏核对会话或删除空会话，重新选择工作树后再试。%s", snap.SessionID, err)
+					if s.DraftTree == tree {
+						s.TreePending = true
+					}
+					if launcher.RefreshList != nil {
+						launcher.RefreshList()
+					}
+				}
 				if s.currentSessionID == "" {
 					s.ErrorMsg.Set(msg)
 				}
@@ -1055,7 +1067,10 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 			return
 		}
 
-		sendErr := s.runner.Send(s.baseCtx, snap.SessionID, req)
+		var sendErr error
+		if tree == nil {
+			sendErr = s.runner.Send(s.baseCtx, snap.SessionID, req)
+		}
 		s.postUI(func() {
 			delete(s.submittingBySession, "")
 			s.Submitting.Set(s.submittingBySession[s.currentSessionID])

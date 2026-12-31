@@ -9,7 +9,6 @@ import (
 	ws "github.com/sparrow-agent/sparrow/core/workspace"
 )
 
-type draftTreeKey struct{}
 type FileTarget struct {
 	Tree         *TreeTarget
 	Session, Dir string

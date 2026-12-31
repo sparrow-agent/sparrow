@@ -158,7 +158,7 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 		BeginNavigation:    app.Sidebar.NextNavigation,
 		IsLatestNavigation: app.Sidebar.IsLatestNavigation,
 		CreateSession: func(ctx context.Context, cwd string, sel ModelSelection) (*runner.SessionSnapshot, error) {
-			if tree, _ := ctx.Value(draftTreeKey{}).(*TreeTarget); tree != nil {
+			if tree := runner.SelectedTree(ctx); tree != nil {
 				if e := tree.Check(ctx, cwd); e != nil {
 					return nil, e
 				}

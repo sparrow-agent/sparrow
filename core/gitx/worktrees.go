@@ -281,6 +281,8 @@ func (t *TreeTarget) Handoff(ctx context.Context, path string) (func() bool, err
 	}
 	if e = o.add(t.List.CommonDir); e == nil {
 		e = t.Check(ctx, path)
+	} else {
+		e = ErrStale
 	}
 	if e != nil {
 		o.close()

@@ -3,7 +3,10 @@ package state
 import (
 	"context"
 	"errors"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1035,5 +1038,40 @@ func TestFirstSendRacedByOtherWorkspace(t *testing.T) {
 				t.Fatal("draft or owner lost")
 			}
 		})
+	}
+}
+
+func TestCreatedTreeChangedBeforeSend(t *testing.T) {
+	dir, e := filepath.EvalSymlinks(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := exec.Command("git", "init", "-q", dir).Run(); e != nil {
+		t.Fatal(e)
+	}
+	list, e := loadTrees(t.Context(), dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	fr := &draftFirstRunner{interleavedConfigRunner: *newInterleavedConfigRunner(), createFn: func(context.Context, runner.CreateOptions) (*runner.SessionSnapshot, error) {
+		if err := exec.Command("git", "-C", dir, "symbolic-ref", "HEAD", "refs/heads/changed").Run(); err != nil {
+			return nil, err
+		}
+		return &runner.SessionSnapshot{SessionID: "published", Cwd: dir}, nil
+	}}
+	models := []config.ModelEntry{{ID: "gpt-4o", Provider: "gw-a"}}
+	app := NewAppStoreWithConfig(fr, &fakeSidebarProjects{}, config.Config{Model: "gpt-4o", Provider: "gw-a", Models: models}, config.NewCatalog(models))
+	tt := ui.NewTester(func() { app.Bind(ui.Current()); ui.OnCleanup(app.Dispose) }, 600, 400)
+	defer tt.Close()
+	tt.Frame()
+	c := app.Composer
+	c.SetTreeProject(&TreeTarget{List: list, Tree: list.Trees[0]})
+	c.Draft.Set("keep")
+	c.Attachments.Set([]*ImageAttachment{{ID: "image"}})
+	c.SubmitSend()
+	c.ConfirmDraftDirAndSend()
+	waitFor(t, tt, 15*time.Second, func() bool { return strings.Contains(c.ErrorMsg.Peek(), "published") }, "published session recovery")
+	if app.Chat.SessionID.Peek() != "" || c.Draft.Peek() != "keep" || len(c.Attachments.Peek()) != 1 || !c.TreePending || len(fr.sendCalls) != 0 {
+		t.Fatal("draft consumed or session bound")
 	}
 }

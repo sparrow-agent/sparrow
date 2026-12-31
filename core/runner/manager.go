@@ -17,6 +17,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow-agent/trust"
 	"github.com/sparrow-agent/sparrow/core/compose"
+	"github.com/sparrow-agent/sparrow/core/gitx"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/timeline"
 )
@@ -678,6 +679,18 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 		return err
 	}
 
+	// Content preparation may involve files, extensions and image scaling.
+	// Verify after it, then observe directory moves up to SDK admission.
+	var consume func() bool
+	var admitted chan error
+	if tree := SelectedTree(ctx); tree != nil {
+		consume, err = tree.Handoff(ctx, sess.WorkingDir())
+		if err != nil {
+			releaseBusy()
+			return err
+		}
+		admitted = make(chan error, 1)
+	}
 	runCtx, runCancel := context.WithCancel(m.baseCtx)
 	runDone := make(chan struct{})
 
@@ -755,6 +768,14 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 		defer close(runDone)
 		defer runCancel()
 
+		if consume != nil {
+			if !consume() {
+				admitted <- gitx.ErrStale
+				ms.finishRun(gitx.ErrStale)
+				return
+			}
+			admitted <- runCtx.Err()
+		}
 		if err := runCtx.Err(); err != nil {
 			ms.finishRun(err)
 			return
@@ -767,6 +788,9 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 		ms.flushEvents()
 	}
 
+	if admitted != nil {
+		return <-admitted
+	}
 	return nil
 }
 
