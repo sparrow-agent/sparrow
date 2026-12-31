@@ -230,3 +230,6 @@ func (r *Root) Identity() Identity { return Identity{r.dir.Name(), r.id} }
 func (id Identity) Same(other Identity) bool {
 	return id.Path == other.Path && os.SameFile(id.info, other.info)
 }
+
+// Validate checks that the confirmed path still names the opened directory.
+func (r *Root) Validate() error { return r.check() }
