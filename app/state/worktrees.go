@@ -66,6 +66,13 @@ func (s *SidebarState) OpenWorktree(d *WorktreeDialog, t gitx.Worktree, id strin
 	s.mu.Unlock()
 	go func() {
 		target := &TreeTarget{List: *list, Tree: t}
+		if p, ok := s.projects.(interface {
+			ManagedOrigin(context.Context, string) (gitx.Origin, bool)
+		}); ok {
+			if origin, verified := p.ManagedOrigin(s.baseCtx, t.Path); verified {
+				target.Origin = &origin
+			}
+		}
 		check := func() error { return target.Check(s.baseCtx, t.Path) }
 		var consume func() bool
 		err := check()

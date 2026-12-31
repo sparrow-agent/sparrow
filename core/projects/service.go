@@ -334,3 +334,13 @@ func dirExists(cwd string) bool {
 	info, err := os.Stat(cwd)
 	return err == nil && info.IsDir()
 }
+
+// ManagedOrigin is only a claim after restart until Git verifies both links.
+func (s *Service) ManagedOrigin(ctx context.Context, path string) (gitx.Origin, bool) {
+	for _, rec := range s.registry.snapshot() {
+		if rec.Cwd == path && rec.Origin != nil && rec.Origin.Path == path && rec.Origin.Matches(ctx) {
+			return *rec.Origin, true
+		}
+	}
+	return gitx.Origin{}, false
+}

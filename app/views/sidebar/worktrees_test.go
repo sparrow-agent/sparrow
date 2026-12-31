@@ -157,6 +157,10 @@ func TestCreateTreeRegistrationRecovery(t *testing.T) {
 		t.Fatal(tt.Texts())
 	}
 	sb.CreateTree(d)
+	tt.Frame()
+	if !tt.HasText("正在创建 Git 工作树并检出文件…") {
+		t.Fatal(tt.Texts())
+	}
 	sb.CreateTree(d)
 	waitFrame(t, tt, 30*time.Second, func() bool { return !d.Busy.Peek() }, "creation")
 	if !strings.Contains(d.Error.Peek(), "打开已有工作树") || len(d.List.Peek().Trees) != 2 {

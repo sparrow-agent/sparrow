@@ -19,7 +19,14 @@ func renderWorktrees(sb *state.SidebarState, after func(), pick func(string, fun
 			ui.Button("刷新").Disabled(d.Busy).OnClick(func() { sb.ShowWorktrees(d.Source) })
 			ui.Button("关闭").OnClick(func() { sb.Trees.Set(nil) })
 		})
-		ui.Show(d.Busy.Get, func() { ui.Text("正在核对工作树…") })
+		ui.Show(d.Busy.Get, func() {
+			ui.Text(func() string {
+				if d.Plan.Get() != nil {
+					return "正在创建 Git 工作树并检出文件…"
+				}
+				return "正在核对工作树…"
+			})
+		})
 		ui.Show(func() bool { return d.Error.Get() != "" }, func() { ui.Text(d.Error.Get).Style(s.TextColor(s.Palette.Danger)) })
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.MaxHeight(380)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {

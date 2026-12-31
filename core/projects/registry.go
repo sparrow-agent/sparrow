@@ -83,8 +83,8 @@ func (r *projectRegistry) register(cwd string, now time.Time, check func() error
 	for k, v := range r.entries {
 		next[k] = v
 	}
-	if origin == nil {
-		origin = next[key].Origin
+	if prev := next[key].Origin; origin == nil && prev != nil && prev.Path == cleaned && prev.SameDirectories() {
+		origin = prev
 	}
 	next[key] = registryRecord{Origin: origin,
 		Cwd:          cleaned,

@@ -45,7 +45,7 @@ func (l WorktreeList) Plan(ctx context.Context, parent, name, branch string) (Cr
 	var p Creation
 	for _, t := range l.Trees {
 		if t.Path == l.Root {
-			p.source = TreeTarget{l, t}
+			p.source = TreeTarget{List: l, Tree: t}
 			break
 		}
 	}
@@ -81,24 +81,21 @@ func (p Creation) check(ctx context.Context) error {
 		return errors.New("目标必须是全新目录")
 	}
 	for dir := parent; ; dir = filepath.Dir(dir) {
-		for _, file := range []string{".git", "HEAD"} {
-			if _, e = os.Lstat(filepath.Join(dir, file)); !os.IsNotExist(e) {
-				return errors.New("请在 Git 仓库以外选择父目录")
-			}
+		inside, err := repositoryMarker(dir)
+		if err != nil {
+			return fmt.Errorf("无法核对父目录 %s：%w", dir, err)
+		}
+		if inside {
+			return errors.New("请在 Git 仓库以外选择父目录")
 		}
 		if filepath.Dir(dir) == dir {
 			break
 		}
 	}
 	l := p.source.List
-	freshRoot, e := workspace.Open(l.source.Path)
+	fresh, e := p.enumerate(ctx)
 	if e != nil {
 		return e
-	}
-	defer freshRoot.Close()
-	fresh, e := Worktrees(ctx, freshRoot)
-	if e != nil || fresh.Repository != l.Repository {
-		return ErrStale
 	}
 	for _, t := range fresh.Trees {
 		if t.Path == p.path || strings.HasPrefix(p.path, t.Path+"/") || strings.HasPrefix(t.Path, p.path+"/") {
@@ -230,14 +227,14 @@ func (p Creation) Create(ctx context.Context) (TreeTarget, Origin, error) {
 	if e = checkout(ctx, dst, got, p.Head()); e != nil {
 		return zero, origin, p.residual(e)
 	}
-	list, e := Worktrees(ctx, src)
+	list, e := p.enumerate(ctx)
 	if e != nil {
 		return zero, origin, p.residual(e)
 	}
 	for _, t := range list.Trees {
 		if t.Path == p.path && t.id == id && t.Head == p.Head() && t.Branch == p.branch && list.Repository == repo && list.Verify(ctx, t) == nil {
 			origin = Origin{p.path, id, got.GitDir, got.pinned[1], got.CommonDir, got.pinned[2], p.branch, p.Head()}
-			return TreeTarget{list, t}, origin, nil
+			return TreeTarget{List: list, Tree: t, Origin: &origin}, origin, nil
 		}
 	}
 	return zero, origin, p.residual(ErrStale)
@@ -277,9 +274,9 @@ func (p Creation) residual(cause error) error {
 		disk = "目录不存在"
 	}
 	branch, registered := "分支状态未知", "登记状态未知"
-	if src, e := workspace.Open(p.source.List.Root); e == nil {
+	if src, e := workspace.Open(p.source.List.source.Path); e == nil {
 		defer src.Close()
-		if list, e := Worktrees(ctx, src); e == nil && list.Repository == p.source.List.Repository {
+		if list, e := Worktrees(ctx, src); e == nil && list.Repository == p.source.List.Repository && src.Identity().Same(p.source.List.source) {
 			registered = "未登记"
 			for _, t := range list.Trees {
 				if t.Path == p.path {
@@ -287,7 +284,7 @@ func (p Creation) residual(cause error) error {
 					break
 				}
 			}
-			if v, e := run(bind(ctx, src), list.Root, "rev-parse", "--verify", "--quiet", "refs/heads/"+p.branch); e == nil {
+			if v, e := run(bind(ctx, src), src.Identity().Path, "rev-parse", "--verify", "--quiet", "refs/heads/"+p.branch); e == nil {
 				branch = "分支不存在"
 				if v != "" {
 					branch = "分支存在"
@@ -296,4 +293,72 @@ func (p Creation) residual(cause error) error {
 		}
 	}
 	return fmt.Errorf("创建未完成，%s（%s，%s），%s（%s）。请先检查现场。%w", p.path, disk, registered, p.branch, branch, cause)
+}
+
+// Keep the original project's prefix and identity when refreshing. Mutation
+// commands still run at the repository root, with a separate cwd guard.
+func (p Creation) enumerate(ctx context.Context) (WorktreeList, error) {
+	src, e := workspace.Open(p.source.List.source.Path)
+	if e != nil {
+		return WorktreeList{}, e
+	}
+	defer src.Close()
+	if !src.Identity().Same(p.source.List.source) {
+		return WorktreeList{}, ErrStale
+	}
+	list, e := Worktrees(ctx, src)
+	if e != nil {
+		return WorktreeList{}, e
+	}
+	if list.Repository != p.source.List.Repository {
+		return WorktreeList{}, ErrStale
+	}
+	return list, nil
+}
+
+func repositoryMarker(dir string) (bool, error) {
+	if _, e := os.Lstat(filepath.Join(dir, ".git")); !os.IsNotExist(e) {
+		return e == nil, e
+	}
+	for _, name := range []string{"HEAD", "objects", "refs"} {
+		info, e := os.Stat(filepath.Join(dir, name))
+		if os.IsNotExist(e) {
+			return false, nil
+		}
+		if e != nil {
+			return false, e
+		}
+		if (name == "HEAD" && !info.Mode().IsRegular()) || (name != "HEAD" && !info.IsDir()) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// Matches checks the linked worktree's identity independently of its current
+// branch and commit, which can legitimately change after creation.
+func (o Origin) Matches(ctx context.Context) bool {
+	if !o.SameDirectories() {
+		return false
+	}
+	r, e := workspace.Open(o.Path)
+	if e != nil {
+		return false
+	}
+	defer r.Close()
+	repo, e := Discover(ctx, r)
+	return e == nil && repo.Root == o.Path && repo.CommonDir == o.CommonDir && repo.GitDir == o.GitDir && repo.pinned[0] == o.RootID && repo.pinned[1] == o.GitID && repo.pinned[2] == o.CommonID && matchesTree(repo, Worktree{Path: o.Path})
+}
+func (o Origin) SameDirectories() bool {
+	for _, pair := range [][2]string{{o.Path, o.RootID}, {o.GitDir, o.GitID}, {o.CommonDir, o.CommonID}} {
+		id, e := dirID(pair[0])
+		if e != nil || id != pair[1] {
+			return false
+		}
+		real, e := filepath.EvalSymlinks(pair[0])
+		if e != nil || real != pair[0] {
+			return false
+		}
+	}
+	return true
 }
