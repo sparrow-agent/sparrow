@@ -119,6 +119,10 @@ type AssistantItem struct {
 
 // ToolCallItem holds payload data for an ItemToolCall timeline entry.
 type ToolCallItem struct {
+	ResultEntry      string          `json:"-"`
+	ResultMatched    bool            `json:"-"`
+	History          bool            `json:"-"`
+	SourceDir        string          `json:"-"`
 	ToolCallID       string          `json:"toolCallId"`
 	ToolName         string          `json:"toolName"`
 	Arguments        json.RawMessage `json:"arguments,omitempty"`

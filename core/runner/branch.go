@@ -69,7 +69,7 @@ func (m *SessionManager) SwitchBranch(ctx context.Context, sessionID, targetLeaf
 
 	sessLeaf := sess.LeafID()
 	explicitRoot := targetLeafID == "" && sessLeaf == ""
-	replayed, postStamp, err := m.replayAtLeaf(sessionID, sessLeaf, explicitRoot, sess.Provider(), sess.Model())
+	replayed, postStamp, err := m.replayAtLeaf(sessionID, sessLeaf, explicitRoot, ms.cwd, sess.Provider(), sess.Model())
 	if err != nil {
 		ms.abortIdleWriteOp()
 		return nil, err
@@ -291,7 +291,7 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 		}
 	}
 
-	replayed, postStamp, err := m.replayAtLeaf(sessionID, sessLeaf, explicitRoot, newProvider, newModel)
+	replayed, postStamp, err := m.replayAtLeaf(sessionID, sessLeaf, explicitRoot, ms.cwd, newProvider, newModel)
 	if err != nil {
 		ms.abortIdleWriteOp()
 		return err
@@ -402,7 +402,7 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 	return nil
 }
 
-func (m *SessionManager) replayAtLeaf(sessionID, sessLeaf string, explicitRoot bool, provider, model string) (timeline.Snapshot, storeStamp, error) {
+func (m *SessionManager) replayAtLeaf(sessionID, sessLeaf string, explicitRoot bool, cwd, provider, model string) (timeline.Snapshot, storeStamp, error) {
 	tr, getErr := m.store.Get(sessionID)
 	if getErr != nil {
 		return timeline.Snapshot{}, storeStamp{}, getErr
@@ -422,6 +422,7 @@ func (m *SessionManager) replayAtLeaf(sessionID, sessLeaf string, explicitRoot b
 	if win := m.lookupContextWindow(provider, model); win > 0 {
 		timeline.ApplyContextWindow(&replayed.Usage, win)
 	}
+	m.restoreProofs(sessionID, cwd, replayed)
 	postStamp := stampFromTranscriptAt(tr, sessLeaf, explicitRoot)
 	return replayed, postStamp, nil
 }

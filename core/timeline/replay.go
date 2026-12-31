@@ -156,11 +156,11 @@ func FromTranscriptAtLeaf(tr *session.Transcript, res *session.BranchResolution,
 							Kind:          ItemToolCall,
 							Timestamp:     e.Timestamp,
 							ToolCall: &ToolCallItem{
-								ToolCallID: callID,
-								ToolName:   b.Name,
-								Arguments:  cloneRaw(b.Arguments),
-								Status:     ToolCompleted,
-								StartedAt:  e.Timestamp,
+								ToolCallID: callID, History: true,
+								ToolName:  b.Name,
+								Arguments: cloneRaw(b.Arguments),
+								Status:    ToolCompleted,
+								StartedAt: e.Timestamp,
 							},
 						})
 					}
@@ -207,6 +207,8 @@ func FromTranscriptAtLeaf(tr *session.Transcript, res *session.BranchResolution,
 						tc.FinalOutput = output
 						tc.IsError = msg.IsError
 						tc.Status = status
+						tc.ResultEntry = e.ID
+						tc.ResultMatched = !msg.IsError && (msg.ToolName == "" || msg.ToolName == tc.ToolName)
 						tc.EndedAt = e.Timestamp
 						delete(unmatched, msg.ToolCallID)
 						continue

@@ -31,6 +31,7 @@ type fileMemory struct {
 	Selected  *ui.Signal[string]
 }
 type Files struct {
+	Review *Review
 	*fileMemory
 	Preview                *ui.Signal[*FilePreview]
 	pending                fileSource
@@ -52,13 +53,15 @@ type Files struct {
 }
 
 func NewFiles() *Files {
-	return &Files{
+	f := &Files{
 		Actual: ui.NewSignal(""), Preview: ui.NewSignal[*FilePreview](nil),
 		Active: ui.NewSignal(false), Confirm: ui.NewSignal(false), Local: ui.NewSignal(false),
 		Message: ui.NewSignal(""), revision: ui.NewSignal(0),
 		history: make(map[FileTarget]*fileMemory), post: ui.Current().Post,
 		open: func(p string) (fileSource, error) { return ws.Open(p) },
 	}
+	f.Review = newReview(f)
+	return f
 }
 func (f *Files) Dispose() {
 	if f.cancel != nil {
@@ -67,10 +70,17 @@ func (f *Files) Dispose() {
 	f.source = nil
 	f.pending = nil
 }
-func (f *Files) Exit() { f.Dispose(); f.Active.Set(false); f.Preview.Set(nil); f.cache = nil }
+func (f *Files) Exit() {
+	f.Review.FilesTab()
+	f.Dispose()
+	f.Active.Set(false)
+	f.Preview.Set(nil)
+	f.cache = nil
+}
 func (f *Files) Start(t FileTarget, confirmed bool) {
 	f.Dispose()
 	f.ReturnToTree()
+	f.Review.FilesTab()
 	f.Target = t
 	f.Actual.Set("")
 	for k := range f.history {
@@ -103,6 +113,7 @@ func (f *Files) Start(t FileTarget, confirmed bool) {
 				return
 			}
 			if e != nil {
+				f.Review.FilesTab()
 				f.revoked = true
 				f.Message.Set("目录不可用，请返回对话重新选择：" + e.Error())
 				return
@@ -111,6 +122,7 @@ func (f *Files) Start(t FileTarget, confirmed bool) {
 			if real, ok := root.(*ws.Root); ok {
 				id := real.Identity()
 				if f.revoked || f.identity.Path != "" && !f.identity.Same(id) {
+					f.Review.FilesTab()
 					f.revoked = true
 					f.pending = root
 					f.Actual.Set(id.Path)
@@ -145,7 +157,9 @@ func (f *Files) ConfirmRoot() {
 func (f *Files) attach(root fileSource) {
 	f.source = root
 	f.stopListing()
-	if f.Last != "" {
+	if f.Review.Visible.Peek() {
+		f.Review.Refresh()
+	} else if f.Last != "" {
 		f.Read(f.Last, 0)
 	}
 	f.Load(".")
@@ -200,6 +214,7 @@ func (f *Files) Load(p string) {
 			defer f.bump()
 			if e != nil {
 				if errors.Is(e, ws.ErrRootChanged) {
+					f.Review.FilesTab()
 					f.revoked = true
 					f.Dispose()
 					f.cache = nil
@@ -258,6 +273,7 @@ func (f *Files) Read(p string, line int) {
 			v := &FilePreview{Path: p, Line: line}
 			if err != nil {
 				if errors.Is(err, ws.ErrRootChanged) {
+					f.Review.FilesTab()
 					f.revoked = true
 					f.Dispose()
 					f.cache = nil

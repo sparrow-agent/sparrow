@@ -72,17 +72,18 @@ type ApprovalRowState struct {
 
 // ToolRowState holds reactive fields for a tool call card.
 type ToolRowState struct {
-	ToolCallID       string
-	ToolName         string
-	Summary          string
-	Arguments        string
-	Output           string
-	SubagentActivity string
-	SubagentTokens   int
-	Status           timeline.ToolStatus
-	IsError          bool
-	StartedAt        time.Time
-	EndedAt          time.Time
+	ReviewPath, ReviewReason, ReviewSession, ReviewDir string
+	ToolCallID                                         string
+	ToolName                                           string
+	Summary                                            string
+	Arguments                                          string
+	Output                                             string
+	SubagentActivity                                   string
+	SubagentTokens                                     int
+	Status                                             timeline.ToolStatus
+	IsError                                            bool
+	StartedAt                                          time.Time
+	EndedAt                                            time.Time
 }
 
 // TimelineRow is a ui.List row object with immutable identity (ID, Kind) and
@@ -1640,7 +1641,9 @@ func (s *ChatState) populateRow(gen uint64, row *TimelineRow, item timeline.Item
 		if tc.FinalOutput != "" || tc.Status == timeline.ToolCompleted || tc.Status == timeline.ToolError {
 			output = tc.FinalOutput
 		}
+		reviewPath, reason := tc.ReviewPath(s.Cwd.Peek())
 		row.Tool.Set(ToolRowState{
+			ReviewPath: reviewPath, ReviewReason: reason, ReviewSession: s.SessionID.Peek(), ReviewDir: s.Cwd.Peek(),
 			ToolCallID:       tc.ToolCallID,
 			ToolName:         tc.ToolName,
 			Summary:          ExtractToolSummary(tc.ToolName, tc.Arguments),

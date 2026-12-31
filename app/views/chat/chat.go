@@ -22,6 +22,7 @@ import (
 
 // Options configures optional host integrations for the chat view.
 type Options struct {
+	OnReview           func(*state.TimelineRow, func())
 	OnFiles            func()
 	RegisterFilesFocus func(func())
 	SaveFile           func(mygo.SaveDialogOptions) (string, error)
@@ -418,7 +419,24 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), opts Options, o
 						case timeline.ItemAssistant:
 							components.AssistantMarkdown(row, mdOpts, msgActions)
 						case timeline.ItemToolCall:
-							components.ToolCallCard(row, toggleRow)
+							var review func(func())
+							if opts.OnReview != nil {
+								review = func(focus func()) {
+									opts.OnReview(row, func() {
+										if list == nil || !list.Valid() {
+											return
+										}
+										for i, it := range chat.Items.Peek() {
+											if it == row {
+												list.ScrollTo(i, s.Center)
+												ui.AfterFrame(focus)
+												return
+											}
+										}
+									})
+								}
+							}
+							components.ToolCallCard(row, toggleRow, review)
 						case timeline.ItemApproval:
 							components.ApprovalCard(row, chat.ResolveApproval)
 						case timeline.ItemNotice:
