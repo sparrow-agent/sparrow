@@ -39,17 +39,17 @@ func (f File) Staged() bool   { return !f.Untracked && len(f.XY) == 2 && f.XY[0]
 func (f File) Unstaged() bool { return !f.Untracked && len(f.XY) == 2 && f.XY[1] != '.' }
 
 type capped struct {
-	bytes.Buffer
+	buf      bytes.Buffer
 	limit    int
 	overflow bool
 }
 
 func (c *capped) Write(p []byte) (int, error) {
-	if len(p) > c.limit-c.Len() {
+	if len(p) > c.limit-c.buf.Len() {
 		c.overflow = true
 		return 0, ErrLimit
 	}
-	return c.Buffer.Write(p)
+	return c.buf.Write(p)
 }
 
 type command func(context.Context, string, ...string) (string, error)
@@ -77,12 +77,12 @@ func run(ctx context.Context, dir string, args ...string) (string, error) {
 		return "", ErrLimit
 	}
 	if e != nil {
-		if strings.HasPrefix(diag.String(), "fatal: not a git repository (or any of the parent directories)") {
+		if strings.HasPrefix(diag.buf.String(), "fatal: not a git repository (or any of the parent directories)") {
 			return "", ErrNoRepo
 		}
 		return "", errors.New("Git 无法读取仓库，请检查权限和配置")
 	}
-	return out.String(), nil
+	return out.buf.String(), nil
 }
 
 func Discover(ctx context.Context, r *workspace.Root) (Repository, error) {
