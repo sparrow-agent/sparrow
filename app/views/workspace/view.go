@@ -46,8 +46,10 @@ func View(f *state.Files, a *state.AppStore, back, sidebar func(), hidden, narro
 		}, func() {
 			ui.Show(func() bool { return f.Message.Get() != "" }, func() { ui.Text(f.Message) })
 			ui.Show(f.Local, func() { ui.Text("仅应用本地忽略规则，无法核对 Git 已跟踪文件。") })
+			location(f, narrow)
 			ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
 				tree(f, narrow)
+				preview(f, narrow)
 			})
 		})
 	})
@@ -64,7 +66,7 @@ func tree(f *state.Files, narrow func() bool) {
 			return s.Width(s.Fill)
 		}
 		return s.Width(256)
-	}), s.Height(s.Fill), s.Background(theme.Colors.SurfaceGroup)).Children(func() {
+	}), s.Height(s.Fill), s.Background(theme.Colors.SurfaceGroup)).Hidden(func() bool { return narrow() && f.Preview.Get() != nil }).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Padding(8)).Children(func() { ui.Text("文件").Style(s.Grow(1)); ui.Button("刷新").OnClick(f.Refresh) })
 		ui.Text(func() string { return f.FolderStatus(".") })
 		ui.Tree(func() []ws.Entry { return f.Children(".") }, func(it ws.Entry) string { return it.Path }, func(it ws.Entry) []ws.Entry {
@@ -87,6 +89,8 @@ func tree(f *state.Files, narrow func() bool) {
 		}).Expanded(f.Expanded).Select(f.Selected).OnActivate(func(it ws.Entry) {
 			if it.Mode.IsDir() {
 				f.Expanded.Toggle(it.Path)
+			} else if it.Mode.IsRegular() {
+				f.Read(it.Path, 0)
 			}
 		}).Label("项目文件").RowLabel(func(it ws.Entry) string { return it.Path + " " + it.Mode.Type().String() }).RowHeight(32).Indent(16).Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
 	})

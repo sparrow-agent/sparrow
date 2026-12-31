@@ -239,6 +239,10 @@ func View(
 			if overlayPanel.Peek() != "" {
 				closeOverlay()
 			} else if files.Active.Peek() && !c.FocusInOverlay() {
+				if narrow() && files.Preview.Peek() != nil {
+					files.ReturnToTree()
+					return
+				}
 				back()
 			}
 		})

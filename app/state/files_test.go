@@ -57,3 +57,57 @@ func TestFilesNavigation(t *testing.T) {
 	}
 	f.Exit()
 }
+
+type previewFiles struct {
+	delayedFiles
+	reads chan string
+	slow  chan struct{}
+}
+
+func (f previewFiles) ReadPreview(_ context.Context, p string) (ws.Preview, error) {
+	f.reads <- p
+	if p == "slow" {
+		<-f.slow
+	}
+	return ws.Preview{Path: p, Text: p, Lines: 1}, nil
+}
+func TestPreviewOrder(t *testing.T) {
+	var f *Files
+	tt := ui.NewTester(func() { f = NewFiles(); ui.OnCleanup(f.Dispose) }, 800, 600)
+	defer tt.Close()
+	tt.Frame()
+	fake := previewFiles{delayedFiles{make(chan struct{}), make(chan string, 4), "slow"}, make(chan string, 4), make(chan struct{})}
+	close(fake.gate)
+	f.open = func(string) (fileSource, error) { return fake, nil }
+	target := FileTarget{Dir: "default"}
+	f.Start(target, false)
+	tt.Frame()
+	if f.source != nil || len(fake.calls) > 0 || !f.Confirm.Peek() {
+		t.Fatal("opened unconfirmed target")
+	}
+	f.Start(target, true)
+	for range 200 {
+		tt.Frame()
+		if f.source != nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if f.source == nil {
+		t.Fatal("root not opened")
+	}
+	f.Read("slow", 1)
+	f.Read("fast", 2)
+	close(fake.slow)
+	for range 200 {
+		tt.Frame()
+		if f.Preview.Peek().Data != nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if v := f.Preview.Peek(); v.Data == nil || v.Data.Text != "fast" || v.Notice == "" || v.Line != 0 {
+		t.Fatal(v)
+	}
+	f.Exit()
+}

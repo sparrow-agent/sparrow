@@ -3,6 +3,8 @@ package state
 import (
 	"context"
 	"errors"
+	"fmt"
+
 	"github.com/egoist/mygo/ui"
 	ws "github.com/sparrow-agent/sparrow/core/workspace"
 )
@@ -18,11 +20,17 @@ type folder struct {
 	message string
 }
 type fileMemory struct {
-	Expanded *ui.Set[string]
-	Selected *ui.Signal[string]
+	Last      string
+	Positions map[string]float64
+	Expanded  *ui.Set[string]
+	Selected  *ui.Signal[string]
 }
 type Files struct {
 	*fileMemory
+	Preview                *ui.Signal[*FilePreview]
+	stopRead               context.CancelFunc
+	listCtx                context.Context
+	stopList               context.CancelFunc
 	Active, Confirm, Local *ui.Signal[bool]
 	Target                 FileTarget
 	Message                *ui.Signal[string]
@@ -37,7 +45,13 @@ type Files struct {
 }
 
 func NewFiles() *Files {
-	return &Files{Active: ui.NewSignal(false), Confirm: ui.NewSignal(false), Local: ui.NewSignal(false), Message: ui.NewSignal(""), revision: ui.NewSignal(0), history: make(map[FileTarget]*fileMemory), post: ui.Current().Post, open: func(p string) (fileSource, error) { return ws.Open(p) }}
+	return &Files{
+		Preview: ui.NewSignal[*FilePreview](nil),
+		Active:  ui.NewSignal(false), Confirm: ui.NewSignal(false), Local: ui.NewSignal(false),
+		Message: ui.NewSignal(""), revision: ui.NewSignal(0),
+		history: make(map[FileTarget]*fileMemory), post: ui.Current().Post,
+		open: func(p string) (fileSource, error) { return ws.Open(p) },
+	}
 }
 func (f *Files) Dispose() {
 	if f.cancel != nil {
@@ -45,13 +59,14 @@ func (f *Files) Dispose() {
 	}
 	f.source = nil
 }
-func (f *Files) Exit() { f.Dispose(); f.Active.Set(false) }
+func (f *Files) Exit() { f.Dispose(); f.Active.Set(false); f.Preview.Set(nil); f.cache = nil }
 func (f *Files) Start(t FileTarget, confirmed bool) {
 	f.Dispose()
+	f.ReturnToTree()
 	f.Target = t
 	m := f.history[t]
 	if m == nil {
-		m = &fileMemory{ui.NewSet[string](), ui.NewSignal("")}
+		m = &fileMemory{Positions: map[string]float64{}, Expanded: ui.NewSet[string](), Selected: ui.NewSignal("")}
 		f.history[t] = m
 	}
 	f.fileMemory = m
@@ -79,6 +94,10 @@ func (f *Files) Start(t FileTarget, confirmed bool) {
 			}
 			f.Message.Set("")
 			f.source = root
+			f.stopListing()
+			if f.Last != "" {
+				f.Read(f.Last, 0)
+			}
 			f.Load(".")
 		})
 		if e == nil {
@@ -102,16 +121,26 @@ func (f *Files) FolderStatus(p string) string {
 	}
 	return ""
 }
+func (f *Files) stopListing() {
+	if f.stopList != nil {
+		f.stopList()
+	}
+	f.listCtx, f.stopList = context.WithCancel(f.ctx)
+}
 func (f *Files) Refresh() {
 	if f.source == nil {
 		return
 	}
+	f.stopListing()
 	f.cache = make(map[string]*folder)
 	f.Local.Set(false)
+	if v := f.Preview.Peek(); v != nil {
+		f.Read(v.Path, 0)
+	}
 	f.Load(".")
 }
 func (f *Files) Load(p string) {
-	ctx, root := f.ctx, f.source
+	ctx, root := f.listCtx, f.source
 	if root == nil || ctx.Err() != nil || f.cache[p] != nil {
 		return
 	}
@@ -129,6 +158,7 @@ func (f *Files) Load(p string) {
 				if errors.Is(e, ws.ErrRootChanged) {
 					f.Dispose()
 					f.cache = nil
+					f.Preview.Set(nil)
 					f.Message.Set(e.Error())
 					return
 				}
@@ -148,6 +178,63 @@ func (f *Files) Load(p string) {
 					f.Load(it.Path)
 				}
 			}
+		})
+	}()
+}
+
+type FilePreview struct {
+	Path, Notice string
+	Line         int
+	Data         *ws.Preview
+}
+
+func (f *Files) ReturnToTree() {
+	if f.stopRead != nil {
+		f.stopRead()
+	}
+	f.Preview.Set(nil)
+}
+func (f *Files) Read(p string, line int) {
+	if f.source == nil {
+		return
+	}
+	f.ReturnToTree()
+	ctx, cancel := context.WithCancel(f.ctx)
+	f.stopRead = cancel
+	root := f.source
+	f.Last = p
+	f.Preview.Set(&FilePreview{Path: p, Notice: "正在读取…"})
+	go func() {
+		data, err := root.ReadPreview(ctx, p)
+		f.post(func() {
+			if ctx.Err() != nil {
+				return
+			}
+			v := &FilePreview{Path: p, Line: line}
+			if err != nil {
+				if errors.Is(err, ws.ErrRootChanged) {
+					f.Dispose()
+					f.cache = nil
+					f.bump()
+					f.Message.Set(err.Error())
+					f.Preview.Set(nil)
+					return
+				}
+				v.Notice = "无法预览：" + err.Error()
+			} else {
+				v.Data = &data
+				if data.Text == "" {
+					v.Notice = "空文件"
+				}
+				if data.Truncated {
+					v.Notice = fmt.Sprintf("仅显示前 %d 行（限制 %s）", data.Lines, data.Reason)
+				}
+				if line < 0 || line > data.Lines {
+					v.Notice += " 行号无效或超出可见范围"
+					v.Line = 0
+				}
+			}
+			f.Preview.Set(v)
 		})
 	}()
 }
