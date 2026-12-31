@@ -22,8 +22,9 @@ var (
 )
 
 type Root struct {
-	dir *os.Root
-	id  fs.FileInfo
+	source string
+	dir    *os.Root
+	id     fs.FileInfo
 }
 type Entry struct {
 	Path string
@@ -47,6 +48,10 @@ func Open(dir string) (*Root, error) {
 	if !filepath.IsAbs(dir) {
 		return nil, ErrPath
 	}
+	expected, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
 	resolved, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return nil, err
@@ -56,7 +61,11 @@ func Open(dir string) (*Root, error) {
 			return nil, ErrPath
 		}
 	}
-	root, e := os.OpenRoot(dir)
+	return openResolved(dir, resolved, expected)
+}
+
+func openResolved(dir, resolved string, expected fs.FileInfo) (*Root, error) {
+	root, e := os.OpenRoot(resolved)
 	if e != nil {
 		return nil, e
 	}
@@ -65,7 +74,11 @@ func Open(dir string) (*Root, error) {
 		root.Close()
 		return nil, e
 	}
-	r := &Root{root, id}
+	if !os.SameFile(expected, id) {
+		root.Close()
+		return nil, ErrRootChanged
+	}
+	r := &Root{dir, root, id}
 	if e = r.check(); e != nil {
 		r.Close()
 		return nil, e
@@ -74,7 +87,11 @@ func Open(dir string) (*Root, error) {
 }
 func (r *Root) Close() error { return r.dir.Close() }
 func (r *Root) check() error {
-	st, e := os.Stat(r.dir.Name())
+	resolved, err := filepath.EvalSymlinks(r.source)
+	if err != nil || resolved != r.dir.Name() {
+		return ErrRootChanged
+	}
+	st, e := os.Stat(r.source)
 	if e != nil || !os.SameFile(st, r.id) {
 		return ErrRootChanged
 	}

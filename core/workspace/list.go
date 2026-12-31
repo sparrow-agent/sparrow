@@ -59,7 +59,7 @@ func (r *Root) rules(ctx context.Context, dir string) ([]rule, error) {
 func ignored(rules []rule, p string, dir bool) bool {
 	for i := len(rules) - 1; i >= 0; i-- {
 		x := rules[i]
-		if x.dir && !dir {
+		if (x.base != "." && !strings.HasPrefix(p, x.base+"/")) || x.dir && !dir {
 			continue
 		}
 		name := path.Base(p)
@@ -146,9 +146,19 @@ func (r *Root) ReadDir(ctx context.Context, dir string) (Listing, error) {
 		return Listing{}, e
 	}
 	defer f.Close()
+	return r.list(ctx, dir, f)
+}
+func (r *Root) list(ctx context.Context, dir string, f *os.File) (Listing, error) {
 	rules, e := r.rules(ctx, dir)
 	if e != nil {
 		return Listing{}, e
+	}
+	excluded := false
+	for parent := dir; parent != "."; parent = path.Dir(parent) {
+		if ignored(rules, parent, true) {
+			excluded = true
+			break
+		}
 	}
 	var result Listing
 	var tracked map[string]bool
@@ -165,7 +175,14 @@ func (r *Root) ReadDir(ctx context.Context, dir string) (Listing, error) {
 				continue
 			}
 			p := path.Join(dir, item.Name())
-			if ignored(rules, p, item.IsDir()) {
+			mode, size, err := childInfo(f, item.Name())
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return Listing{}, err
+			}
+			if excluded || ignored(rules, p, mode.IsDir()) {
 				if tracked == nil && !result.LocalRulesOnly {
 					var ok bool
 					tracked, ok = r.tracked(ctx, dir)
@@ -175,14 +192,7 @@ func (r *Root) ReadDir(ctx context.Context, dir string) (Listing, error) {
 					continue
 				}
 			}
-			info, err := r.dir.Lstat(p)
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return Listing{}, err
-			}
-			result.Entries = append(result.Entries, Entry{p, info.Mode(), info.Size()})
+			result.Entries = append(result.Entries, Entry{p, mode, size})
 		}
 		if err == io.EOF {
 			break
@@ -204,6 +214,19 @@ func (r *Root) ReadDir(ctx context.Context, dir string) (Listing, error) {
 	}
 	if e = ctx.Err(); e != nil {
 		return Listing{}, e
+	}
+	current, err := r.open(ctx, dir, true)
+	if err != nil {
+		return Listing{}, err
+	}
+	defer current.Close()
+	a, err := f.Stat()
+	if err != nil {
+		return Listing{}, err
+	}
+	b, err := current.Stat()
+	if err != nil || !os.SameFile(a, b) {
+		return Listing{}, ErrRootChanged
 	}
 	return result, nil
 }

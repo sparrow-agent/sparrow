@@ -121,6 +121,9 @@ func TestList(t *testing.T) {
 			t.Fatal(e, string(out))
 		}
 	}
+	put(t, d, "ignored/untracked", "")
+	put(t, d, "ignored/.gitignore", "!untracked")
+	check("ignored", "ignored/a")
 	check(".", "ignored,src,.gitignore")
 	check("src", "src/vendor,src/.gitignore,src/ok.tmp,src/tracked.tmp")
 }
@@ -135,5 +138,38 @@ func TestLocalOnly(t *testing.T) {
 	v, e := r.ReadDir(t.Context(), "src/sub/sub")
 	if e != nil || !v.LocalRulesOnly || len(v.Entries) != 1 || v.Entries[0].Path != "src/sub/sub/keep" {
 		t.Fatal(v, e)
+	}
+}
+
+func TestIdentitySwap(t *testing.T) {
+	d := t.TempDir()
+	put(t, d, "sub/config", "ok")
+	put(t, d, ".git/config", "secret")
+	sub := filepath.Join(d, "sub")
+	expected, e := os.Stat(sub)
+	if e != nil {
+		t.Fatal(e)
+	}
+	resolved, e := filepath.EvalSymlinks(sub)
+	if e != nil {
+		t.Fatal(e)
+	}
+	r := setup(t, d)
+	f, e := r.open(t.Context(), "sub", true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.Close()
+	if e = os.Rename(sub, sub+"-old"); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Symlink(".git", sub); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = openResolved(sub, resolved, expected); !errors.Is(e, ErrRootChanged) {
+		t.Fatal(e)
+	}
+	if _, e = r.list(t.Context(), "sub", f); e == nil {
+		t.Error("accepted stale listing")
 	}
 }

@@ -53,3 +53,35 @@ func openChild(parent *os.File, name string, dir bool) (*os.File, error) {
 	}
 	return f, nil
 }
+
+func childInfo(f *os.File, name string) (os.FileMode, int64, error) {
+	raw, e := f.SyscallConn()
+	if e != nil {
+		return 0, 0, e
+	}
+	var st unix.Stat_t
+	var err error
+	if e = raw.Control(func(fd uintptr) { err = unix.Fstatat(int(fd), name, &st, unix.AT_SYMLINK_NOFOLLOW) }); e != nil {
+		return 0, 0, e
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	mode := os.FileMode(st.Mode & 0777)
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		mode |= os.ModeDir
+	case unix.S_IFLNK:
+		mode |= os.ModeSymlink
+	case unix.S_IFREG:
+	case unix.S_IFIFO:
+		mode |= os.ModeNamedPipe
+	case unix.S_IFSOCK:
+		mode |= os.ModeSocket
+	case unix.S_IFCHR:
+		mode |= os.ModeDevice | os.ModeCharDevice
+	default:
+		mode |= os.ModeDevice
+	}
+	return mode, st.Size, nil
+}
