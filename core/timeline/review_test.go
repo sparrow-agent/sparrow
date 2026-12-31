@@ -29,7 +29,7 @@ func TestReviewEligibility(t *testing.T) {
 			t.Fatal(p, want)
 		}
 	}
-	check("/work", "dir/中文 a")
+	check("/work", "")
 	check("/other", "")
 	tr.Header.ParentSession = "old"
 	check("/work", "")

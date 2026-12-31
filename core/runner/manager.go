@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -38,6 +39,7 @@ type queuedEvent struct {
 // SessionManager orchestrates multiple concurrent agent sessions across projects,
 // mediating lifecycle, event reduction, approvals, conflict checks, and idle reaping.
 type SessionManager struct {
+	reviewDir        string
 	extensions       compose.Extensions
 	store            session.Store
 	configStore      *config.Store
@@ -77,6 +79,7 @@ type SessionManager struct {
 var runSequence atomic.Uint64
 
 type managedSession struct {
+	liveEdits       map[string]string
 	runID           uint64
 	aborted, failed bool
 	mgr             *SessionManager
@@ -158,6 +161,7 @@ func NewManager(opts Options) (*SessionManager, error) {
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	m := &SessionManager{
+		reviewDir:        opts.ReviewDir,
 		extensions:       opts.Extensions,
 		store:            opts.SessionStore,
 		configStore:      opts.ConfigStore,
@@ -544,6 +548,7 @@ func (m *SessionManager) loadSession(ctx context.Context, sessionID string, opts
 
 	stamp := stampFromTranscript(tr, sess.LeafID())
 	reducer := timeline.NewReducer(m.clock)
+	m.restoreProofs(sessionID, sess.WorkingDir(), replayed)
 	reducer.Reset(replayed)
 
 	hasUserMsg := false
@@ -809,6 +814,8 @@ func (ms *managedSession) finishRun(runErr error) {
 			fallbackDispatch = ms.enqueueLocked(fbEvents, nil)
 		}
 	}
+	live := ms.liveEdits
+	ms.liveEdits = nil
 	preRun := ms.preRunStamp
 	ms.mu.Unlock()
 
@@ -823,6 +830,9 @@ func (ms *managedSession) finishRun(runErr error) {
 
 	// Post-run optimistic conflict check and lightweight tree/EntryID sync.
 	postStamp, stampErr, treeSync, replayed := ms.readTreeSync(sessLeaf, explicitRoot)
+	if stampErr == nil && !conflictsAfterRun(preRun, sessLeaf, postStamp) {
+		ms.saveProofs(preRun.EntryCount, live, replayed)
+	}
 	var sessEvents []SessionEvent
 	detectedConflict := false
 
@@ -1322,6 +1332,9 @@ func (m *SessionManager) DeleteSession(ctx context.Context, sessionID string) er
 		return err
 	}
 
+	if m.reviewDir != "" {
+		_ = os.Remove(m.reviewFile(sessionID))
+	}
 	m.emitSession(SessionEvent{SessionID: sessionID, Kind: SessionEventDeleted})
 	m.emitGlobal(GlobalEvent{SessionID: sessionID, ListDirty: true, Deleted: true, RunID: runSequence.Load()})
 	return nil
@@ -1506,6 +1519,23 @@ func (ms *managedSession) handleAgentEvent(ev agent.Event) {
 
 	ms.mu.Lock()
 	patches := ms.reducer.Apply(ev)
+	if _, ok := ev.(agent.ToolExecutionEndEvent); ok && ms.runInFlight && !ms.finishing {
+		for _, p := range patches {
+			if p.Item == nil {
+				continue
+			}
+			tc := p.Item.ToolCall
+			if tc == nil {
+				continue
+			}
+			if path, _ := tc.ReviewPath(ms.cwd); path != "" {
+				if ms.liveEdits == nil {
+					ms.liveEdits = map[string]string{}
+				}
+				ms.liveEdits[tc.ToolCallID] = digest(tc.ToolName, tc.ArgumentPath())
+			}
+		}
+	}
 	prevState := ms.state
 	prevErr := ms.lastError
 	statusChanged := false

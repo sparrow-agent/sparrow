@@ -108,11 +108,7 @@ func View(
 		files := state.NewFiles()
 		ui.OnCleanup(files.Dispose)
 		ui.Watch(c.WindowHidden().Get, func(v, _ bool) { files.Review.Hide(v) })
-		ui.Watch(c.WindowActive().Get, func(v, prev bool) {
-			if v && !prev && files.Review.Snapshot.Peek() != nil {
-				files.Review.Refresh()
-			}
-		})
+		files.Review.WatchActivation(c)
 		ui.Watch(func() bool {
 			st := appStore.Chat.Status.Get().State
 			return st == runner.StateRunning || st == runner.StateAwaitingApproval

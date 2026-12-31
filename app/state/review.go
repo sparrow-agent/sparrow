@@ -246,3 +246,13 @@ func (r *Review) invalidate() {
 	f.Preview.Set(nil)
 	f.Message.Set(ws.ErrRootChanged.Error())
 }
+
+// WatchActivation also retries failed status reads and queues a single
+// follow-up when activation happens during an outstanding request.
+func (r *Review) WatchActivation(c *ui.Context) {
+	ui.Watch(c.WindowActive().Get, func(active, prev bool) {
+		if active && !prev && r.Visible.Peek() {
+			r.Refresh()
+		}
+	})
+}

@@ -99,7 +99,12 @@ func initialize() (desktop.Options, func()) {
 	catalog := settingsSvc.Catalog()
 
 	// 3. Initialize core/runner and core/projects.
+	reviewDir := ""
+	if cfgPath != "" {
+		reviewDir = filepath.Join(filepath.Dir(cfgPath), "desktop-review")
+	}
 	mgr, err := runner.NewManager(runner.Options{
+		ReviewDir:    reviewDir,
 		Extensions:   settingsSvc,
 		SessionStore: sessionStore,
 		ConfigStore:  cfgStore,

@@ -77,3 +77,51 @@ func TestReviewCancellation(t *testing.T) {
 		t.Fatal("stale result")
 	}
 }
+
+func TestReviewReactivation(t *testing.T) {
+	var f *Files
+	tt := ui.NewTester(func() {
+		f = NewFiles()
+		ui.OnCleanup(f.Dispose)
+		f.Review.WatchActivation(ui.Current())
+	}, 800, 600)
+	defer tt.Close()
+	tt.Frame()
+	wait := func(ok func() bool) {
+		t.Helper()
+		for range 500 {
+			tt.Frame()
+			if ok() {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatal("timeout")
+	}
+	r := f.Review
+	calls := make(chan struct{}, 8)
+	gate := make(chan struct{})
+	r.status = func(context.Context, *ws.Root) (gitx.Snapshot, error) {
+		calls <- struct{}{}
+		switch len(calls) {
+		case 1:
+			return gitx.Snapshot{}, gitx.ErrNoRepo
+		case 2:
+			<-gate
+		}
+		return gitx.Snapshot{Head: "commit"}, nil
+	}
+	f.Start(FileTarget{Dir: t.TempDir()}, true)
+	r.Open("")
+	wait(func() bool { return r.Message.Peek() == gitx.ErrNoRepo.Error() })
+	activate := func() { tt.SetWindowActive(false); tt.Frame(); tt.SetWindowActive(true); tt.Frame() }
+	activate()
+	wait(func() bool { return len(calls) == 2 })
+	activate()
+	activate()
+	close(gate)
+	wait(func() bool { return r.Snapshot.Peek() != nil })
+	if len(calls) != 3 {
+		t.Fatal(len(calls))
+	}
+}

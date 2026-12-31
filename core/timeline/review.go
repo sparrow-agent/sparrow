@@ -19,13 +19,10 @@ func (tc *ToolCallItem) ReviewPath(cwd string) (string, string) {
 	if !filepath.IsAbs(cwd) || tc.History && (tc.SourceDir == "" || filepath.Clean(tc.SourceDir) != filepath.Clean(cwd)) {
 		return "", "无法核实原工作目录"
 	}
-	var args struct {
-		Path string `json:"path"`
-	}
-	if json.Unmarshal(tc.Arguments, &args) != nil || args.Path == "" {
+	p := tc.ArgumentPath()
+	if p == "" {
 		return "", "缺少文件路径"
 	}
-	p := args.Path
 	if filepath.IsAbs(p) {
 		p = strings.TrimPrefix(p, strings.TrimSuffix(filepath.Clean(cwd), "/")+"/")
 	}
@@ -38,4 +35,14 @@ func (tc *ToolCallItem) ReviewPath(cwd string) (string, string) {
 		}
 	}
 	return p, ""
+}
+
+func (tc *ToolCallItem) ArgumentPath() string {
+	var args struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal(tc.Arguments, &args) != nil {
+		return ""
+	}
+	return args.Path
 }

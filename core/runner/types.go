@@ -161,6 +161,7 @@ type GlobalEvent struct {
 
 // Options configures SessionManager.
 type Options struct {
+	ReviewDir    string
 	Extensions   compose.Extensions
 	SessionStore session.Store
 	ConfigStore  *config.Store
