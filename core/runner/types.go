@@ -13,6 +13,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow-agent/trust"
 	"github.com/sparrow-agent/sparrow/core/compose"
+	"github.com/sparrow-agent/sparrow/core/gitx"
 	"github.com/sparrow-agent/sparrow/core/timeline"
 )
 
@@ -78,6 +79,7 @@ type CreateOptions struct {
 
 // OpenOptions configures SessionManager.OpenSession.
 type OpenOptions struct {
+	Expected         *gitx.TreeTarget
 	MissingCwdPolicy session.MissingCwdPolicy
 	FallbackCwd      string
 }
@@ -195,4 +197,18 @@ type sessionHandle interface {
 	Compact(ctx context.Context, opts ...agent.CompactOption) (*agent.CompactionResult, error)
 	Subscribe(fn func(agent.Event)) (unsubscribe func())
 	Close() error
+}
+
+type treeKey struct{}
+
+// WithTreeTarget pins the first creation and submission to a user selection.
+func WithTreeTarget(ctx context.Context, t *gitx.TreeTarget) context.Context {
+	if t == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, treeKey{}, t)
+}
+func SelectedTree(ctx context.Context) *gitx.TreeTarget {
+	t, _ := ctx.Value(treeKey{}).(*gitx.TreeTarget)
+	return t
 }

@@ -60,11 +60,16 @@ func NewService(store session.Store, registryPath string) (*Service, error) {
 // RegisterProject records cwd as a user-selected project directory so it
 // appears in List even before any session messages are persisted.
 func (s *Service) RegisterProject(cwd string) error {
+	return s.RegisterChecked(cwd, nil)
+}
+
+// RegisterChecked validates a selected identity under the registry lock.
+func (s *Service) RegisterChecked(cwd string, check func() error) error {
 	trimmed := strings.TrimSpace(cwd)
 	if trimmed == "" {
 		return fmt.Errorf("projects: project directory must not be empty")
 	}
-	if err := s.registry.register(trimmed, s.clock()); err != nil {
+	if err := s.registry.register(trimmed, s.clock(), check); err != nil {
 		return err
 	}
 	s.subMu.Lock()

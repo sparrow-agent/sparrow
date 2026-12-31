@@ -62,12 +62,20 @@ func newProjectRegistry(path string) (*projectRegistry, error) {
 	return r, nil
 }
 
-func (r *projectRegistry) register(cwd string, now time.Time) error {
+func (r *projectRegistry) register(cwd string, now time.Time, check func() error) error {
 	cleaned := filepath.Clean(cwd)
-	key := normalizeCwd(cleaned)
+	key := cleaned
+	if check == nil {
+		key = normalizeCwd(cleaned)
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
+	}
 	next := make(map[string]registryRecord, len(r.entries)+1)
 	for k, v := range r.entries {
 		next[k] = v

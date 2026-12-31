@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"context"
 	"fmt"
 	"slices"
 
@@ -41,7 +42,8 @@ func (d *desktop) selectWork(w *workspace) {
 	d.work, d.commands = w.win, w.commands
 }
 
-func (d *desktop) newWork(cwd string) {
+func (d *desktop) newWork(cwd string) { d.newTarget(cwd, nil) }
+func (d *desktop) newTarget(cwd string, tree *state.TreeTarget) {
 	if d.ending {
 		return
 	}
@@ -62,7 +64,27 @@ func (d *desktop) newWork(cwd string) {
 			Configure: func(a *state.AppStore, c *ui.Context) {
 				w.ctx, w.store = c, a
 				d.configure(w)
-				if cwd != "" {
+				if tree != nil {
+					a.Composer.TreePending = true
+					epoch := a.Composer.CaptureDraftEpoch()
+					go func() {
+						consume, err := tree.Handoff(context.Background(), cwd)
+						c.Post(func() {
+							if w.win.IsDestroyed() || !a.Composer.IsDraftEpoch(epoch) {
+								return
+							}
+							if err != nil {
+								c.Toast("无法打开工作树，请重新选择目录。" + err.Error())
+								return
+							}
+							if !consume() {
+								c.Toast("工作树已变化，请重新选择目录")
+								return
+							}
+							a.Composer.SetTreeProject(tree)
+						})
+					}()
+				} else if cwd != "" {
 					c.Post(func() {
 						if !w.win.IsDestroyed() && a.Chat.SessionID.Peek() == "" {
 							a.Composer.SetWindowProject(cwd)
@@ -123,6 +145,23 @@ func (d *desktop) configure(w *workspace) {
 	// Read the latest host snapshot at delivery, not the one captured at mount.
 	w.ctx.Post(func() { d.syncWorkStatuses(w) })
 	a.Sidebar.OpenWindow = d.newWork
+	a.Sidebar.OpenTreeWindow = func(t *state.TreeTarget) { d.newTarget(t.Tree.Path, t) }
+	a.Chat.RouteTree = func(id string, t *state.TreeTarget) bool {
+		target := d.owner(id)
+		if target == nil {
+			return false
+		}
+		snap, e := d.opts.Runner.Snapshot(id)
+		if e != nil || snap == nil {
+			w.ctx.Toast("目标会话正在打开，请稍后重试")
+			return true
+		}
+		if snap.Cwd != t.Tree.Path {
+			w.ctx.Toast(fmt.Sprintf("会话实际目录为 %q，请刷新工作树", snap.Cwd))
+			return true
+		}
+		return a.Chat.RouteOpen(id, "")
+	}
 	a.CanBindCreated = func(id string) bool { return d.owner(id) == nil }
 	a.Chat.RouteOpen = func(id, approval string) bool {
 		target := d.owner(id)

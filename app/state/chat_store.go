@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"sync"
@@ -185,6 +186,7 @@ var nextOwner atomic.Uint64
 type ChatState struct {
 	// RouteOpen runs before a UI navigation starts. True means another window handled it.
 	RouteOpen        func(id, approval string) bool
+	RouteTree        func(string, *TreeTarget) bool
 	opening          string // protected by bufMu
 	ownerID          string
 	SessionID        *ui.Signal[string]
@@ -466,7 +468,11 @@ func (s *ChatState) openAndBind(sessionID string, opts runner.OpenOptions, wantS
 		return
 	}
 
-	if s.RouteOpen != nil && s.RouteOpen(sessionID, scrollApprovalID) {
+	if opts.Expected != nil && s.RouteTree != nil {
+		if s.RouteTree(sessionID, opts.Expected) {
+			return
+		}
+	} else if s.RouteOpen != nil && s.RouteOpen(sessionID, scrollApprovalID) {
 		return
 	}
 	s.bufMu.Lock()
@@ -498,7 +504,15 @@ func (s *ChatState) openAndBind(sessionID string, opts runner.OpenOptions, wantS
 			}
 			s.bufMu.Unlock()
 		}
-		_, err := s.runner.OpenSession(s.baseCtx, sessionID, opts)
+		var consume func() bool
+		snap, err := s.runner.OpenSession(s.baseCtx, sessionID, opts)
+		if err == nil && opts.Expected != nil {
+			if snap == nil {
+				err = errors.New("会话不可用")
+			} else {
+				consume, err = opts.Expected.Handoff(s.baseCtx, snap.Cwd)
+			}
+		}
 		if err != nil {
 			release()
 			s.clearPendingApprovalForGen(myOpenGen)
@@ -506,7 +520,7 @@ func (s *ChatState) openAndBind(sessionID string, opts runner.OpenOptions, wantS
 				return
 			}
 			var missingErr *session.MissingCwdError
-			if errors.As(err, &missingErr) {
+			if opts.Expected == nil && errors.As(err, &missingErr) {
 				s.postOpenUI(myOpenGen, func() {
 					if s.opts.OnMissingCwd != nil {
 						s.opts.OnMissingCwd(sessionID, missingErr)
@@ -531,17 +545,33 @@ func (s *ChatState) openAndBind(sessionID string, opts runner.OpenOptions, wantS
 		// In a multi-window host commit ownership and the displayed snapshot in
 		// one UI turn. No live subscription is held by a discarded UI callback.
 		if s.RouteOpen != nil {
-			s.postOpenUI(myOpenGen, func() { defer release(); s.subscribeOpened(sessionID, myOpenGen, true) })
+			s.postOpenUI(myOpenGen, func() {
+				defer release()
+				if consume != nil && !consume() {
+					s.uiContext().Toast("工作树已变化，请刷新")
+					return
+				}
+				s.subscribeOpened(sessionID, myOpenGen, true, opts.Expected)
+			})
 			return
 		}
 		defer release()
-		s.subscribeOpened(sessionID, myOpenGen, false)
+		if consume != nil && !consume() {
+			return
+		}
+		s.subscribeOpened(sessionID, myOpenGen, false, opts.Expected)
 	}()
 }
 
-func (s *ChatState) subscribeOpened(sessionID string, myOpenGen uint64, syncUI bool) {
+func (s *ChatState) subscribeOpened(sessionID string, myOpenGen uint64, syncUI bool, expected *TreeTarget) {
 	g := &gatedSub{target: s}
 	snap, unsub, subErr := s.runner.SubscribeSnapshot(sessionID, g.handle)
+	if subErr == nil && expected != nil && snap != nil && snap.Cwd != expected.Tree.Path {
+		subErr = fmt.Errorf("会话实际目录为 %q，请刷新工作树", snap.Cwd)
+		if unsub != nil {
+			unsub()
+		}
+	}
 	if subErr != nil {
 		g.cancel()
 		s.clearPendingApprovalForGen(myOpenGen)

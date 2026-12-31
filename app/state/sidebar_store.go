@@ -90,6 +90,8 @@ type SidebarState struct {
 	// HostStatuses is fixed before Bind. Desktop windows consume the same snapshot.
 	HostStatuses    bool
 	OpenWindow      func(string)
+	OpenTreeWindow  func(*TreeTarget)
+	Trees           *ui.Signal[*WorktreeDialog]
 	RouteDelete     func(*session.Summary) bool
 	Groups          *ui.Signal[[]projects.ProjectView]
 	SearchQuery     *ui.Signal[string]
@@ -167,6 +169,7 @@ func NewSidebarState(r SidebarRunner, proj SidebarProjects, opts SidebarOptions)
 	pendingCount := ui.NewMemo(func() int { return CountPending(statuses.Get()) })
 
 	return &SidebarState{
+		Trees:           ui.NewSignal[*WorktreeDialog](nil),
 		Groups:          groups,
 		SearchQuery:     query,
 		FilteredGroups:  filtered,

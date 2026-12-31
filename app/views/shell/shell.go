@@ -122,7 +122,7 @@ func View(
 			id := appStore.Chat.SessionID.Get()
 			dir := appStore.Chat.Cwd.Get()
 			if id == "" {
-				return state.FileTarget{Dir: appStore.Composer.DraftCwd.Get(), Draft: appStore.Composer.CaptureDraftEpoch()}
+				return state.FileTarget{Tree: appStore.Composer.DraftTree, Dir: appStore.Composer.DraftCwd.Get(), Draft: appStore.Composer.CaptureDraftEpoch()}
 			}
 			return state.FileTarget{Session: id, Dir: dir}
 		}

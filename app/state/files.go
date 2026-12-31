@@ -10,6 +10,7 @@ import (
 )
 
 type FileTarget struct {
+	Tree         *TreeTarget
 	Session, Dir string
 	Draft        uint64
 }
@@ -108,6 +109,12 @@ func (f *Files) Start(t FileTarget, confirmed bool) {
 	f.Message.Set("正在打开目录…")
 	go func() {
 		root, e := open(t.Dir)
+		if e == nil && t.Tree != nil {
+			if err := t.Tree.Check(ctx, t.Dir); err != nil {
+				root.Close()
+				e = err
+			}
+		}
 		f.post(func() {
 			if ctx.Err() != nil {
 				return

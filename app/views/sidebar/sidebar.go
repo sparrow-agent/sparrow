@@ -319,6 +319,7 @@ func renderProjectGroup(sidebar *state.SidebarState, g projects.ProjectView, now
 			row.ContextMenu(func(m *ui.Menu) {
 				m.Item("在 Finder 中显示").OnClick(func() { components.RevealDirectory(c, g.Cwd) })
 				m.Item("在新窗口打开").Disabled(missing).OnClick(func() { sidebar.OpenWindow(g.Cwd) })
+				m.Item("Git 工作树…").Disabled(missing).OnClick(func() { sidebar.ShowWorktrees(g.Cwd) })
 			})
 		}
 		row.Children(func() {
@@ -879,6 +880,7 @@ func RenderGlobalDialogs(sidebar *state.SidebarState, getWin func() *mygo.Window
 		})
 	})
 
+	renderWorktrees(sidebar, opts.OnAfterNavigate)
 	renderSearchDialog(sidebar, opts.OnAfterNavigate)
 	renderPendingDialog(sidebar, nowFn, opts.OnAfterNavigate)
 }

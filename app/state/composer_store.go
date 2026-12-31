@@ -162,6 +162,8 @@ type ComposerState struct {
 	coldDraftEpoch         uint64
 	draftDirEpoch          uint64
 	DraftExplicit          bool
+	DraftTree              *TreeTarget
+	TreePending            bool
 	confirmProject         bool
 	migratedDrafts         map[uint64]string
 	draftsBySession        map[string]string
@@ -481,8 +483,14 @@ func (s *ComposerState) SetDraftLauncher(l *DraftSessionLauncher) {
 
 // SetDraftCwd updates the target working directory for cold-launch draft mode.
 func (s *ComposerState) SetDraftCwd(cwd string) {
+	s.setDraftTarget(cwd, nil)
+}
+func (s *ComposerState) SetTreeProject(t *TreeTarget) { s.setDraftTarget(t.Tree.Path, t) }
+func (s *ComposerState) setDraftTarget(cwd string, t *TreeTarget) {
 	s.draftDirEpoch++
-	s.confirmProject = false
+	s.DraftTree = t
+	s.TreePending = false
+	s.confirmProject = t != nil
 	s.DraftExplicit = true
 	s.DraftCwd.Set(strings.TrimSpace(cwd))
 	s.DraftCwdIsFallback.Set(false)
@@ -493,7 +501,7 @@ func (s *ComposerState) SetDraftCwd(cwd string) {
 // (or the user's home directory, marked as a fallback requiring confirmation
 // before first send) if no draft directory has been picked yet.
 func (s *ComposerState) SeedDefaultDraftCwd(groups []projects.ProjectView) {
-	if strings.TrimSpace(s.DraftCwd.Peek()) != "" {
+	if s.TreePending || strings.TrimSpace(s.DraftCwd.Peek()) != "" {
 		return
 	}
 	for _, g := range groups {
@@ -950,6 +958,10 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 		return
 	}
 
+	if s.TreePending {
+		s.ErrorMsg.Set("请等待工作树核对完成，或重新选择项目目录")
+		return
+	}
 	cwd := strings.TrimSpace(s.DraftCwd.Peek())
 	if cwd == "" {
 		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
@@ -1004,6 +1016,7 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 	s.Submitting.Set(true)
 	s.ErrorMsg.Set("")
 
+	tree := s.DraftTree
 	go func() {
 		if launcher.StatDir != nil && !launcher.StatDir(cwd) {
 			s.postUI(func() {
@@ -1015,12 +1028,35 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 			})
 			return
 		}
-		snap, err := launcher.CreateSession(s.baseCtx, cwd, sel)
+		var snap *runner.SessionSnapshot
+		err := tree.Check(s.baseCtx, cwd)
+		if err == nil {
+			ctx := s.baseCtx
+			if tree != nil {
+				ctx = runner.WithTreeTarget(ctx, tree)
+			}
+			snap, err = launcher.CreateSession(ctx, cwd, sel)
+			if err == nil && tree != nil {
+				err = tree.Check(ctx, snap.Cwd)
+			}
+		}
+		if err == nil && tree != nil {
+			err = s.runner.Send(runner.WithTreeTarget(s.baseCtx, tree), snap.SessionID, req)
+		}
 		if err != nil {
 			s.postUI(func() {
 				delete(s.submittingBySession, "")
 				s.Submitting.Set(s.submittingBySession[s.currentSessionID])
 				msg := "新建会话失败：" + err.Error()
+				if tree != nil && snap != nil {
+					msg = fmt.Sprintf("会话 %s 已创建，首次发送未完成。草稿已保留，请从侧栏核对会话或删除空会话，重新选择工作树后再试。%s", snap.SessionID, err)
+					if s.DraftTree == tree {
+						s.TreePending = true
+					}
+					if launcher.RefreshList != nil {
+						launcher.RefreshList()
+					}
+				}
 				if s.currentSessionID == "" {
 					s.ErrorMsg.Set(msg)
 				}
@@ -1031,7 +1067,10 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 			return
 		}
 
-		sendErr := s.runner.Send(s.baseCtx, snap.SessionID, req)
+		var sendErr error
+		if tree == nil {
+			sendErr = s.runner.Send(s.baseCtx, snap.SessionID, req)
+		}
 		s.postUI(func() {
 			delete(s.submittingBySession, "")
 			s.Submitting.Set(s.submittingBySession[s.currentSessionID])

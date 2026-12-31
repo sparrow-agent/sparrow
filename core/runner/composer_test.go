@@ -3,7 +3,10 @@ package runner
 import (
 	"context"
 	"errors"
+	"github.com/sparrow-agent/sparrow/core/gitx"
+	"github.com/sparrow-agent/sparrow/core/workspace"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -235,5 +238,111 @@ func TestEnqueueCannotCrossRunBoundary(t *testing.T) {
 				t.Fatalf("stale queue row: %+v", after.Timeline.Items)
 			}
 		})
+	}
+}
+
+type swappingExtension struct{ template string }
+
+func (x swappingExtension) ListExtensions(cwd string) (settings.ExtensionsSnapshot, error) {
+	if e := os.Rename(cwd, cwd+".old"); e != nil {
+		return settings.ExtensionsSnapshot{}, e
+	}
+	if e := os.Mkdir(cwd, 0700); e != nil {
+		return settings.ExtensionsSnapshot{}, e
+	}
+	return settings.ExtensionsSnapshot{Templates: []config.TemplateSummary{{Name: "inspect", Path: x.template}}}, nil
+}
+
+func TestWorktreeReplacedDuringPreparation(t *testing.T) {
+	m := newTestManager(t, session.NewMemoryStore(), trust.NewMemoryManager(), time.Now, func(s *fakeSession) {
+		s.streamHook = func(context.Context, *fakeSession, []agent.ContentPart) (string, error) {
+			t.Error("unexpected SDK stream")
+			return "", nil
+		}
+	})
+	snap, e := m.CreateSession(t.Context(), CreateOptions{Cwd: t.TempDir(), Model: "gpt-5"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = exec.Command("git", "init", "-q", snap.Cwd).Run(); e != nil {
+		t.Fatal(e)
+	}
+	root, e := workspace.Open(snap.Cwd)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer root.Close()
+	list, e := gitx.Worktrees(t.Context(), root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	template := filepath.Join(t.TempDir(), "inspect.md")
+	if e = os.WriteFile(template, []byte("hello"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	m.extensions = swappingExtension{template}
+	ctx := WithTreeTarget(t.Context(), &gitx.TreeTarget{List: list, Tree: list.Trees[0]})
+	e = m.Send(ctx, snap.SessionID, SendRequest{Text: "/inspect"})
+	if !errors.Is(e, gitx.ErrStale) {
+		t.Fatal(e)
+	}
+	if _, e = os.Stat(snap.Cwd + ".old"); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func TestRejectBeforePublishingSend(t *testing.T) {
+	store := session.NewMemoryStore()
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, func(s *fakeSession) {
+		s.streamHook = func(context.Context, *fakeSession, []agent.ContentPart) (string, error) {
+			t.Error("unexpected SDK stream")
+			return "", nil
+		}
+	})
+	snap, e := m.CreateSession(t.Context(), CreateOptions{Cwd: t.TempDir(), Model: "gpt-5"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	ms := m.getSession(snap.SessionID)
+	ms.mu.Lock()
+	ms.runInFlight = true
+	ms.mu.Unlock()
+	if e = exec.Command("git", "init", "-q", snap.Cwd).Run(); e != nil {
+		t.Fatal(e)
+	}
+	root, e := workspace.Open(snap.Cwd)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer root.Close()
+	list, e := gitx.Worktrees(t.Context(), root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	target := gitx.TreeTarget{List: list, Tree: list.Trees[0]}
+	consume, e := target.Handoff(t.Context(), target.Tree.Path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Rename(snap.Cwd, snap.Cwd+".old"); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Mkdir(snap.Cwd, 0700); e != nil {
+		t.Fatal(e)
+	}
+	e = m.startPrepared(ms, ms.handle(), preparedSend{consume: consume, request: SendRequest{Text: "ghost"}, title: "ghost"})
+	if !errors.Is(e, gitx.ErrStale) {
+		t.Fatal(e)
+	}
+	live, e := m.Snapshot(snap.SessionID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	tr, e := store.Get(snap.SessionID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if live.Title != "" || live.Status.State != StateIdle || len(live.Timeline.Items) != 0 || live.Seq != snap.Seq || ms.hasSentMsg || ms.runInFlight || tr.Header.Title != "" {
+		t.Fatal(live)
 	}
 }
