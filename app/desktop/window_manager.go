@@ -10,6 +10,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/app/views/shell"
+	ws "github.com/sparrow-agent/sparrow/core/workspace"
 )
 
 type workspace struct {
@@ -47,6 +48,14 @@ func (d *desktop) newTarget(cwd string, tree *state.TreeTarget) {
 	if d.ending {
 		return
 	}
+	leave, e := ws.Admit()
+	if e != nil {
+		if len(d.windows) > 0 && d.windows[0].ctx != nil {
+			d.windows[0].ctx.Toast(e.Error())
+		}
+		return
+	}
+	defer leave()
 	w := &workspace{}
 	for slices.ContainsFunc(d.windows, func(other *workspace) bool { return other.slot == w.slot }) {
 		w.slot++
@@ -145,6 +154,20 @@ func (d *desktop) configure(w *workspace) {
 	// Read the latest host snapshot at delivery, not the one captured at mount.
 	w.ctx.Post(func() { d.syncWorkStatuses(w) })
 	a.Sidebar.OpenWindow = d.newWork
+	a.Sidebar.WindowUses = func() ([]state.DirectoryUse, error) {
+		var uses []state.DirectoryUse
+		for _, other := range d.windows {
+			if other.store == nil {
+				return nil, fmt.Errorf("窗口正在初始化，请稍后重试")
+			}
+			current, e := other.store.DirectoryUses(other.slot + 1)
+			if e != nil {
+				return nil, e
+			}
+			uses = append(uses, current...)
+		}
+		return uses, nil
+	}
 	a.Sidebar.OpenTreeWindow = func(t *state.TreeTarget) { d.newTarget(t.Tree.Path, t) }
 	a.Chat.RouteTree = func(id string, t *state.TreeTarget) bool {
 		target := d.owner(id)

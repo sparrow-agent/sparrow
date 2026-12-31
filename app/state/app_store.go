@@ -86,6 +86,10 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 			if snap == nil {
 				return
 			}
+			if app.Composer.sessionDirs == nil {
+				app.Composer.sessionDirs = map[string]string{}
+			}
+			app.Composer.sessionDirs[snap.SessionID] = snap.Cwd
 			prevID := app.prevSessionID
 			app.prevSessionID = snap.SessionID
 			app.Sidebar.ActiveSessionID.Set(snap.SessionID)

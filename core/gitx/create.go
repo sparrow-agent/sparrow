@@ -39,6 +39,7 @@ func (p Creation) Head() string   { return p.source.Tree.Head }
 // Origin is persisted in the desktop project registry, outside the repository.
 type Origin struct {
 	Path, RootID, GitDir, GitID, CommonDir, CommonID, Branch, Head string
+	RootBirth, GitBirth                                            string
 }
 
 func (l WorktreeList) Plan(ctx context.Context, parent, name, branch string) (Creation, error) {
@@ -163,6 +164,11 @@ func mutationContext(ctx context.Context, r *workspace.Root, repo Repository, ex
 // Create reserves a new empty directory. Git registers it without checkout.
 // Materialize the commit separately with an isolated config and no overwrite.
 func (p Creation) Create(ctx context.Context) (TreeTarget, Origin, error) {
+	leave, gateErr := workspace.Admit()
+	if gateErr != nil {
+		return TreeTarget{}, Origin{}, gateErr
+	}
+	defer leave()
 	var zero TreeTarget
 	var origin Origin
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
@@ -233,7 +239,7 @@ func (p Creation) Create(ctx context.Context) (TreeTarget, Origin, error) {
 	}
 	for _, t := range list.Trees {
 		if t.Path == p.path && t.id == id && t.Head == p.Head() && t.Branch == p.branch && list.Repository == repo && list.Verify(ctx, t) == nil {
-			origin = Origin{p.path, id, got.GitDir, got.pinned[1], got.CommonDir, got.pinned[2], p.branch, p.Head()}
+			origin = Origin{p.path, id, got.GitDir, got.pinned[1], got.CommonDir, got.pinned[2], p.branch, p.Head(), birth(p.path), birth(got.GitDir)}
 			return TreeTarget{List: list, Tree: t, Origin: &origin}, origin, nil
 		}
 	}

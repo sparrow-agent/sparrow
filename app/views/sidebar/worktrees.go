@@ -6,6 +6,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/sparrow-agent/sparrow/app/components"
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/app/theme"
 	"github.com/sparrow-agent/sparrow/core/gitx"
@@ -21,6 +22,9 @@ func renderWorktrees(sb *state.SidebarState, after func(), pick func(string, fun
 		})
 		ui.Show(d.Busy.Get, func() {
 			ui.Text(func() string {
+				if d.Removal.Get() != nil {
+					return "正在复核并移除工作树…"
+				}
 				if d.Plan.Get() != nil {
 					return "正在创建 Git 工作树并检出文件…"
 				}
@@ -33,6 +37,21 @@ func renderWorktrees(sb *state.SidebarState, after func(), pick func(string, fun
 				ui.Dynamic(func() {
 					list := d.List.Get()
 					if list == nil {
+						return
+					}
+					if d.Repair.Get() != nil {
+						ui.Button("重试清理本地登记").Disabled(d.Busy).OnClick(func() { sb.RepairTree(d) })
+						return
+					}
+					if plan := d.Removal.Get(); plan != nil {
+						t := plan.Tree()
+						ui.Text("移除 Git 工作树？").Style(theme.TypeTitle)
+						ui.Text(t.Path)
+						ui.Text("Git 分支 " + t.Branch)
+						ui.Text("将删除整个工作树目录。Git 分支和历史会话保留，重新打开历史时需要处理目录缺失。").Style(s.TextColor(s.Palette.Danger))
+						ui.Text("请先停止外部编辑器和命令行写入。Sparrow 无法阻止其他进程修改目录。")
+						ui.Button("取消").Disabled(d.Busy).OnClick(func() { d.Removal.Set(nil) })
+						components.ActionButton("确认移除工作树", components.VariantDanger, func() { sb.RemoveTree(d) }).Disabled(d.Busy)
 						return
 					}
 					if list.Prefix != "" {
@@ -54,6 +73,11 @@ func renderWorktrees(sb *state.SidebarState, after func(), pick func(string, fun
 							}
 							ui.Text(t.Path)
 							ui.Button("在新窗口新建草稿").Disabled(d.Busy).OnClick(func() { sb.OpenWorktree(d, t, "", nil) })
+							if _, ok := d.Managed[t.Path]; ok && sb.WindowUses != nil {
+								ui.Button("检查并移除工作树…").Disabled(d.Busy).OnClick(func() { sb.InspectTree(d, t) })
+							} else if !t.Main && t.Path != list.Root {
+								ui.Text("仅可移除来源已核实、未锁定且关联分支的附加工作树").Style(theme.TypeMeta)
+							}
 							for _, g := range groups {
 								if g.Cwd != t.Path {
 									continue

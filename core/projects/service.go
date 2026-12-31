@@ -13,9 +13,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sparrow-agent/sparrow/core/gitx"
-
 	"github.com/sparrow-agent/sparrow-agent/session"
+	"github.com/sparrow-agent/sparrow/core/gitx"
+	"github.com/sparrow-agent/sparrow/core/workspace"
 )
 
 // ProjectView represents one project directory grouping in the sidebar.
@@ -73,6 +73,11 @@ func (s *Service) RegisterCreated(origin gitx.Origin, check func() error) error 
 	return s.register(origin.Path, check, &origin)
 }
 func (s *Service) register(cwd string, check func() error, origin *gitx.Origin) error {
+	leave, gateErr := workspace.Admit()
+	if gateErr != nil {
+		return gateErr
+	}
+	defer leave()
 	trimmed := strings.TrimSpace(cwd)
 	if trimmed == "" {
 		return fmt.Errorf("projects: project directory must not be empty")
@@ -80,6 +85,10 @@ func (s *Service) register(cwd string, check func() error, origin *gitx.Origin) 
 	if err := s.registry.register(trimmed, s.clock(), check, origin); err != nil {
 		return err
 	}
+	s.notifyProjects()
+	return nil
+}
+func (s *Service) notifyProjects() {
 	s.subMu.Lock()
 	listeners := make([]func(), 0, len(s.subs))
 	for _, fn := range s.subs {
@@ -89,7 +98,6 @@ func (s *Service) register(cwd string, check func() error, origin *gitx.Origin) 
 	for _, fn := range listeners {
 		fn()
 	}
-	return nil
 }
 
 // Subscribe announces persisted changes. Subscribers reload the current list.
@@ -236,6 +244,11 @@ func (s *Service) ForkFromEntry(sessionID, fromEntryID, targetCwd, title string)
 }
 
 func (s *Service) forkFromEntry(sessionID, fromEntryID, targetCwd, title string, allowEmptyRoot bool) (*session.Summary, error) {
+	leave, gateErr := workspace.Admit()
+	if gateErr != nil {
+		return nil, gateErr
+	}
+	defer leave()
 	if !allowEmptyRoot && strings.TrimSpace(fromEntryID) == "" {
 		return nil, fmt.Errorf("projects: fromEntryID must not be empty")
 	}
@@ -343,4 +356,29 @@ func (s *Service) ManagedOrigin(ctx context.Context, path string) (gitx.Origin, 
 		}
 	}
 	return gitx.Origin{}, false
+}
+
+// ForgetRemoved only changes local registration. Never remove session history
+// or touch a path that has been recreated since Git finished.
+func (s *Service) ForgetRemoved(o gitx.Origin) error {
+	r := s.registry
+	r.mu.Lock()
+	if _, e := os.Lstat(o.Path); !os.IsNotExist(e) {
+		r.mu.Unlock()
+		return gitx.ErrStale
+	}
+	rec, ok := r.entries[o.Path]
+	if !ok || rec.Origin == nil || *rec.Origin != o {
+		r.mu.Unlock()
+		return gitx.ErrStale
+	}
+	delete(r.entries, o.Path)
+	if e := r.saveEntriesLocked(r.entries); e != nil {
+		r.entries[o.Path] = rec
+		r.mu.Unlock()
+		return e
+	}
+	r.mu.Unlock()
+	s.notifyProjects()
+	return nil
 }

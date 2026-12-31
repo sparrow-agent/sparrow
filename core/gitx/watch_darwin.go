@@ -1,6 +1,10 @@
 package gitx
 
-import "golang.org/x/sys/unix"
+import (
+	"fmt"
+
+	"golang.org/x/sys/unix"
+)
 
 type moves struct {
 	fd   int
@@ -36,4 +40,12 @@ func (m *moves) close() {
 	for _, fd := range m.dirs {
 		unix.Close(fd)
 	}
+}
+
+func birth(path string) string {
+	var st unix.Stat_t
+	if unix.Lstat(path, &st) != nil || st.Btim.Sec == 0 {
+		return ""
+	}
+	return fmt.Sprint(st.Btim)
 }

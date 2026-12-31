@@ -1,6 +1,10 @@
 package runner
 
-import "time"
+import (
+	"time"
+
+	"github.com/sparrow-agent/sparrow/core/workspace"
+)
 
 func (m *SessionManager) reaperLoop() {
 	defer m.reaperWG.Done()
@@ -19,6 +23,11 @@ func (m *SessionManager) reaperLoop() {
 // reapOnce evicts idle, unpinned sessions whose inactivity has reached IdleTTL.
 // Subscribers registered via Subscribe are preserved so re-opening restores UI updates.
 func (m *SessionManager) reapOnce() int {
+	leave, gateErr := workspace.Admit()
+	if gateErr != nil {
+		return 0
+	}
+	defer leave()
 	if m.idleTTL <= 0 {
 		return 0
 	}

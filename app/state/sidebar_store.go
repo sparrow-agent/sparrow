@@ -91,6 +91,7 @@ type SidebarState struct {
 	HostStatuses    bool
 	OpenWindow      func(string)
 	OpenTreeWindow  func(*TreeTarget)
+	WindowUses      func() ([]DirectoryUse, error)
 	Trees           *ui.Signal[*WorktreeDialog]
 	RouteDelete     func(*session.Summary) bool
 	Groups          *ui.Signal[[]projects.ProjectView]
