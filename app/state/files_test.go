@@ -4,6 +4,8 @@ import (
 	"context"
 	"github.com/egoist/mygo/ui"
 	ws "github.com/sparrow-agent/sparrow/core/workspace"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -110,4 +112,66 @@ func TestPreviewOrder(t *testing.T) {
 		t.Fatal(v)
 	}
 	f.Exit()
+}
+
+func TestReopenChangedDirectory(t *testing.T) {
+	for _, report := range []bool{false, true} {
+		t.Run(map[bool]string{true: "during", false: "between"}[report], func(t *testing.T) {
+			var f *Files
+			tt := ui.NewTester(func() { f = NewFiles(); ui.OnCleanup(f.Dispose) }, 800, 600)
+			defer tt.Close()
+			tt.Frame()
+			wait := func(done func() bool) {
+				t.Helper()
+				for range 500 {
+					tt.Frame()
+					if done() {
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+				t.Fatal("timeout", f.Message.Peek())
+			}
+			d := t.TempDir()
+			p := filepath.Join(d, "project")
+			other := t.TempDir()
+			if e := os.Mkdir(p, 0700); e != nil {
+				t.Fatal(e)
+			}
+			for _, dir := range []string{p, other} {
+				if e := os.WriteFile(filepath.Join(dir, "a"), []byte(dir), 0600); e != nil {
+					t.Fatal(e)
+				}
+			}
+			target := FileTarget{Session: "s", Dir: p}
+			f.Start(target, true)
+			wait(func() bool { return len(f.Children(".")) > 0 })
+			f.Read("a", 0)
+			wait(func() bool { return f.Preview.Peek().Data != nil })
+			if !report {
+				f.Exit()
+			}
+			if e := os.Rename(p, p+".old"); e != nil {
+				t.Fatal(e)
+			}
+			if e := os.Symlink(other, p); e != nil {
+				t.Fatal(e)
+			}
+			if report {
+				f.Refresh()
+				wait(func() bool { return f.revoked })
+				f.Exit()
+			}
+			f.Start(target, true)
+			wait(func() bool { return f.Confirm.Peek() })
+			if f.source != nil || f.Preview.Peek() != nil || f.Actual.Peek() == "" {
+				t.Fatal("replacement read")
+			}
+			f.ConfirmRoot()
+			wait(func() bool { return len(f.Children(".")) > 0 })
+			if f.Preview.Peek() != nil || f.Last != "" {
+				t.Fatal("restored stale preview")
+			}
+		})
+	}
 }

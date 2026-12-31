@@ -110,7 +110,7 @@ func View(
 			id := appStore.Chat.SessionID.Get()
 			dir := appStore.Chat.Cwd.Get()
 			if id == "" {
-				dir = appStore.Composer.DraftCwd.Get()
+				return state.FileTarget{Dir: appStore.Composer.DraftCwd.Get(), Draft: appStore.Composer.CaptureDraftEpoch()}
 			}
 			return state.FileTarget{Session: id, Dir: dir}
 		}
@@ -297,7 +297,13 @@ func View(
 		sidebarOpts.PickDirectory = pickDir
 		sidebarOpts.OnOpenSettings = settings
 		sidebarOpts.OnToggleSidebar = toggleSidebar
-		sidebarOpts.OnAfterNavigate = closeOverlay
+		sidebarOpts.OnAfterNavigate = func() {
+			closeOverlay()
+			if files.Active.Peek() {
+				files.Exit()
+				appStore.Composer.FocusInput()
+			}
+		}
 		sidebarOpts.ExternalDialogs = true
 
 		// Mount global search, pending approvals, delete, and missing-cwd dialogs

@@ -218,3 +218,15 @@ outer:
 	}
 	return v, nil
 }
+
+// Identity captures the canonical path and pinned directory identity without
+// retaining a descriptor. It remains usable after Close.
+type Identity struct {
+	Path string
+	info fs.FileInfo
+}
+
+func (r *Root) Identity() Identity { return Identity{r.dir.Name(), r.id} }
+func (id Identity) Same(other Identity) bool {
+	return id.Path == other.Path && os.SameFile(id.info, other.info)
+}

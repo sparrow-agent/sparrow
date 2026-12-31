@@ -9,7 +9,10 @@ import (
 	ws "github.com/sparrow-agent/sparrow/core/workspace"
 )
 
-type FileTarget struct{ Session, Dir string }
+type FileTarget struct {
+	Session, Dir string
+	Draft        uint64
+}
 type fileSource interface {
 	ReadDir(context.Context, string) (ws.Listing, error)
 	ReadPreview(context.Context, string) (ws.Preview, error)
@@ -20,6 +23,8 @@ type folder struct {
 	message string
 }
 type fileMemory struct {
+	identity  ws.Identity
+	revoked   bool
 	Last      string
 	Positions map[string]float64
 	Expanded  *ui.Set[string]
@@ -28,6 +33,8 @@ type fileMemory struct {
 type Files struct {
 	*fileMemory
 	Preview                *ui.Signal[*FilePreview]
+	pending                fileSource
+	Actual                 *ui.Signal[string]
 	stopRead               context.CancelFunc
 	listCtx                context.Context
 	stopList               context.CancelFunc
@@ -46,8 +53,8 @@ type Files struct {
 
 func NewFiles() *Files {
 	return &Files{
-		Preview: ui.NewSignal[*FilePreview](nil),
-		Active:  ui.NewSignal(false), Confirm: ui.NewSignal(false), Local: ui.NewSignal(false),
+		Actual: ui.NewSignal(""), Preview: ui.NewSignal[*FilePreview](nil),
+		Active: ui.NewSignal(false), Confirm: ui.NewSignal(false), Local: ui.NewSignal(false),
 		Message: ui.NewSignal(""), revision: ui.NewSignal(0),
 		history: make(map[FileTarget]*fileMemory), post: ui.Current().Post,
 		open: func(p string) (fileSource, error) { return ws.Open(p) },
@@ -58,12 +65,19 @@ func (f *Files) Dispose() {
 		f.cancel()
 	}
 	f.source = nil
+	f.pending = nil
 }
 func (f *Files) Exit() { f.Dispose(); f.Active.Set(false); f.Preview.Set(nil); f.cache = nil }
 func (f *Files) Start(t FileTarget, confirmed bool) {
 	f.Dispose()
 	f.ReturnToTree()
 	f.Target = t
+	f.Actual.Set("")
+	for k := range f.history {
+		if k.Session == "" && t.Session == "" && k.Draft != t.Draft {
+			delete(f.history, k)
+		}
+	}
 	m := f.history[t]
 	if m == nil {
 		m = &fileMemory{Positions: map[string]float64{}, Expanded: ui.NewSet[string](), Selected: ui.NewSignal("")}
@@ -89,22 +103,52 @@ func (f *Files) Start(t FileTarget, confirmed bool) {
 				return
 			}
 			if e != nil {
+				f.revoked = true
 				f.Message.Set("目录不可用，请返回对话重新选择：" + e.Error())
 				return
 			}
 			f.Message.Set("")
-			f.source = root
-			f.stopListing()
-			if f.Last != "" {
-				f.Read(f.Last, 0)
+			if real, ok := root.(*ws.Root); ok {
+				id := real.Identity()
+				if f.revoked || f.identity.Path != "" && !f.identity.Same(id) {
+					f.revoked = true
+					f.pending = root
+					f.Actual.Set(id.Path)
+					f.Confirm.Set(true)
+					return
+				}
+				f.identity = id
 			}
-			f.Load(".")
+			f.attach(root)
 		})
 		if e == nil {
 			<-ctx.Done()
 			root.Close()
 		}
 	}()
+}
+
+// ConfirmRoot accepts only the exact pinned replacement shown to the user.
+func (f *Files) ConfirmRoot() {
+	if f.pending == nil {
+		f.Start(f.Target, true)
+		return
+	}
+	root := f.pending
+	f.pending = nil
+	m := &fileMemory{identity: root.(*ws.Root).Identity(), Positions: map[string]float64{}, Expanded: ui.NewSet[string](), Selected: ui.NewSignal("")}
+	f.fileMemory = m
+	f.history[f.Target] = m
+	f.Confirm.Set(false)
+	f.attach(root)
+}
+func (f *Files) attach(root fileSource) {
+	f.source = root
+	f.stopListing()
+	if f.Last != "" {
+		f.Read(f.Last, 0)
+	}
+	f.Load(".")
 }
 func (f *Files) bump() { f.revision.Update(func(i int) int { return i + 1 }) }
 func (f *Files) Children(p string) []ws.Entry {
@@ -156,6 +200,7 @@ func (f *Files) Load(p string) {
 			defer f.bump()
 			if e != nil {
 				if errors.Is(e, ws.ErrRootChanged) {
+					f.revoked = true
 					f.Dispose()
 					f.cache = nil
 					f.Preview.Set(nil)
@@ -213,6 +258,7 @@ func (f *Files) Read(p string, line int) {
 			v := &FilePreview{Path: p, Line: line}
 			if err != nil {
 				if errors.Is(err, ws.ErrRootChanged) {
+					f.revoked = true
 					f.Dispose()
 					f.cache = nil
 					f.bump()

@@ -4,6 +4,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow/app/state"
+	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 	"os"
 	"path/filepath"
@@ -65,5 +66,36 @@ func TestProjectBrowser(t *testing.T) {
 	}
 	if len(tt.OwnedWrites()) != 0 || len(tt.Untracked()) != 0 {
 		t.Fatal(tt.OwnedWrites(), tt.Untracked())
+	}
+}
+
+func TestSameTargetNavigationExitsBrowser(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	dir := t.TempDir()
+	var a *state.AppStore
+	rr := stubAppRunner{openSnap: &runner.SessionSnapshot{SessionID: "s1", Title: "Hello Sparrow", Cwd: dir, Status: runner.SessionStatus{SessionID: "s1", State: runner.StateIdle}}}
+	tt := ui.NewTester(View(nil, rr, stubProjects{}, config.Config{}, config.NewCatalog(nil), nil, shellenv.ProbeResult{}, Options{Configure: func(app *state.AppStore, _ *ui.Context) { a = app }}), 1440, 900)
+	defer tt.Close()
+	waitShell(t, tt, func() bool { return tt.HasText("Hello Sparrow") }, "session row")
+	click := func(name string) {
+		t.Helper()
+		if e := tt.Click(name); e != nil {
+			t.Fatal(e, tt.Texts())
+		}
+		tt.Frame()
+	}
+	a.Composer.SetDraftCwd(dir)
+	epoch := a.Composer.CaptureDraftEpoch()
+	click("工作区")
+	click("新建会话")
+	if tt.HasText("返回对话") || epoch == a.Composer.CaptureDraftEpoch() {
+		t.Fatal("draft not reset", tt.Texts())
+	}
+	click("Hello Sparrow")
+	waitShell(t, tt, func() bool { return a.Chat.SessionID.Peek() == "s1" }, "session loaded")
+	click("工作区")
+	click("Hello Sparrow")
+	if tt.HasText("返回对话") {
+		t.Fatal("same session hidden")
 	}
 }

@@ -243,6 +243,7 @@ func (a *AppStore) StartNewDraft() {
 	}
 	// Advance Sidebar.navGen AND cancel pending ChatState.OpenAndBind atomically.
 	a.Sidebar.NextNavigation()
+	a.Composer.draftDirEpoch++
 	prevID := a.prevSessionID
 	if curCwd := a.Chat.Cwd.Peek(); curCwd != "" {
 		a.Composer.SetDraftCwd(curCwd)

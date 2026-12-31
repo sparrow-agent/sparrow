@@ -42,7 +42,13 @@ func View(f *state.Files, a *state.AppStore, back, sidebar func(), hidden, narro
 		ui.Text(f.Target.Dir).Style(s.Padding(0, 16)).Selectable()
 		ui.Show(f.Confirm, func() {
 			ui.Text("确认浏览此目录？仅用于本次浏览，不改变目录信任。")
-			ui.PrimaryButton("确认浏览").OnClick(func() { f.Start(f.Target, true) })
+			ui.Text(func() string {
+				if p := f.Actual.Get(); p != "" {
+					return "目录身份已变化，请核对实际目录：" + p
+				}
+				return ""
+			}).Selectable()
+			ui.PrimaryButton("确认浏览").OnClick(f.ConfirmRoot)
 		}, func() {
 			ui.Show(func() bool { return f.Message.Get() != "" }, func() { ui.Text(f.Message) })
 			ui.Show(f.Local, func() { ui.Text("仅应用本地忽略规则，无法核对 Git 已跟踪文件。") })
