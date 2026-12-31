@@ -36,6 +36,7 @@ type Listing struct {
 	LocalRulesOnly bool
 }
 type Preview struct {
+	Mode       fs.FileMode
 	Path, Text string
 	Size       int64
 	Lines      int
@@ -157,7 +158,7 @@ func (r *Root) ReadPreview(ctx context.Context, path string) (Preview, error) {
 	if e != nil {
 		return Preview{}, e
 	}
-	v := Preview{Path: path, Size: st.Size()}
+	v := Preview{Path: path, Size: st.Size(), Mode: st.Mode()}
 	var buf bytes.Buffer
 	chunk := make([]byte, 16384)
 	start := 0
@@ -230,3 +231,9 @@ func (r *Root) Identity() Identity { return Identity{r.dir.Name(), r.id} }
 func (id Identity) Same(other Identity) bool {
 	return id.Path == other.Path && os.SameFile(id.info, other.info)
 }
+
+// Validate checks that the confirmed path still names the opened directory.
+func (r *Root) Validate() error { return r.check() }
+
+// Info returns the metadata of the pinned directory, not a fresh path lookup.
+func (id Identity) Info() fs.FileInfo { return id.info }
