@@ -880,7 +880,7 @@ func RenderGlobalDialogs(sidebar *state.SidebarState, getWin func() *mygo.Window
 		})
 	})
 
-	renderWorktrees(sidebar, opts.OnAfterNavigate)
+	renderWorktrees(sidebar, opts.OnAfterNavigate, pickAndRun)
 	renderSearchDialog(sidebar, opts.OnAfterNavigate)
 	renderPendingDialog(sidebar, nowFn, opts.OnAfterNavigate)
 }

@@ -1,4 +1,4 @@
-// Package gitx provides bounded, read-only Git inspection for an open workspace.
+// Package gitx provides bounded Git inspection and explicit worktree operations for an open workspace.
 package gitx
 
 import (
