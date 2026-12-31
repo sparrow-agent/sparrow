@@ -233,3 +233,6 @@ func (id Identity) Same(other Identity) bool {
 
 // Validate checks that the confirmed path still names the opened directory.
 func (r *Root) Validate() error { return r.check() }
+
+// Info returns the metadata of the pinned directory, not a fresh path lookup.
+func (id Identity) Info() fs.FileInfo { return id.info }

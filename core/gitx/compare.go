@@ -30,6 +30,7 @@ type Side struct {
 type Comparison struct {
 	Old, New Side
 	Notice   string
+	Warning  string
 }
 
 func (s Snapshot) Find(p string) (File, bool) {
@@ -78,13 +79,21 @@ func Compare(ctx context.Context, r *workspace.Root, s Snapshot, m Mode, p strin
 	case m == Net && s.Head == "":
 		v.Notice = "尚无首次提交，无法与 HEAD 对比"
 	case m == Net && !f.Net:
-		v.Notice = "与 HEAD 内容一致"
+		v.Notice = "Git 规范化后无净变化"
 	case m == NewFile && !f.Untracked || m == Staged && !f.Staged() || m == Unstaged && !f.Unstaged():
 		return v, ErrStale
+	}
+	if m == Net || m == Unstaged {
+		v.Warning = "磁盘侧为原始文本，Git 换行规范化可能使状态与文本差异不同"
 	}
 	if v.Notice != "" {
 		return v, nil
 	}
+	ctx, _, cleanup, e := isolate(bind(ctx, r), s.Repository, s.identity.Path, run)
+	if e != nil {
+		return Comparison{}, e
+	}
+	defer cleanup()
 	old := p
 	if f.Original != "" {
 		old = f.Original
@@ -174,4 +183,36 @@ func validateText(s string) error {
 		}
 	}
 	return nil
+}
+
+// A staged deletion may be followed by a separate untracked entry of the
+// same name. Preserve both entries, but compare the recreated file for Net.
+func rebuilt(ctx context.Context, r *workspace.Root, s *Snapshot, execGit command) error {
+	untracked := map[string]bool{}
+	for _, f := range s.Files {
+		if f.Untracked {
+			untracked[f.Path] = true
+		}
+	}
+	for i := range s.Files {
+		f := &s.Files[i]
+		if !untracked[f.Path] || f.XY[0] != 'D' {
+			continue
+		}
+		f.work = "100644"
+		if !strings.HasPrefix(f.head, "100") {
+			continue
+		}
+		data, e := r.ReadPreview(ctx, f.Path)
+		if e != nil || data.Truncated {
+			continue
+		}
+		old, e := execGit(ctx, s.identity.Path, "cat-file", "blob", f.headID)
+		if e == nil {
+			f.Net = data.Text != old || f.head != f.work
+		} else if !errors.Is(e, ErrLimit) {
+			return e
+		}
+	}
+	return ctx.Err()
 }

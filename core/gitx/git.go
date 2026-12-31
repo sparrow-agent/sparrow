@@ -21,7 +21,10 @@ var (
 	ErrLimit      = errors.New("Git 输出超过限制")
 )
 
-type Repository struct{ Root, CommonDir, GitDir, Prefix string }
+type Repository struct {
+	Root, CommonDir, GitDir, Prefix string
+	pinned                          [4]string
+}
 type Snapshot struct {
 	Repository
 	Head, Branch string
@@ -63,10 +66,14 @@ func run(ctx context.Context, dir string, args ...string) (string, error) {
 		return "", ErrNoGit
 	}
 	opts := []string{"--no-pager", "--literal-pathspecs", "--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false", "-c", "submodule.recurse=false", "-c", "maintenance.auto=false"}
-	cmd := exec.CommandContext(ctx, git, append(opts, args...)...)
+	cmd, env, e := guarded(ctx, git, append(opts, args...))
+	if e != nil {
+		return "", e
+	}
 	cmd.Dir = dir
 	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL="}
 	out, diag := &capped{limit: 8 << 20}, &capped{limit: 64 << 10}
+	cmd.Env = append(cmd.Env, env...)
 	cmd.Stdout, cmd.Stderr = out, diag
 	cmd.WaitDelay = time.Second
 	e = cmd.Run()
@@ -77,6 +84,14 @@ func run(ctx context.Context, dir string, args ...string) (string, error) {
 		return "", ErrLimit
 	}
 	if e != nil {
+		if cmd.ProcessState != nil {
+			if cmd.ProcessState.ExitCode() == 125 {
+				return "", workspace.ErrRootChanged
+			}
+			if cmd.ProcessState.ExitCode() == 1 && diag.buf.Len() == 0 && (args[0] == "symbolic-ref" || args[0] == "rev-parse" && args[1] == "--verify") {
+				return "", nil
+			}
+		}
 		if strings.HasPrefix(diag.buf.String(), "fatal: not a git repository (or any of the parent directories)") {
 			return "", ErrNoRepo
 		}
@@ -88,7 +103,7 @@ func run(ctx context.Context, dir string, args ...string) (string, error) {
 func Discover(ctx context.Context, r *workspace.Root) (Repository, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return discover(ctx, r, run)
+	return discover(bind(ctx, r), r, run)
 }
 func discover(ctx context.Context, r *workspace.Root, execGit command) (Repository, error) {
 	var repo Repository
@@ -112,6 +127,13 @@ func discover(ctx context.Context, r *workspace.Root, execGit command) (Reposito
 	if repo.Root == "" || repo.GitDir == "" || repo.CommonDir == "" {
 		return repo, ErrInvalid
 	}
+	for i, p := range repo.paths() {
+		id, err := dirID(p)
+		if err != nil {
+			return repo, err
+		}
+		repo.pinned[i] = id
+	}
 	return repo, r.Validate()
 }
 func Status(ctx context.Context, r *workspace.Root) (Snapshot, error) {
@@ -120,6 +142,7 @@ func Status(ctx context.Context, r *workspace.Root) (Snapshot, error) {
 	return status(ctx, r, run)
 }
 func status(ctx context.Context, r *workspace.Root, execGit command) (Snapshot, error) {
+	ctx = bind(ctx, r)
 	repo, e := discover(ctx, r, execGit)
 	if e != nil {
 		return Snapshot{}, e
@@ -136,6 +159,11 @@ func status(ctx context.Context, r *workspace.Root, execGit command) (Snapshot, 
 			return Snapshot{}, ErrRestricted
 		}
 	}
+	ctx, branch, cleanup, e := isolate(ctx, repo, dir, execGit)
+	if e != nil {
+		return Snapshot{}, e
+	}
+	defer cleanup()
 	raw, e := execGit(ctx, dir, "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=all", "--ignore-submodules=dirty", "-z", "--", ".")
 	if e != nil {
 		return Snapshot{}, e
@@ -143,6 +171,7 @@ func status(ctx context.Context, r *workspace.Root, execGit command) (Snapshot, 
 	if e = parse(&s, raw); e != nil {
 		return Snapshot{}, e
 	}
+	s.Branch = branch
 	if s.Head != "" && len(s.Files) > 0 {
 		net, e := execGit(ctx, dir, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=dirty", "--relative", "--name-only", "-z", s.Head, "--", ".")
 		if e != nil {
@@ -160,6 +189,9 @@ func status(ctx context.Context, r *workspace.Root, execGit command) (Snapshot, 
 		for i, f := range s.Files {
 			s.Files[i].Net = !f.Untracked && (changed[f.Path] || changed[f.Original])
 		}
+	}
+	if e = rebuilt(ctx, r, &s, execGit); e != nil {
+		return Snapshot{}, e
 	}
 	return s, r.Validate()
 }

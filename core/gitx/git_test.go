@@ -180,3 +180,84 @@ func TestConflictAndMalformed(t *testing.T) {
 		t.Fatal(s, e)
 	}
 }
+
+func TestRecreated(t *testing.T) {
+	d, g := repo(t)
+	p := filepath.Join(d, "a")
+	put(t, p, "base")
+	g("add", ".")
+	g("commit", "-qm", "base")
+	g("rm", "a")
+	r := open(t, d)
+	for _, content := range []string{"base", "different", ""} {
+		put(t, p, content)
+		s, e := Status(t.Context(), r)
+		if e != nil {
+			t.Fatal(e)
+		}
+		f, ok := s.Find("a")
+		if !ok || f.Net != (content != "base") {
+			t.Fatal(s)
+		}
+		v, e := Compare(t.Context(), r, s, Net, "a")
+		if e != nil || f.Net && (!v.New.Exists || v.New.Text != content) {
+			t.Fatal(v, e)
+		}
+		v, e = Compare(t.Context(), r, s, Staged, "a")
+		if e != nil || v.New.Exists {
+			t.Fatal(v, e)
+		}
+	}
+}
+func TestIsolated(t *testing.T) {
+	d, g := repo(t)
+	p := filepath.Join(d, "a")
+	put(t, p, "base\n")
+	put(t, filepath.Join(d, ".gitattributes"), "a text eol=crlf filter=example\n")
+	g("add", ".")
+	g("commit", "-qm", "base")
+	put(t, p, "stage\n")
+	g("add", "a")
+	put(t, p, "base\r\n")
+	r := open(t, d)
+	inject := func(ctx context.Context, dir string, args ...string) (string, error) {
+		if args[0] == "status" {
+			g("config", "filter.example.clean", "touch called && cat")
+		}
+		return run(ctx, dir, args...)
+	}
+	s, e := status(t.Context(), r, inject)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = os.Stat(filepath.Join(d, "called")); !errors.Is(e, os.ErrNotExist) {
+		t.Fatal("external filter ran")
+	}
+	g("config", "--unset", "filter.example.clean")
+	v, e := Compare(t.Context(), r, s, Net, "a")
+	if e != nil || v.Warning == "" || v.Notice == "" {
+		t.Fatal(v, e)
+	}
+}
+func TestSwapBeforeExec(t *testing.T) {
+	d, _ := repo(t)
+	other, _ := repo(t)
+	r := open(t, d)
+	inject := func(ctx context.Context, dir string, args ...string) (string, error) {
+		if args[0] != "status" {
+			return run(ctx, dir, args...)
+		}
+		if e := os.Rename(d, d+".old"); e != nil {
+			t.Fatal(e)
+		}
+		defer os.Rename(d+".old", d)
+		if e := os.Symlink(other, d); e != nil {
+			t.Fatal(e)
+		}
+		defer os.Remove(d)
+		return run(ctx, dir, args...)
+	}
+	if _, e := status(t.Context(), r, inject); !errors.Is(e, workspace.ErrRootChanged) {
+		t.Fatal(e)
+	}
+}
