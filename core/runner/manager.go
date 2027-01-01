@@ -2293,17 +2293,15 @@ func (m *SessionManager) lookupCredentialRef(appCfg config.Config, cat *config.C
 				return entry, true
 			}
 		}
-		// Persisted aliases are explicit routes in their own right, even
-		// when the SDK inferred the provider from the alias name.
-		if id == trimmedAlias && trimmedAlias != mod {
-			for _, entry := range appCfg.Models {
-				if strings.TrimSpace(entry.ID) == id && strings.TrimSpace(entry.Provider) == "" {
-					return entry, true
-				}
-			}
-		}
 		if cat != nil {
 			if entry, ok := cat.Lookup(prov, id); ok {
+				return entry, true
+			}
+		}
+		// SDK infers the provider of an unqualified custom gateway on
+		// creation. Preserve its credential on resume when no exact route exists.
+		for _, entry := range appCfg.Models {
+			if strings.TrimSpace(entry.ID) == id && strings.TrimSpace(entry.Provider) == "" {
 				return entry, true
 			}
 		}
@@ -2374,18 +2372,36 @@ func (m *SessionManager) buildAgentOptionsForTarget(ctx context.Context, targetP
 }
 
 func (m *SessionManager) buildAgentOptionsFromSnapshot(ctx context.Context, appCfg config.Config, hasCfg bool, cat *config.Catalog, targetProvider, targetAlias, targetModel string, fallbackTopProvider bool) ([]agent.Option, string, error) {
-	// A qualified route cannot inherit an unqualified gateway endpoint
-	// or credential on resume, model rebuild, or ordinary continuation.
-	if strings.TrimSpace(targetProvider) != "" {
-		var routes []config.ModelEntry
-		for _, entry := range appCfg.Models {
-			id := strings.TrimSpace(entry.ID)
-			if strings.TrimSpace(entry.Provider) == "" && id == targetModel {
+	// Resolve the endpoint and credential from the same route. The SDK
+	// otherwise checks unqualified app entries before exact catalog entries.
+	if targetProvider != "" {
+		for _, id := range []string{targetModel, targetAlias} {
+			if id == "" {
 				continue
 			}
-			routes = append(routes, entry)
+			var matching int
+			var wildcard, exact bool
+			for _, entry := range appCfg.Models {
+				if strings.TrimSpace(entry.ID) != id {
+					continue
+				}
+				matching++
+				wildcard = wildcard || strings.TrimSpace(entry.Provider) == ""
+				exact = exact || strings.EqualFold(strings.TrimSpace(entry.Provider), targetProvider)
+			}
+			if matching == 0 || exact {
+				continue
+			}
+			if cat != nil {
+				if entry, ok := cat.Lookup(targetProvider, id); ok {
+					appCfg.Models = append([]config.ModelEntry{entry}, appCfg.Models...)
+					continue
+				}
+			}
+			if wildcard && matching != 1 {
+				return nil, "", errors.New("runner: ambiguous gateway route")
+			}
 		}
-		appCfg.Models = routes
 	}
 	var opts []agent.Option
 	opts = append(opts, agent.WithSessionStore(m.store), agent.WithSkills(), agent.WithMemory())

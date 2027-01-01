@@ -3,6 +3,9 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -247,4 +250,62 @@ func strictFixture(t *testing.T, m *SessionManager) {
 	t.Helper()
 	t.Setenv("OPENAI_API_KEY", "fixture-key")
 	m.UpdateCatalog(config.NewCatalog([]config.ModelEntry{{Provider: "openai", ID: "gpt-5"}}))
+}
+
+func TestInferredGatewayCredentialOnReload(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "environment-key")
+	auth := make(chan string, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth <- r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"private-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	cfg := config.Config{Model: "private-model", Models: []config.ModelEntry{{ID: "private-model", BaseURL: srv.URL + "/v1", Protocol: "openai", Credential: "gateway-key"}}}
+	creds := config.NewMemoryCredentialManager()
+	if err := creds.Set("gateway-key", "private-fixture"); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(Options{SessionStore: session.NewMemoryStore(), ConfigStore: config.NewMemoryStore(cfg), Catalog: config.NewCatalog(cfg.Models), Credentials: creds})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(context.Background())
+	snap, err := m.CreateSession(t.Context(), CreateOptions{Cwd: t.TempDir(), Model: cfg.Model})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan RunOutcome, 2)
+	off := m.SubscribeGlobal(func(e GlobalEvent) {
+		if e.Outcome != "" {
+			done <- e.Outcome
+		}
+	})
+	defer off()
+	for i := range 2 {
+		if i != 0 {
+			if _, err = m.ReloadSession(t.Context(), snap.SessionID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = m.Send(t.Context(), snap.SessionID, SendRequest{Text: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case outcome := <-done:
+			if outcome != RunCompleted {
+				t.Fatal(outcome)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("run timeout")
+		}
+		select {
+		case key := <-auth:
+			if key != "Bearer private-fixture" {
+				t.Fatalf("incorrect gateway credential on send %d", i)
+			}
+		default:
+			t.Fatal("no gateway request")
+		}
+	}
 }
