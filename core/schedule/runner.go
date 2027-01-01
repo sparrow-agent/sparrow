@@ -19,7 +19,8 @@ var (
 // revalidate Root at both session creation and send admission after any blocking
 // preparation. Never substitute another working directory on failure.
 type Invocation struct {
-	bind func(string)
+	reported func()
+	bind     func(string)
 	Task
 	Root      *workspace.Root
 	StartedAt time.Time
@@ -74,7 +75,21 @@ func (s *Service) missed(id string, start time.Time) {
 	s.pending[id] = sdk.RunRecord{StartedAt: start, FinishedAt: s.now().UTC(), Status: sdk.RunStatusFailed, Error: "存储失败，未执行"}
 }
 
-func (s *Service) invoke(run *execution) sdk.RunOutcome {
+func (s *Service) invoke(run *execution) (out sdk.RunOutcome) {
+	// Session creation alone does not produce a global terminal event.
+	// Until the runner accepts a run, the scheduler owns failure reporting.
+	reported := false
+	defer func() {
+		if reported || out.Err == nil || out.Err == ErrAborted {
+			return
+		}
+		s.mu.Lock()
+		cb := s.onStartFailure
+		s.mu.Unlock()
+		if cb != nil {
+			cb(run.task.ID)
+		}
+	}()
 	if run.ctx.Err() != nil {
 		return sdk.RunOutcome{Err: ErrAborted}
 	}
@@ -94,7 +109,7 @@ func (s *Service) invoke(run *execution) sdk.RunOutcome {
 	if err != nil || dir != run.task.Directory {
 		return sdk.RunOutcome{Err: ErrDirectory}
 	}
-	session, err := s.execute(run.ctx, Invocation{Task: run.task, Root: root, StartedAt: run.started, bind: func(id string) {
+	session, err := s.execute(run.ctx, Invocation{reported: func() { reported = true }, Task: run.task, Root: root, StartedAt: run.started, bind: func(id string) {
 		s.mu.Lock()
 		run.session = id
 		s.notify()
@@ -114,9 +129,6 @@ func (s *Service) invoke(run *execution) sdk.RunOutcome {
 }
 
 func (s *Service) finish(id string, rec sdk.RunRecord) error {
-	if cb := s.onStartFailure; cb != nil && rec.Status == sdk.RunStatusFailed && rec.SessionID == "" && rec.Error != ErrAborted.Error() {
-		go cb(id)
-	}
 	defer close(s.active[id].done)
 	s.active[id].cancel()
 	delete(s.active, id)

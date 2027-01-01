@@ -56,6 +56,9 @@ func SessionExecutor(m Sessions) Executor {
 		if result.SessionID != id || result.RunID == 0 {
 			return id, ErrExecution
 		}
+		if run.reported != nil {
+			run.reported()
+		}
 		switch result.Outcome {
 		case runner.RunCompleted:
 			return id, nil

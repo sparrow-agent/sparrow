@@ -4,10 +4,14 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/apptest"
 	sdk "github.com/sparrow-agent/sparrow-agent/schedule"
+	"github.com/sparrow-agent/sparrow/core/prefs"
 	"github.com/sparrow-agent/sparrow/core/schedule"
 
 	"github.com/sparrow-agent/sparrow/core/runner"
@@ -68,5 +72,51 @@ func TestScheduleControllerRetryWithoutWindow(t *testing.T) {
 	}
 	if err := jobs.Abort(job.ID); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestQuitFailureIsIndependentOfWindow(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		reason string
+	}{{context.DeadlineExceeded, "尚未结束"}, {schedule.ErrStorage, "未保存"}} {
+		msg := quitFailure(tc.err)
+		if msg.Parent != nil || !strings.Contains(msg.Message, "未能退出") || !strings.Contains(msg.Detail, tc.reason) || !strings.Contains(msg.Detail, "继续运行") {
+			t.Fatal(msg)
+		}
+	}
+}
+
+func TestDrainFailureInTray(t *testing.T) {
+	apptest.Reset()
+	defer apptest.Reset()
+	mygo.App.SetPath(mygo.PathUserData, t.TempDir())
+	defer mygo.App.SetPath(mygo.PathUserData, "")
+	prefsSvc, _ := prefs.NewService("")
+	d := &desktop{opts: Options{Runner: &windowRunner{}, Prefs: prefsSvc, Updater: UnavailableUpdater{}}}
+	resume := func() { t.Error("exit resumed despite failure") }
+	mygo.RunOnMain(func() {
+		d.finishDrain(nil, true, resume, context.DeadlineExceeded)
+		d.newWork("")
+	})
+	defer mygo.RunOnMain(func() { d.windows[0].win.Destroy() })
+	awaitUI(t, "mounted", func() bool { return d.windows[0].store != nil })
+	mygo.RunOnMain(func() {
+		w := d.windows[0]
+		w.win.Hide()
+		w.store.Draining.Set(true)
+		d.finishDrain(d.windows, true, resume, schedule.ErrStorage)
+		if d.draining || w.store.Draining.Peek() {
+			t.Error("draining after error")
+		}
+	})
+	dialogs := apptest.Dialogs()
+	if len(dialogs) != 2 {
+		t.Fatalf("got %d dialogs", len(dialogs))
+	}
+	for _, dlg := range dialogs {
+		if dlg.Message == nil || dlg.Message.Message != "Sparrow 未能退出" {
+			t.Fatal(dlg)
+		}
 	}
 }

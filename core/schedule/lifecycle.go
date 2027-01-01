@@ -75,7 +75,7 @@ func (s *Service) DirectoryUses() ([]workspace.Use, error) {
 	return out, nil
 }
 
-// OnStartFailure is reserved for attempts without a session. Session events
+// OnStartFailure reports attempts rejected before run admission. Session events
 // already provide notifications for all runs admitted by the runner.
 func (s *Service) OnStartFailure(cb func(string)) {
 	s.mu.Lock()

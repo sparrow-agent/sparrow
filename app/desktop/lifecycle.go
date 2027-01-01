@@ -223,7 +223,7 @@ func (d *desktop) drain(windows []*workspace, tabs []state.ActiveTerminal, quit 
 		if quit && ok && d.opts.Schedules != nil {
 			for _, w := range windows {
 				if w.store != nil && !w.store.Draining.Peek() {
-					d.finishDrain(windows, quit, resume, true)
+					d.finishDrain(windows, quit, resume, nil)
 					return
 				}
 			}
@@ -231,17 +231,21 @@ func (d *desktop) drain(windows []*workspace, tabs []state.ActiveTerminal, quit 
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				err := d.opts.Schedules.Drain(ctx)
-				mygo.RunOnMain(func() { d.finishDrain(windows, quit, resume, err == nil) })
+				mygo.RunOnMain(func() { d.finishDrain(windows, quit, resume, err) })
 			}()
 			return
 		}
-		d.finishDrain(windows, quit, resume, ok)
+		var err error
+		if !ok {
+			err = context.DeadlineExceeded
+		}
+		d.finishDrain(windows, quit, resume, err)
 	})
 }
 
-func (d *desktop) finishDrain(windows []*workspace, quit bool, resume func(), ok bool) {
+func (d *desktop) finishDrain(windows []*workspace, quit bool, resume func(), err error) {
 	d.draining = false
-	proceed := ok
+	proceed := err == nil
 	for _, w := range windows {
 		if w.store == nil || w.win.IsDestroyed() {
 			proceed = false
@@ -251,13 +255,26 @@ func (d *desktop) finishDrain(windows []*workspace, quit bool, resume func(), ok
 			proceed = false
 		}
 		w.store.Draining.Set(false)
-		if !ok {
+		if err != nil && !quit {
 			w.ctx.Toast("终端清理或任务保存尚未完成，请检查后重试")
 		}
+	}
+	if quit && err != nil {
+		d.confirming = true
+		_, _ = mygo.Dialog.Message(quitFailure(err))
+		d.confirming = false
 	}
 	if proceed {
 		resume()
 	} else if quit && d.opts.Schedules != nil {
 		d.opts.Schedules.Resume()
 	}
+}
+
+func quitFailure(err error) mygo.MessageOptions {
+	detail := "终端或定时任务尚未结束，请稍后重新退出。"
+	if err == schedule.ErrStorage {
+		detail = "执行记录未保存，请检查存储空间和权限后重新退出。"
+	}
+	return mygo.MessageOptions{Message: "Sparrow 未能退出", Detail: detail + "应用将继续运行，已中止的任务不会恢复。", Buttons: []string{"知道了"}, DefaultButton: 0, CancelButton: 0}
 }
