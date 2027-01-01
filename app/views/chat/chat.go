@@ -23,6 +23,7 @@ import (
 // Options configures optional host integrations for the chat view.
 type Options struct {
 	OnReview           func(*state.TimelineRow, func())
+	TerminalButton     func()
 	OnFiles            func()
 	RegisterFilesFocus func(func())
 	SaveFile           func(mygo.SaveDialogOptions) (string, error)
@@ -354,6 +355,9 @@ func viewWithOptions(chat *state.ChatState, composerSlot func(), opts Options, o
 				}).Style(theme.TypeLabel, s.SingleLine(true), s.MinWidth(0))
 			})
 
+			if opts.TerminalButton != nil {
+				ui.Show(func() bool { return chat.SessionID.Get() != "" }, opts.TerminalButton)
+			}
 			if opts.OnFiles != nil {
 				btn := ui.Button("工作区").OnClick(opts.OnFiles)
 				if opts.RegisterFilesFocus != nil {

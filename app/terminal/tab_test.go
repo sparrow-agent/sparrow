@@ -44,7 +44,12 @@ func fixture(t *testing.T) (*Tab, workspace.TerminalTarget, chan func()) {
 		t.Error("unexpected spawn")
 		return nil, errors.New("unexpected spawn")
 	}
-	return tab, workspace.TerminalTarget{SessionID: "s", Dir: t.TempDir(), Confirmed: true}, posts
+	dir := t.TempDir()
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tab, workspace.TerminalTarget{SessionID: "s", Dir: dir, Confirmed: true, Expected: info}, posts
 }
 
 func TestCancelDuringLookup(t *testing.T) {

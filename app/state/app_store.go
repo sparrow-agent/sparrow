@@ -26,6 +26,8 @@ var _ AppRunner = (*runner.SessionManager)(nil)
 // AppStore wires together SidebarState, ChatState, and ComposerState
 // for the desktop shell window.
 type AppStore struct {
+	HasActiveTerminal func(session string) bool // empty session checks every tab in this window
+
 	CanBindCreated func(string) bool
 	Runner         AppRunner
 	Projects       SidebarProjects

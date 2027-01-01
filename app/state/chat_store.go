@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"sync"
@@ -192,6 +193,7 @@ type ChatState struct {
 	SessionID        *ui.Signal[string]
 	Title            *ui.Signal[string]
 	Cwd              *ui.Signal[string]
+	CwdInfo          os.FileInfo
 	Model            *ui.Signal[string]
 	Provider         *ui.Signal[string]
 	Thinking         *ui.Signal[string]
@@ -407,6 +409,7 @@ func (s *ChatState) EnterNewDraft() {
 	clear(s.rowIndex)
 	s.SessionID.Set("")
 	s.Title.Set("")
+	s.CwdInfo = nil
 	s.Cwd.Set("")
 	s.Model.Set("")
 	s.Provider.Set("")
@@ -1488,6 +1491,7 @@ func (s *ChatState) flush(gen uint64) {
 func (s *ChatState) clearSessionUI() {
 	s.SessionID.Set("")
 	s.Title.Set("")
+	s.CwdInfo = nil
 	s.Cwd.Set("")
 	s.Model.Set("")
 	s.Provider.Set("")
@@ -1529,6 +1533,7 @@ func (s *ChatState) applySnapshotUI(gen uint64, snap *runner.SessionSnapshot) {
 
 	s.SessionID.Set(snap.SessionID)
 	s.Title.Set(snap.Title)
+	s.CwdInfo = snap.CwdInfo
 	s.Cwd.Set(snap.Cwd)
 	s.Model.Set(snap.Model)
 	s.Provider.Set(snap.Provider)

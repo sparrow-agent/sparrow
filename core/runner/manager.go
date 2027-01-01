@@ -94,6 +94,7 @@ type managedSession struct {
 	closed        bool
 	title         string
 	cwd           string
+	cwdInfo       os.FileInfo
 	model         string
 	modelAlias    string
 	provider      string
@@ -379,7 +380,9 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 	}
 	reducer.Reset(initSnap)
 
+	cwdInfo, _ := os.Stat(sess.WorkingDir())
 	ms = &managedSession{
+		cwdInfo:       cwdInfo,
 		mgr:           m,
 		id:            sess.ID(),
 		sess:          sess,
@@ -577,7 +580,9 @@ func (m *SessionManager) loadSession(ctx context.Context, sessionID string, opts
 	}
 	title := tr.Header.Title
 
+	cwdInfo, _ := os.Stat(cwd)
 	ms = &managedSession{
+		cwdInfo:       cwdInfo,
 		mgr:           m,
 		id:            sessionID,
 		sess:          sess,
@@ -1954,6 +1959,7 @@ func (ms *managedSession) snapshotLocked() *SessionSnapshot {
 		SessionID:     ms.id,
 		Title:         ms.title,
 		Cwd:           ms.cwd,
+		CwdInfo:       ms.cwdInfo,
 		Model:         ms.model,
 		Provider:      ms.provider,
 		ThinkingLevel: ms.thinkingLevel,

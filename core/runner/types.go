@@ -6,6 +6,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"os"
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/agent"
@@ -87,6 +88,7 @@ type OpenOptions struct {
 // SessionSnapshot is a read-only point-in-time view returned by Create, Open,
 // Snapshot, and Reload operations.
 type SessionSnapshot struct {
+	CwdInfo       os.FileInfo // Directory identity at session creation or open.
 	SessionID     string
 	Title         string
 	Cwd           string
