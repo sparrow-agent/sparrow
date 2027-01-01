@@ -198,10 +198,17 @@ func (s *SidebarState) CreateTree(d *WorktreeDialog) {
 	if s.Trees.Peek() != d || d.Busy.Peek() || d.Plan.Peek() == nil {
 		return
 	}
+	// Keep removal excluded across both Git creation and registry persistence.
+	leave, err := workspace.Admit()
+	if err != nil {
+		d.Error.Set(err.Error())
+		return
+	}
 	plan := d.Plan.Peek()
 	d.Busy.Set(true)
 	d.Error.Set("")
 	go func() {
+		defer leave()
 		target, origin, e := plan.Create(s.baseCtx)
 		created := e == nil
 		var consume func() bool

@@ -115,9 +115,13 @@ func TestWorktreeDialog(t *testing.T) {
 	}
 }
 
-type createProjects struct{ stubProjects }
+type createProjects struct {
+	stubProjects
+	beforeRegister func()
+}
 
-func (*createProjects) RegisterCreated(gitx.Origin, func() error) error {
+func (p *createProjects) RegisterCreated(gitx.Origin, func() error) error {
+	p.beforeRegister()
 	return errors.New("登记失败")
 }
 
@@ -135,7 +139,15 @@ func TestCreateTreeRegistrationRecovery(t *testing.T) {
 			t.Fatal(string(out), e)
 		}
 	}
-	sb := state.NewSidebarState(&stubRunner{}, &createProjects{}, state.SidebarOptions{})
+	projects := &createProjects{beforeRegister: func() {
+		if release, err := workspace.ReserveRemoval(); err == nil {
+			release()
+			t.Error("removal admitted between creation and registration")
+		} else if !errors.Is(err, workspace.ErrRemoving) {
+			t.Error(err)
+		}
+	}}
+	sb := state.NewSidebarState(&stubRunner{}, projects, state.SidebarOptions{})
 	sb.OpenTreeWindow = func(*state.TreeTarget) { t.Fatal("opened despite registration failure") }
 	tt := ui.NewTester(func() { ui.OnCleanup(sb.Dispose); View(sb, nil, Options{}) }, 800, 600)
 	defer tt.Close()
