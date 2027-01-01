@@ -92,6 +92,8 @@ func (s *Service) invoke(run *execution) sdk.RunOutcome {
 		err = ErrAborted
 	case errors.Is(err, workspace.ErrRootChanged), errors.Is(err, ErrDirectory):
 		err = ErrDirectory
+	case err == ErrConfig, err == ErrCreate:
+	// Safe categories from SessionExecutor.
 	case err != nil:
 		err = ErrExecution
 	}

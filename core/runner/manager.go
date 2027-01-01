@@ -81,6 +81,9 @@ type SessionManager struct {
 var runSequence atomic.Uint64
 
 type managedSession struct {
+	// Single-use authority held only by the original strict handle. Reload
+	// creates a new managedSession. Any idle mutation or send consumes it.
+	scheduledRoot   *workspace.Root
 	liveEdits       map[string]string
 	runID           uint64
 	aborted, failed bool
@@ -299,6 +302,9 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 			}
 		}
 	}
+	if opts.ExpectedRoot != nil && (matchedEntry == nil || matchedEntry.Provider != provider || matchedEntry.ID != model || model == "" || provider == "") {
+		return nil, ErrScheduledConfig
+	}
 	if matchedEntry == nil && lookupModel != "" {
 		for _, entry := range appCfg.Models {
 			if strings.TrimSpace(entry.ID) == lookupModel {
@@ -325,7 +331,42 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 		credProvider = strings.TrimSpace(appCfg.Provider)
 	}
 
+	if opts.ExpectedRoot != nil {
+		if m.configStore != nil && !hasCfg {
+			return nil, ErrScheduledConfig
+		}
+		if !strings.EqualFold(appCfg.Provider, provider) {
+			appCfg.APIKey = ""
+			appCfg.Credential = ""
+		}
+		// Pin the exact route in the per-session configuration. Neither
+		// lookupCredentialRef nor SDK config defaults may select a wildcard
+		// entry for this ID before consulting the approved catalog entry.
+		routes := []config.ModelEntry{*matchedEntry}
+		for _, entry := range appCfg.Models {
+			if strings.TrimSpace(entry.ID) != model {
+				routes = append(routes, entry)
+			}
+		}
+		appCfg.Models = routes
+		ref := strings.TrimSpace(matchedEntry.Credential)
+		if ref == "" {
+			ref = strings.TrimSpace(appCfg.Credential)
+		}
+		if ref != "" && m.creds == nil {
+			return nil, ErrScheduledConfig
+		}
+		if ref == "" && !scheduledKeyAvailable(appCfg, provider) {
+			return nil, ErrScheduledConfig
+		}
+	}
 	aOpts, credRef, err := m.buildAgentOptionsFromSnapshot(ctx, appCfg, hasCfg, cat, credProvider, model, lookupModel, false)
+	if err != nil && opts.ExpectedRoot != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrScheduledConfig
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -353,6 +394,17 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 	})
 	aOpts = append(aOpts, agent.WithApprovalHandler(broker.Handler))
 
+	if opts.ExpectedRoot != nil {
+		if opts.ExpectedRoot.Identity().Path != cleanedCwd || opts.ExpectedRoot.Validate() != nil {
+			return nil, workspace.ErrRootChanged
+		}
+		if m.currentConfigRev() != cfgRev {
+			return nil, ErrScheduledConfig
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	sess, err := m.newHandleFunc(aOpts...)
 	if err != nil {
 		return nil, err
@@ -382,6 +434,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 
 	cwdInfo, _ := os.Stat(sess.WorkingDir())
 	ms = &managedSession{
+		scheduledRoot: opts.ExpectedRoot,
 		cwdInfo:       cwdInfo,
 		mgr:           m,
 		id:            sess.ID(),
@@ -626,6 +679,10 @@ func (m *SessionManager) Snapshot(sessionID string) (*SessionSnapshot, error) {
 // images, appends the user item immediately, and starts streaming the agent run
 // in a background goroutine.
 func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendRequest) error {
+	return m.send(ctx, sessionID, req, nil)
+}
+
+func (m *SessionManager) send(ctx context.Context, sessionID string, req SendRequest, wait *scheduledWait) error {
 	leave, e := workspace.Admit()
 	if e != nil {
 		return e
@@ -659,6 +716,11 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 		ms.mu.Unlock()
 		return ErrExternalConflict
 	}
+	if wait != nil && (ms.scheduledRoot != wait.root || ms.leafID != "" || ms.hasSentMsg || ms.provider != wait.provider || ms.model != wait.model || ms.cwd != wait.root.Identity().Path) {
+		ms.mu.Unlock()
+		return ErrScheduledConfig
+	}
+	ms.scheduledRoot = nil
 	ms.runInFlight = true
 	baseStamp := ms.stamp
 	explicitRoot := ms.explicitRoot
@@ -686,12 +748,33 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 		return ErrExternalConflict
 	}
 
-	if err := ms.refreshHandleIfStale(ctx); err != nil {
+	if wait != nil && ms.isForceRefreshOrStale() {
 		releaseBusy()
-		return err
+		return ErrScheduledConfig
 	}
-	sess = ms.handle()
-
+	if wait == nil {
+		if err := ms.refreshHandleIfStale(ctx); err != nil {
+			releaseBusy()
+			return err
+		}
+		sess = ms.handle()
+	} else {
+		if sess.WorkingDir() != wait.root.Identity().Path || wait.root.Validate() != nil {
+			releaseBusy()
+			return workspace.ErrRootChanged
+		}
+		if sessLeaf != "" || sess.Model() != wait.model || sess.Provider() != wait.provider {
+			releaseBusy()
+			return ErrScheduledConfig
+		}
+		unchanged, release, err := gitx.WatchDirectory(sess.WorkingDir())
+		if err != nil {
+			releaseBusy()
+			return workspace.ErrRootChanged
+		}
+		defer release()
+		return m.startPrepared(ms, sess, preparedSend{consume: unchanged, request: req, parts: []agent.ContentPart{agent.TextPart(req.Text)}, stamp: currentStamp, wait: wait})
+	}
 	// Keep prompt bodies and generated file hints out of the sidebar title.
 	rawTitle := req.Text
 	parts, imgRefs, err := m.prepareContentParts(ctx, ms.cwd, provider, model, &req, SendRequest{})
@@ -712,7 +795,7 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 		}
 
 	}
-	return m.startPrepared(ms, sess, preparedSend{consume, req, rawTitle, parts, imgRefs, currentStamp})
+	return m.startPrepared(ms, sess, preparedSend{consume, req, rawTitle, parts, imgRefs, currentStamp, nil})
 }
 
 type preparedSend struct {
@@ -722,6 +805,7 @@ type preparedSend struct {
 	parts   []agent.ContentPart
 	images  []timeline.ImageRef
 	stamp   storeStamp
+	wait    *scheduledWait
 }
 
 // The streaming goroutine consumes the selection before publishing any
@@ -733,13 +817,25 @@ func (m *SessionManager) startPrepared(ms *managedSession, sess sessionHandle, p
 	var shouldDispatch bool
 	ready := make(chan error, 1)
 	go func() {
+		var err error
+		if p.wait != nil {
+			err = p.wait.root.Validate()
+		}
 		m.mu.Lock()
 		ms.mu.Lock()
-		var err error
+		if p.wait != nil && err == nil {
+			err = p.wait.ctx.Err()
+			if ms.configRev != m.configRev {
+				err = ErrScheduledConfig
+			}
+		}
 		if m.closed || ms.closed {
 			err = agent.ErrSessionClosed
 		} else if p.consume != nil && !p.consume() {
 			err = gitx.ErrStale
+			if p.wait != nil {
+				err = workspace.ErrRootChanged
+			}
 		}
 		if err != nil {
 			ms.runInFlight = false
@@ -755,6 +851,7 @@ func (m *SessionManager) startPrepared(ms *managedSession, sess sessionHandle, p
 		ms.lastError = ""
 		ms.preRunStamp = currentStamp
 		ms.beginResultLocked()
+		runID := ms.runID
 		ms.runCancel = runCancel
 		ms.runDone = runDone
 
@@ -786,13 +883,22 @@ func (m *SessionManager) startPrepared(ms *managedSession, sess sessionHandle, p
 		defer m.bgWG.Done()
 		defer close(runDone)
 		defer runCancel()
-		ready <- nil
-		if err := runCtx.Err(); err != nil {
-			ms.finishRun(err)
-			return
+		if p.wait != nil {
+			stop := context.AfterFunc(p.wait.ctx, runCancel)
+			defer stop()
+			if p.wait.ctx.Err() != nil {
+				runCancel()
+			}
 		}
-		_, runErr := sess.StreamContent(runCtx, p.parts, nil)
-		ms.finishRun(runErr)
+		ready <- nil
+		runErr := runCtx.Err()
+		if runErr == nil || p.wait != nil {
+			_, runErr = sess.StreamContent(runCtx, p.parts, nil)
+		}
+		result := ms.finishRun(runErr)
+		if p.wait != nil {
+			p.wait.done <- RunResult{SessionID: sessionID, RunID: runID, Outcome: result}
+		}
 	}()
 	if e := <-ready; e != nil {
 		return e
@@ -820,7 +926,7 @@ func (m *SessionManager) startPrepared(ms *managedSession, sess sessionHandle, p
 	return nil
 }
 
-func (ms *managedSession) finishRun(runErr error) {
+func (ms *managedSession) finishRun(runErr error) RunOutcome {
 	ms.mu.Lock()
 	// Close admission before settling. A reserved SDK enqueue may re-enter
 	// handleAgentEvent, so wait without either manager or session lock. The
@@ -834,7 +940,7 @@ func (ms *managedSession) finishRun(runErr error) {
 		case <-drained:
 		case <-ms.mgr.baseCtx.Done():
 			// A queue event subscriber can call Close synchronously.
-			return
+			return RunAborted
 		}
 		ms.mu.Lock()
 	}
@@ -928,6 +1034,7 @@ func (ms *managedSession) finishRun(runErr error) {
 	if shouldDispatch {
 		ms.flushEvents()
 	}
+	return outcome
 }
 
 // Steer enqueues a steering message into an active run.
@@ -1700,6 +1807,7 @@ func (ms *managedSession) beginIdleWriteOp(compacting bool) (storeStamp, error) 
 		ms.mu.Unlock()
 		return storeStamp{}, ErrExternalConflict
 	}
+	ms.scheduledRoot = nil
 	ms.opInFlight = true
 	baseStamp := ms.stamp
 	explicitRoot := ms.explicitRoot
@@ -2063,6 +2171,7 @@ func (ms *managedSession) rebuildHandleForIdentity(ctx context.Context, targetRe
 	}
 	oldSess := ms.sess
 	oldUnsub := ms.unsub
+	ms.scheduledRoot = nil
 	ms.sess = newSess
 	ms.unsub = newUnsub
 	ms.leafID = targetLeaf
@@ -2184,15 +2293,15 @@ func (m *SessionManager) lookupCredentialRef(appCfg config.Config, cat *config.C
 				return entry, true
 			}
 		}
-		if prov != "" {
-			for _, entry := range appCfg.Models {
-				if strings.TrimSpace(entry.ID) == id && strings.TrimSpace(entry.Provider) == "" {
-					return entry, true
-				}
-			}
-		}
 		if cat != nil {
 			if entry, ok := cat.Lookup(prov, id); ok {
+				return entry, true
+			}
+		}
+		// SDK infers the provider of an unqualified custom gateway on
+		// creation. Preserve its credential on resume when no exact route exists.
+		for _, entry := range appCfg.Models {
+			if strings.TrimSpace(entry.ID) == id && strings.TrimSpace(entry.Provider) == "" {
 				return entry, true
 			}
 		}
@@ -2263,6 +2372,37 @@ func (m *SessionManager) buildAgentOptionsForTarget(ctx context.Context, targetP
 }
 
 func (m *SessionManager) buildAgentOptionsFromSnapshot(ctx context.Context, appCfg config.Config, hasCfg bool, cat *config.Catalog, targetProvider, targetAlias, targetModel string, fallbackTopProvider bool) ([]agent.Option, string, error) {
+	// Resolve the endpoint and credential from the same route. The SDK
+	// otherwise checks unqualified app entries before exact catalog entries.
+	if targetProvider != "" {
+		for _, id := range []string{targetModel, targetAlias} {
+			if id == "" {
+				continue
+			}
+			var matching int
+			var wildcard, exact bool
+			for _, entry := range appCfg.Models {
+				if strings.TrimSpace(entry.ID) != id {
+					continue
+				}
+				matching++
+				wildcard = wildcard || strings.TrimSpace(entry.Provider) == ""
+				exact = exact || strings.EqualFold(strings.TrimSpace(entry.Provider), targetProvider)
+			}
+			if matching == 0 || exact {
+				continue
+			}
+			if cat != nil {
+				if entry, ok := cat.Lookup(targetProvider, id); ok {
+					appCfg.Models = append([]config.ModelEntry{entry}, appCfg.Models...)
+					continue
+				}
+			}
+			if wildcard && matching != 1 {
+				return nil, "", errors.New("runner: ambiguous gateway route")
+			}
+		}
+	}
 	var opts []agent.Option
 	opts = append(opts, agent.WithSessionStore(m.store), agent.WithSkills(), agent.WithMemory())
 

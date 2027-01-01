@@ -168,3 +168,14 @@ func (o *observation) add(paths ...string) error {
 	}
 	return nil
 }
+
+// WatchDirectory observes renames of a directory or any ancestor while
+// admission waits for locks. Revalidate the pinned root after registration,
+// then sample unchanged exactly once at admission. Always call release.
+func WatchDirectory(path string) (unchanged func() bool, release func(), err error) {
+	o, err := observe(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return func() bool { return !o.changed() }, o.close, nil
+}
