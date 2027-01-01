@@ -41,6 +41,9 @@ func (s *ComposerState) PinCommand(c compose.Candidate) {
 func (s *ComposerState) request(text string, atts []*ImageAttachment) (runner.SendRequest, map[string]bool) {
 	ids := make(map[string]bool, len(atts))
 	req := runner.SendRequest{Text: text}
+	for _, b := range s.TerminalBlocks.Peek() {
+		req.Terminal = append(req.Terminal, *b)
+	}
 	name, _ := compose.Slash(text, "")
 	if c := s.draftCommands[s.currentSessionID]; name == c.Value {
 		req.CommandPath = c.CommandPath
@@ -68,6 +71,10 @@ func (s *ComposerState) handleLocal() bool {
 	if s.Submitting.Peek() || s.ConfigPending.Peek() || s.chat.BranchSwitching.Peek() || edit != nil ||
 		(s.chat.SessionID.Peek() != "" && (!active || s.chat.Status.Peek().State != runner.StateIdle)) {
 		s.ErrorMsg.Set("请在会话空闲且未编辑分支时使用本地命令")
+		return true
+	}
+	if len(s.TerminalBlocks.Peek()) > 0 {
+		s.ErrorMsg.Set("本地命令不能携带终端输出，请先移除引用")
 		return true
 	}
 	if len(s.Attachments.Peek()) > 0 || s.reservedSlotsBySession[sid] > 0 {
@@ -150,4 +157,22 @@ func (s *ComposerState) ChooseCommandOption(value string) {
 	}
 	s.Draft.Set("/" + d.Name + " " + value)
 	s.handleLocal()
+}
+
+// AddTerminal preserves the editor, pinned command, attachments and edit target.
+func (s *ComposerState) AddTerminal(id, source, text string) bool {
+	current, ok := s.chat.DisplayedSessionID()
+	if !ok || current != id || s.currentSessionID != id || s.chat.SessionID.Peek() != id || s.disposed.Load() || s.Submitting.Peek() || s.chat.BranchSwitching.Peek() || text == "" {
+		return false
+	}
+	s.TerminalBlocks.Set(append(slices.Clone(s.TerminalBlocks.Peek()), &compose.TerminalBlock{Source: source, Text: text}))
+	return true
+}
+
+func (s *ComposerState) RemoveTerminal(block *compose.TerminalBlock) {
+	blocks := s.TerminalBlocks.Peek()
+	if i := slices.Index(blocks, block); i >= 0 {
+		s.TerminalBlocks.Set(slices.Delete(slices.Clone(blocks), i, i+1))
+		s.FocusInput()
+	}
 }

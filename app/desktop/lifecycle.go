@@ -2,12 +2,16 @@ package desktop
 
 import (
 	"fmt"
+	"strings"
+	"time"
+
 	"github.com/egoist/mygo"
+	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/core/runner"
 )
 
 func (d *desktop) confirm(parent *mygo.Window, title, detail, action string) bool {
-	if d.confirming {
+	if d.confirming || d.draining {
 		return false
 	}
 	d.confirming = true
@@ -17,10 +21,10 @@ func (d *desktop) confirm(parent *mygo.Window, title, detail, action string) boo
 }
 
 func (d *desktop) closeWork(w *workspace, ev *mygo.CloseEvent) {
-	if ev.Quitting {
+	if ev.Quitting || w.closing {
 		return
 	}
-	if d.confirming {
+	if d.confirming || d.draining {
 		ev.PreventDefault()
 		return
 	}
@@ -33,22 +37,36 @@ func (d *desktop) closeWork(w *workspace, ev *mygo.CloseEvent) {
 		}
 		return
 	}
-	if w.store != nil && w.store.Composer.HasUnsent() && !d.confirm(w.win, "关闭这个窗口？", "此窗口所有会话的未发送文字和附件将丢失。运行中的任务会继续。", "丢弃并关闭") {
+	tabs := activeTabs([]*workspace{w}, "")
+	if len(tabs) == 0 && (w.store == nil || !w.store.Composer.HasUnsent()) {
+		return
+	}
+	if !d.confirm(w.win, "关闭这个窗口？", "此窗口所有会话的未发送文字和附件将丢失。运行中的 Agent 任务会继续。"+tabDetail(tabs), "丢弃并关闭") {
 		ev.PreventDefault()
+		return
+	}
+	if len(tabs) > 0 {
+		ev.PreventDefault()
+		d.drain([]*workspace{w}, tabs, func() { w.closing = true; w.win.Close(); w.closing = false })
 	}
 }
 
 func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 	if ev.SessionEnding {
+		for _, tab := range activeTabs(d.windows, "") {
+			tab.Stop()
+		}
 		if cancel, ok := d.opts.Runner.(interface{ CancelAll() }); ok {
 			cancel.CancelAll()
 		}
 		return
 	}
-	if d.confirming {
+	if d.confirming || d.draining {
 		ev.PreventDefault()
 		return
 	}
+	resume := d.resumeQuit
+	d.resumeQuit = ""
 	if e := d.editor; e != nil && e.st != nil && (e.st.DefaultsDirty.Peek() || e.nav.Busy()) {
 		ev.PreventDefault()
 		focus(e.win)
@@ -72,15 +90,122 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 			compacting++
 		}
 	}
-	if drafts+running+approvals+compacting > 0 {
+	tabs := activeTabs(d.windows, "")
+	if drafts+running+approvals+compacting+len(tabs) > 0 {
 		detail := fmt.Sprintf("将中断 %d 个运行任务、%d 个压缩任务，取消 %d 项待审批，并丢弃 %d 个窗口中的未发送文字和附件。", running, compacting, approvals, drafts)
-		if d.opts.Updater != nil && d.opts.Updater.Installed() {
+		installed := d.opts.Updater != nil && d.opts.Updater.Installed()
+		if installed {
 			detail += " 更新已安装，取消后仍会在下次启动生效。可通过“检查更新…”再次重新启动。"
 		}
-		if !d.confirm(nil, "退出 Sparrow？", detail, "中断并退出") {
+		if len(tabs) > 0 {
+			ev.PreventDefault()
+			// QuitEvent does not distinguish Quit from Relaunch. When an update
+			// is installed, let the user explicitly choose the continuation.
+			buttons := []string{"取消", "中断并退出"}
+			if installed {
+				buttons = append(buttons, "中断并重新启动")
+			}
+			destructive := []int{1}
+			if installed {
+				destructive = append(destructive, 2)
+			}
+			d.confirming = true
+			r, err := mygo.Dialog.Message(mygo.MessageOptions{Message: "退出 Sparrow？", Detail: detail + tabDetail(tabs), Buttons: buttons, DefaultButton: 0, CancelButton: 0, DestructiveButtons: destructive})
+			d.confirming = false
+			if err != nil || r.Button < 1 {
+				return
+			}
+			d.drain(d.windows, tabs, func() {
+				d.resumeQuit = detail
+				if r.Button == 2 {
+					mygo.App.Relaunch()
+				} else {
+					mygo.App.Quit()
+				}
+			})
+			return
+		}
+		if resume != detail && !d.confirm(nil, "退出 Sparrow？", detail, "中断并退出") {
 			ev.PreventDefault()
 			return
 		}
 	}
 	d.ending = true
+}
+
+func activeTabs(windows []*workspace, id string) []state.ActiveTerminal {
+	var tabs []state.ActiveTerminal
+	for _, w := range windows {
+		if w.store == nil || w.store.ActiveTerminals == nil {
+			continue
+		}
+		for _, t := range w.store.ActiveTerminals(id) {
+			t.Name = fmt.Sprintf("窗口 %d · %s", w.slot+1, t.Name)
+			tabs = append(tabs, t)
+		}
+	}
+	return tabs
+}
+
+func tabDetail(tabs []state.ActiveTerminal) string {
+	if len(tabs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n将结束 %d 个终端及其前后台任务。", len(tabs))
+	for _, t := range tabs {
+		b.WriteString("\n" + t.Name)
+	}
+	return b.String()
+}
+
+// Start every close before waiting. A timeout leaves the windows intact
+// and the individual workers retain their directory reservations.
+func waitTabs(tabs []state.ActiveTerminal, complete func(bool)) {
+	var done []<-chan struct{}
+	for _, tab := range tabs {
+		done = append(done, tab.Stop())
+	}
+	go func() {
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		for _, ch := range done {
+			select {
+			case <-ch:
+			case <-timer.C:
+				mygo.RunOnMain(func() { complete(false) })
+				return
+			}
+		}
+		mygo.RunOnMain(func() { complete(true) })
+	}()
+}
+
+func (d *desktop) drain(windows []*workspace, tabs []state.ActiveTerminal, resume func()) {
+	d.draining = true
+	for _, w := range windows {
+		if w.store != nil {
+			w.store.Draining.Set(true)
+		}
+	}
+	waitTabs(tabs, func(ok bool) {
+		d.draining = false
+		proceed := ok
+		for _, w := range windows {
+			if w.store == nil || w.win.IsDestroyed() {
+				proceed = false
+				continue
+			}
+			if !w.store.Draining.Peek() {
+				proceed = false
+			}
+			w.store.Draining.Set(false)
+			if !ok {
+				w.ctx.Toast("终端清理尚未完成，请稍后重试")
+			}
+		}
+		if proceed {
+			resume()
+		}
+	})
 }

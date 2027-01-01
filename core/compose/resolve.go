@@ -26,9 +26,14 @@ type Image struct {
 	MIMEType string
 }
 
+// TerminalBlock is a literal selection, never input to the command or file parser.
+type TerminalBlock struct{ Source, Text string }
+
 type Input struct {
-	Text   string
-	Images []Image
+	Terminal      []TerminalBlock
+	TerminalParts []string // exact, separately persisted SDK text parts on resolved rows
+	Text          string
+	Images        []Image
 	// CommandPath pins a menu selection to its original source. It is never
 	// used to open a file, only compared against freshly discovered metadata.
 	CommandPath string
@@ -151,6 +156,7 @@ func (in Input) EditableText() string {
 }
 
 func (in Input) edit() (string, []string) {
+	in.Text = in.withoutTerminal()
 	rows := referenceRows(in.ReferenceHint)
 	body, ok := strings.CutSuffix(in.Text, in.ReferenceHint)
 	if !ok || len(rows) == 0 {
@@ -180,6 +186,12 @@ func Resolve(ctx context.Context, ext Extensions, cwd string, in, history Input)
 		return Input{}, err
 	}
 	previous, priorRows := history.edit()
+	history.Text = history.withoutTerminal()
+	if len(in.TerminalParts) > 0 {
+		in.Text = in.withoutTerminal()
+		in.Terminal = in.EditableTerminal()
+		in.TerminalParts = nil
+	}
 	// Full-row callers identify the separate part explicitly. An editor
 	// can paste the exact same suffix as ordinary text and must keep it.
 	if len(priorRows) > 0 && in.ReferenceHint == history.ReferenceHint {
@@ -211,6 +223,24 @@ func Resolve(ctx context.Context, ext Extensions, cwd string, in, history Input)
 		if err != nil {
 			return Input{}, err
 		}
+	}
+	if len(in.Terminal) > 0 {
+		var b strings.Builder
+		b.WriteString(strings.TrimSuffix(in.Text, in.ReferenceHint))
+		for _, block := range in.Terminal {
+			if block.Text == "" {
+				continue
+			}
+			part := fmt.Sprintf("[%s · 终端输出]\n%s", block.Source, block.Text)
+			if b.Len() > 0 {
+				part = "\n\n" + part
+			}
+			in.TerminalParts = append(in.TerminalParts, part)
+			b.WriteString(part)
+		}
+		b.WriteString(in.ReferenceHint)
+		in.Text = b.String()
+		in.Terminal = nil
 	}
 	if strings.TrimSpace(in.Text) == "" && len(in.Images) == 0 {
 		return Input{}, fmt.Errorf("消息展开后为空")

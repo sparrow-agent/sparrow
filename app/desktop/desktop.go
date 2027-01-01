@@ -33,6 +33,8 @@ type desktop struct {
 	systemState
 	windows    []*workspace // most recently focused first
 	confirming bool
+	draining   bool
+	resumeQuit string
 	ending     bool
 
 	opts      Options

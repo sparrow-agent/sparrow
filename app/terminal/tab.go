@@ -92,6 +92,8 @@ var library = loader{path: func() (string, error) {
 type Tab struct {
 	State      *ui.Signal[State]
 	OnToggle   func()
+	OnAdd      func()
+	Selected   *ui.Signal[bool]
 	post       func(func())
 	session    string
 	current    *attempt
@@ -104,10 +106,11 @@ type attempt struct {
 	context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
+	jobs   shellenv.Jobs
 }
 
 func NewTab(c *ui.Context, session string) *Tab {
-	return &Tab{State: ui.NewSignal(State{}),
+	return &Tab{Selected: ui.NewSignal(false), State: ui.NewSignal(State{}),
 		post:       c.Post,
 		session:    session,
 		load:       &library,
@@ -132,6 +135,7 @@ func (t *Tab) Start(target workspace.TerminalTarget) bool {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &attempt{Context: ctx, cancel: cancel, done: make(chan struct{})}
+	t.Selected.Set(false)
 	t.current = a
 	t.State.Set(State{Phase: Starting})
 	go t.run(a, target, release)
@@ -179,6 +183,7 @@ func (t *Tab) run(a *attempt, target workspace.TerminalTarget, release func()) {
 		return
 	}
 	defer root.Close()
+	defer a.jobs.Cleanup()
 	p, err := t.open(a, target, root)
 	if err != nil {
 		final = State{Phase: Failed, Err: err}
@@ -190,6 +195,7 @@ func (t *Tab) run(a *attempt, target workspace.TerminalTarget, release func()) {
 			t.State.Set(State{Phase: Running, Terminal: term})
 		}
 	})
+	a.jobs.Wait(a.Done(), p.Done())
 	select {
 	case <-a.Done():
 	case <-p.Done():
@@ -202,7 +208,7 @@ func (t *Tab) run(a *attempt, target workspace.TerminalTarget, release func()) {
 	}
 }
 
-func (t *Tab) open(ctx context.Context, target workspace.TerminalTarget, root *workspace.Root) (process, error) {
+func (t *Tab) open(ctx *attempt, target workspace.TerminalTarget, root *workspace.Root) (process, error) {
 	if err := t.load.wait(ctx); err != nil {
 		return nil, fmt.Errorf("无法加载终端库: %w", err)
 	}
@@ -225,7 +231,29 @@ func (t *Tab) open(ctx context.Context, target workspace.TerminalTarget, root *w
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	cmd, err = ctx.jobs.Wrap(cmd)
+	if err != nil {
+		return nil, err
+	}
 	return t.spawn(native.Options{Dir: root.Identity().Path, Command: cmd,
+		OnSelectionChange: func(sel native.SelectionState) {
+			t.post(func() {
+				if t.current == ctx && ctx.Err() == nil {
+					t.Selected.Set(sel.Selected)
+				}
+			})
+		},
+		ContextMenu: func(m *ui.Menu) {
+			if t.current != ctx || t.OnAdd == nil {
+				return
+			}
+			term := t.State.Peek().Terminal
+			m.Item("添加到对话").Disabled(term == nil || !term.Selection().Selected).OnClick(func() {
+				if t.current == ctx {
+					t.OnAdd()
+				}
+			})
+		},
 		// Keep the application search shortcut even when the shell has focus.
 		Keybinds: []native.Keybind{{Mods: ui.Cmd, Key: ui.KeyK, Action: native.ActionNone}},
 		OnKey: func(mods ui.Modifiers, key ui.Key) bool {
@@ -244,7 +272,7 @@ func (t *Tab) watchClose(a *attempt) {
 	case <-time.After(t.checkpoint):
 		t.post(func() {
 			if t.current == a {
-				t.State.Set(State{Phase: Closing, Err: errors.New("终端清理尚未完成，正在等待 Shell 退出")})
+				t.State.Set(State{Phase: Closing, Err: errors.New("终端清理尚未完成，正在等待 Shell 和前后台任务退出")})
 			}
 		})
 	}
@@ -254,5 +282,19 @@ func (t *Tab) watchClose(a *attempt) {
 func (t *Tab) Dispose() {
 	if t.current != nil {
 		t.current.cancel()
+	}
+}
+
+// Active also covers startup and cleanup. A native close continuation can
+// run before the final UI post; in that case the attempt is already done.
+func (t *Tab) Active() bool {
+	if t.current == nil {
+		return false
+	}
+	select {
+	case <-t.current.done:
+		return false
+	default:
+		return true
 	}
 }

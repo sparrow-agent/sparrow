@@ -25,6 +25,8 @@ type terminalPanel struct {
 	filesActive           func() bool
 	focused               func() bool
 	disposed              bool
+	toChat                func()
+	pending               *ui.Signal[*selection]
 }
 
 type terminalGroup struct {
@@ -49,6 +51,13 @@ func newTerminalPanel(c *ui.Context, a *state.AppStore) *terminalPanel {
 		confirm: ui.NewSignal[*shellTab](nil),
 		focused: func() bool { return false },
 	}
+	p.mountSelection()
+	a.ActiveTerminals = p.active
+	ui.Dialog(a.Draining, func(el ui.Element) {
+		ui.Text("正在关闭终端…").Style(theme.Title)
+		ui.Text("取消后窗口保持打开，已开始关闭的终端不会恢复。")
+		ui.Button("取消").OnClick(func() { a.Draining.Set(false) })
+	})
 	a.ForgetTerminals = p.forget
 	ui.OnCleanup(func() {
 		p.disposed = true
@@ -61,7 +70,7 @@ func newTerminalPanel(c *ui.Context, a *state.AppStore) *terminalPanel {
 	ui.DialogFor(p.confirm, func(t *shellTab, el ui.Element) {
 		el.Style(s.Width(420), s.MaxWidth(s.Percent(96)), s.Gap(12))
 		ui.Text("关闭" + t.name + "？").Style(theme.Title)
-		ui.Text("此操作会结束该终端的 Shell，未保存的工作可能丢失。")
+		ui.Text("此操作会结束该终端的 Shell 和前后台任务，未保存的工作可能丢失。")
 		ui.Text(t.dir).Style(theme.Mono, s.BreakAll(true))
 		ui.Row().Style(s.Gap(8)).Children(func() {
 			ui.Button("取消").AutoFocus().OnClick(func() { p.confirm.Set(nil) })
@@ -122,7 +131,7 @@ func (p *terminalPanel) filesButton() {
 }
 
 func (p *terminalPanel) toggle() {
-	if p.c.FocusInOverlay() || p.disposed {
+	if p.c.FocusInOverlay() || p.disposed || p.app.Draining.Peek() {
 		return
 	}
 	if p.visible() != nil {
@@ -181,7 +190,7 @@ func (g *terminalGroup) busy() bool {
 }
 
 func (p *terminalPanel) add(g *terminalGroup) {
-	if p.visible() != g || g.busy() {
+	if p.app.Draining.Peek() || p.visible() != g || g.busy() {
 		return
 	}
 	target, ok := p.target()
@@ -191,6 +200,11 @@ func (p *terminalPanel) add(g *terminalGroup) {
 	g.serial++
 	t := &shellTab{Tab: terminal.NewTab(p.c, g.id), group: g, name: fmt.Sprintf("终端 %d", g.serial), dir: target.Dir}
 	t.OnToggle = p.toggle
+	t.OnAdd = func() {
+		if term := t.State.Peek().Terminal; term != nil {
+			p.offer(t, term.Selection().Text)
+		}
+	}
 	t.Start(target)
 	tabs := append(slices.Clone(g.tabs.Peek()), t)
 	g.tabs.Set(tabs)
@@ -205,9 +219,9 @@ func (p *terminalPanel) requestClose(t *shellTab) {
 	p.close(t)
 }
 
-func (p *terminalPanel) close(t *shellTab) {
+func (p *terminalPanel) close(t *shellTab) <-chan struct{} {
 	if t.State.Peek().Phase == terminal.Closing {
-		return
+		return t.Close()
 	}
 	done := t.Close()
 	go func() {
@@ -241,6 +255,7 @@ func (p *terminalPanel) close(t *shellTab) {
 			g.tabs.Set(tabs)
 		})
 	}()
+	return done
 }
 
 func (p *terminalPanel) compact() bool {
@@ -329,12 +344,17 @@ func (p *terminalPanel) body() {
 				ui.Button("收起").OnClick(func() { p.hide(true) })
 			})
 			ui.DynamicOn(func() *shellTab { return g.tabs.Get()[g.selected.Get()] }, func(t *shellTab) {
-				ui.Text(func() string { return t.name + " · " + t.status() + " · " + t.dir }).Style(theme.Mono, s.SingleLine(true), s.Padding(0, 8)).Selectable()
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(0, 8)).Children(func() {
+					ui.Text(func() string { return t.name + " · " + t.status() + " · " + t.dir }).Style(theme.Mono, s.Grow(1), s.MinWidth(0), s.SingleLine(true)).Selectable()
+					ui.Button("添加到对话").Disabled(func() bool {
+						return t.State.Get().Phase != terminal.Running || !t.Selected.Get() || p.app.Composer.Submitting.Get()
+					}).OnClick(t.OnAdd)
+				})
 				box := ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
 				p.focused = box.FocusWithin
 				box.Children(func() {
 					t.View(func() {
-						if target, ok := p.target(); ok && p.visible() == g && !g.busy() {
+						if target, ok := p.target(); ok && p.visible() == g && !g.busy() && !p.app.Draining.Peek() {
 							t.dir = target.Dir
 							t.Start(target)
 						}
@@ -343,4 +363,19 @@ func (p *terminalPanel) body() {
 			})
 		})
 	})
+}
+
+func (p *terminalPanel) active(id string) []state.ActiveTerminal {
+	var out []state.ActiveTerminal
+	for _, g := range p.groups.Peek() {
+		if id != "" && g.id != id {
+			continue
+		}
+		for _, t := range g.tabs.Peek() {
+			if t.Active() {
+				out = append(out, state.ActiveTerminal{Name: fmt.Sprintf("%s · %s · %s", t.name, t.dir, g.id), Stop: func() <-chan struct{} { return p.close(t) }})
+			}
+		}
+	}
+	return out
 }

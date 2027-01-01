@@ -37,6 +37,9 @@ func (t *Tab) View(retry, closeTab func()) {
 					ui.Text("正在关闭终端…")
 				case Exited:
 					ui.Text(fmt.Sprintf("Shell 已退出，退出码 %d", state.ExitCode))
+					if state.ExitCode == 126 {
+						ui.Text("请检查 Shell 执行权限或终端进程身份。")
+					}
 					if state.ExitCode == 125 {
 						ui.Text("请检查会话目录是否已变更。")
 					}

@@ -159,3 +159,48 @@ func TestPendingDuringMount(t *testing.T) {
 	mygo.RunOnMain(func() { r.change(false) })
 	check(0)
 }
+
+func TestTerminalWindowClose(t *testing.T) {
+	apptest.Reset()
+	home := t.TempDir()
+	mygo.App.SetPath(mygo.PathUserData, home)
+	defer mygo.App.SetPath(mygo.PathUserData, "")
+	p, _ := prefs.NewService("")
+	d := &desktop{opts: Options{Runner: &windowRunner{}, Prefs: p, Updater: UnavailableUpdater{}}}
+	var a, b *workspace
+	mygo.RunOnMain(func() { d.newWork(""); a = d.windows[0]; d.newWork(""); b = d.windows[0] })
+	defer mygo.RunOnMain(func() {
+		for len(d.windows) > 0 {
+			d.windows[0].win.Destroy()
+		}
+	})
+	awaitUI(t, "mounted", func() bool { return a.store != nil && b.store != nil })
+	done := make(chan struct{})
+	var stops int
+	mygo.RunOnMain(func() {
+		a.store.ActiveTerminals = func(string) []state.ActiveTerminal {
+			return []state.ActiveTerminal{{Name: "other", Stop: func() <-chan struct{} { t.Error("wrong window"); return done }}}
+		}
+		b.store.ActiveTerminals = func(string) []state.ActiveTerminal {
+			return []state.ActiveTerminal{{Name: "tab", Stop: func() <-chan struct{} { stops++; return done }}}
+		}
+		apptest.AnswerMessage(mygo.MessageResult{Button: 0})
+		e := &mygo.QuitEvent{}
+		d.beforeQuit(e)
+		if !e.DefaultPrevented() || stops != 0 {
+			t.Error("quit cancellation")
+		}
+		apptest.AnswerMessage(mygo.MessageResult{Button: 0})
+		b.win.Close()
+		if stops != 0 || b.win.IsDestroyed() {
+			t.Error("window cancellation")
+		}
+		apptest.AnswerMessage(mygo.MessageResult{Button: 1})
+		b.win.Close()
+		if stops != 1 || b.win.IsDestroyed() || !b.store.Draining.Peek() {
+			t.Error("did not wait")
+		}
+	})
+	close(done)
+	awaitUI(t, "close after cleanup", func() bool { return b.win.IsDestroyed() && !a.win.IsDestroyed() && !d.draining })
+}

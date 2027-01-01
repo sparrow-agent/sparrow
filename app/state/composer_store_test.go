@@ -946,3 +946,69 @@ func TestQueueClosedDuringSubmitPreservesDraft(t *testing.T) {
 		}
 	}
 }
+
+func TestTerminalDraft(t *testing.T) {
+	chat := NewChatState(newFakeChatRunner(), ChatStateOptions{})
+	r := &fakeComposerRunner{}
+	c := NewComposerState(r, chat, config.NewCatalog(nil))
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		c.Bind(ui.Current())
+		ui.OnCleanup(c.Dispose)
+		ui.OnCleanup(chat.Dispose)
+	}, 640, 500)
+	defer tt.Close()
+	open := func(id string) {
+		chat.ApplySnapshot(&runner.SessionSnapshot{SessionID: id, Status: runner.SessionStatus{SessionID: id, State: runner.StateIdle}})
+		c.OnSessionSwitching(c.currentSessionID, id)
+	}
+	open("a")
+	if c.AddTerminal("b", "tab", "wrong") || !c.AddTerminal("a", "tab", "/new") || !c.HasUnsent() {
+		t.Fatal("source guard")
+	}
+	open("b")
+	if len(c.TerminalBlocks.Peek()) != 0 || !c.HasUnsent() {
+		t.Fatal("cached draft")
+	}
+	open("a")
+	c.Draft.Set("keep")
+	c.Attachments.Set([]*ImageAttachment{{ID: "image"}})
+	c.EnterBranchEdit("edit")
+	if !c.AddTerminal("a", "tab", "@image:missing") {
+		t.Fatal("edit")
+	}
+	req, _ := c.request(c.Draft.Peek(), nil)
+	if req.Text != "edit" || len(req.Terminal) != 1 || req.Terminal[0].Text != "@image:missing" {
+		t.Fatal(req)
+	}
+	c.ExitBranchEdit(true)
+	if c.Draft.Peek() != "keep" || len(c.Attachments.Peek()) != 1 || c.TerminalBlocks.Peek()[0].Text != "/new" {
+		t.Fatal("stash")
+	}
+	c.Draft.Set("")
+	c.Attachments.Set(nil)
+	for i, submit := range []func(){c.SubmitSend, c.SubmitSteer, c.SubmitFollowUp} {
+		if i > 0 {
+			chat.Status.Set(runner.SessionStatus{SessionID: "a", State: runner.StateRunning})
+			c.AddTerminal("a", "tab", "/new")
+		}
+		submit()
+		if !c.Submitting.Peek() || c.AddTerminal("a", "tab", "late") {
+			t.Fatal("submit lock")
+		}
+		waitFor(t, tt, time.Second, func() bool { return !c.Submitting.Peek() }, "submit")
+		if len(c.TerminalBlocks.Peek()) != 0 {
+			t.Fatal("not consumed")
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.sends) != 1 || len(r.steers) != 1 || len(r.followUps) != 1 {
+		t.Fatal("routing")
+	}
+	for _, req := range []runner.SendRequest{r.sends[0].req, r.steers[0].req, r.followUps[0].req} {
+		if req.Text != "" || len(req.Terminal) != 1 || req.Terminal[0].Text != "/new" {
+			t.Fatal(req)
+		}
+	}
+}

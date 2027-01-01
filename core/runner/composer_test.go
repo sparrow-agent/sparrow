@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"github.com/sparrow-agent/sparrow/core/compose"
 	"github.com/sparrow-agent/sparrow/core/gitx"
 	"github.com/sparrow-agent/sparrow/core/workspace"
 	"os"
@@ -71,7 +72,8 @@ func TestComposerResolvesBeforeSendingQueuingAndEditing(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "input.txt"), []byte("private"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	req := SendRequest{Text: "/inspect @input.txt"}
+	const output = "/help\n@image:missing.png\n中文 @input.txt"
+	req := SendRequest{Text: "/inspect @input.txt", Terminal: []compose.TerminalBlock{{Source: "终端 1", Text: output}}}
 	if err := m.Send(ctx, sid, SendRequest{Text: "@missing"}); err == nil {
 		t.Fatal("missing file accepted")
 	}
@@ -117,19 +119,20 @@ func TestComposerResolvesBeforeSendingQueuingAndEditing(t *testing.T) {
 		t.Fatal("replayed text mismatch")
 	}
 	user := reopened.Timeline.Items[0].User
-	if draft := (SendRequest{Text: user.Text, ReferenceHint: user.ReferenceHint}).EditableText(); draft != "inspect @input.txt" {
+	history := SendRequest{Text: user.Text, ReferenceHint: user.ReferenceHint, TerminalParts: user.TerminalParts}
+	if draft := history.EditableText(); draft != "inspect @input.txt" {
 		t.Fatalf("reopened editor: %q", draft)
 	}
 	target := reopened.Timeline.Items[0].EntryID
 	if err := m.EditFromEntry(ctx, sid, target, SendRequest{Text: "@missing"}, false); err == nil {
 		t.Fatal("invalid edit accepted")
 	}
-	if err := m.EditFromEntry(ctx, sid, target, SendRequest{Text: "edited " + text, ReferenceHint: user.ReferenceHint}, false); err != nil {
+	if err := m.EditFromEntry(ctx, sid, target, SendRequest{Text: "edited", Terminal: history.EditableTerminal()}, false); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case got := <-received:
-		if got != "edited "+text {
+		if got != "edited\n\n[终端 1 · 终端输出]\n"+output {
 			t.Fatalf("re-expanded edit %q", got)
 		}
 	case <-ctx.Done():

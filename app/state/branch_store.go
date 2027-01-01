@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/sparrow-agent/sparrow-agent/session"
+	"github.com/sparrow-agent/sparrow/core/compose"
 	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/timeline"
 )
@@ -14,6 +15,7 @@ type BranchEditTarget struct {
 	UserEntryID   string
 	ParentEntryID string
 	OriginalText  string
+	Terminal      []compose.TerminalBlock
 }
 
 // ExportTarget is an immutable snapshot of the session being exported, captured
@@ -239,10 +241,11 @@ func (s *ChatState) StartEditFrom(row *TimelineRow) {
 			break
 		}
 	}
+	draft := runner.SendRequest{Text: row.Text.Peek(), TerminalParts: row.terminalParts, ReferenceHint: row.referenceHint}
 	target := &BranchEditTarget{
 		UserEntryID:   eid,
 		ParentEntryID: parentID,
-		OriginalText:  (runner.SendRequest{Text: row.Text.Peek(), ReferenceHint: row.referenceHint}).EditableText(),
+		OriginalText:  draft.EditableText(), Terminal: draft.EditableTerminal(),
 	}
 	s.EditingBranch.Set(target)
 	if s.opts.OnStartBranchEdit != nil {

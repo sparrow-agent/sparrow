@@ -45,6 +45,11 @@ func (a *AppStore) DirectoryUses(window int) ([]DirectoryUse, error) {
 			pending[id] = true
 		}
 	}
+	for id, blocks := range c.terminalBySession {
+		if len(blocks) > 0 {
+			pending[id] = true
+		}
+	}
 	for id, v := range c.attachmentsBySession {
 		if len(v) > 0 {
 			pending[id] = true

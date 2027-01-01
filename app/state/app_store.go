@@ -23,9 +23,18 @@ type AppRunner interface {
 
 var _ AppRunner = (*runner.SessionManager)(nil)
 
+// ActiveTerminal is a UI-thread snapshot. Stop detaches input and returns
+// a completion channel independent of the window event queue.
+type ActiveTerminal struct {
+	Name string
+	Stop func() <-chan struct{}
+}
+
 // AppStore wires together SidebarState, ChatState, and ComposerState
 // for the desktop shell window.
 type AppStore struct {
+	ActiveTerminals func(session string) []ActiveTerminal
+	Draining        *ui.Signal[bool]
 	ForgetTerminals func(session string)
 
 	CanBindCreated func(string) bool
@@ -63,7 +72,7 @@ func NewAppStoreWithConfig(r AppRunner, proj SidebarProjects, appCfg config.Conf
 // NewAppStoreWithSettings constructs and cross-wires all application-level
 // stores, subscribing to settingsSvc (when non-nil) for live config hot-reload.
 func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Config, catalog *config.Catalog, settingsSvc SettingsService) *AppStore {
-	app := &AppStore{
+	app := &AppStore{Draining: ui.NewSignal(false),
 		Runner:   r,
 		Projects: proj,
 		Catalog:  catalog,
@@ -119,7 +128,7 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 			if target == nil {
 				return
 			}
-			app.Composer.EnterBranchEdit(target.OriginalText)
+			app.Composer.EnterBranchEdit(target.OriginalText, target.Terminal...)
 		},
 		OnCancelBranchEdit: func(restoreDraft bool) {
 			app.Composer.ExitBranchEdit(restoreDraft)

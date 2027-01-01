@@ -1,8 +1,12 @@
 package terminal
 
 import (
+	"golang.org/x/sys/unix"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	native "github.com/egoist/mygo/plugins/terminal"
 )
@@ -67,5 +71,50 @@ func TestNativeSwapBeforePTYStart(t *testing.T) {
 	receive(t, posts)()
 	if st := tab.State.Peek(); st.Phase != Exited || st.ExitCode != 125 {
 		t.Fatal(st)
+	}
+}
+
+func TestCloseForegroundAndBackground(t *testing.T) {
+	if os.Getenv("SPARROW_TEST_TERMINAL") != "1" {
+		t.Skip("requires libghostty-vt")
+	}
+	tab, target, posts := fixture(t)
+	tab.load = &library
+	tab.spawn = func(o native.Options) (process, error) { return native.New(o) }
+	tab.Start(target)
+	defer tab.Close()
+	receive(t, posts)()
+	term := tab.State.Peek().Terminal
+	if term == nil {
+		t.Fatal(tab.State.Peek())
+	}
+	term.Send([]byte("echo $$ > shell; /bin/sh -c 'trap \"\" HUP TERM; echo $$ > bg; exec /bin/sleep 30' & /bin/sh -c 'trap \"\" HUP TERM; echo $$ > fg; exec /bin/sleep 30'\r"))
+	var pids []int
+	for _, file := range []string{"shell", "bg", "fg"} {
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			data, _ := os.ReadFile(target.Dir + "/" + file)
+			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			if err == nil && pid > 1 {
+				sid, e := unix.Getsid(pid)
+				pgid, _ := unix.Getpgid(pid)
+				t.Log(file, pid, sid, pgid)
+				if e != nil || len(pids) > 0 && sid != pids[0] {
+					t.Fatal("unexpected SID", sid, e)
+				}
+				pids = append(pids, pid)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal(file, term.Text())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	receive(t, tab.Close())
+	for _, pid := range pids {
+		if unix.Kill(pid, 0) == nil {
+			t.Errorf("process %d survived cleanup", pid)
+		}
 	}
 }

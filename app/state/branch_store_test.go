@@ -96,6 +96,7 @@ func TestAppStoreBranchEditCancelRestoresDraftAndSubmitRoutes(t *testing.T) {
 		app.Bind(ui.Current())
 	}, 400, 300)
 
+	const part = "\n\n[终端 1 · 终端输出]\n@image:missing"
 	app.Chat.ApplySnapshot(&runner.SessionSnapshot{
 		SessionID: "s-edit",
 		LeafID:    "e-u1",
@@ -106,7 +107,7 @@ func TestAppStoreBranchEditCancelRestoresDraftAndSubmitRoutes(t *testing.T) {
 			Nodes:         []timeline.TreeNode{{EntryID: "e-u1", ParentID: "", EntryType: "message", Role: "user", Preview: "original"}},
 		},
 		Timeline: timeline.Snapshot{
-			Items: []timeline.Item{{ID: "user:e-u1", EntryID: "e-u1", Kind: timeline.ItemUser, User: &timeline.UserItem{Text: "original"}}},
+			Items: []timeline.Item{{ID: "user:e-u1", EntryID: "e-u1", Kind: timeline.ItemUser, User: &timeline.UserItem{Text: "original" + part, TerminalParts: []string{part}}}},
 		},
 	})
 	tt.Frame()
@@ -118,6 +119,14 @@ func TestAppStoreBranchEditCancelRestoresDraftAndSubmitRoutes(t *testing.T) {
 		t.Fatalf("expected branch edit mode with original text, got edit=%+v draft=%q", app.Chat.EditingBranch.Peek(), app.Composer.Draft.Peek())
 	}
 
+	blocks := app.Composer.TerminalBlocks.Peek()
+	if len(blocks) != 1 || blocks[0].Text != "@image:missing" {
+		t.Fatal(blocks)
+	}
+	app.Composer.RemoveTerminal(blocks[0])
+	if len(app.Composer.TerminalBlocks.Peek()) != 0 || app.Composer.Draft.Peek() != "original" {
+		t.Fatal("independent removal")
+	}
 	app.Chat.CancelEditFrom()
 	tt.Frame()
 	if app.Chat.EditingBranch.Peek() != nil || app.Composer.Draft.Peek() != "unsent draft" {

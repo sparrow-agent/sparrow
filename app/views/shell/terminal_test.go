@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow/app/state"
+	"github.com/sparrow-agent/sparrow/app/terminal"
 	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 	"github.com/sparrow-agent/sparrow/core/workspace"
@@ -217,5 +218,49 @@ func TestNativeTerminalPanel(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("shell leaked")
 		}
+	}
+}
+
+func TestSelectionConfirmation(t *testing.T) {
+	var p *terminalPanel
+	tt := ui.NewTester(func() {
+		a := state.NewAppStore(stubAppRunner{}, stubProjects{}, config.NewCatalog(nil))
+		a.Bind(ui.Current())
+		ui.OnCleanup(a.Dispose)
+		p = newTerminalPanel(ui.Current(), a)
+	}, 800, 600)
+	defer tt.Close()
+	a := p.app
+	a.Chat.ApplySnapshot(&runner.SessionSnapshot{SessionID: "s"})
+	tt.Frame()
+	g := &terminalGroup{id: "s", visible: ui.NewSignal(true), selected: ui.NewSignal(0)}
+	tab := &shellTab{Tab: terminal.NewTab(p.c, "s"), group: g, name: "终端 1"}
+	g.tabs = ui.NewSignalFunc([]*shellTab{tab}, nil)
+	p.groups.Set(map[string]*terminalGroup{"s": g})
+	a.Composer.Draft.Set("keep")
+	text := strings.Repeat("x", 8192)
+	p.offer(tab, text+"中")
+	tt.Frame()
+	if err := tt.Click("取消"); err != nil {
+		t.Fatal(err, tt.Texts())
+	}
+	tt.Frame()
+	if len(a.Composer.TerminalBlocks.Peek()) != 0 || p.visible() != g {
+		t.Fatal("cancel")
+	}
+	p.offer(tab, text+"中")
+	tt.Frame()
+	if err := tt.Click("完整加入"); err != nil {
+		t.Fatal(err, tt.Texts())
+	}
+	tt.Frame()
+	blocks := a.Composer.TerminalBlocks.Peek()
+	if len(blocks) != 1 || blocks[0].Text != text+"中" || p.visible() != nil || a.Composer.Draft.Peek() != "keep" {
+		t.Fatal("append", len(blocks), tt.Texts())
+	}
+	g.visible.Set(true)
+	p.offer(tab, text)
+	if len(a.Composer.TerminalBlocks.Peek()) != 2 || p.pending.Peek() != nil {
+		t.Fatal("8 KiB boundary")
 	}
 }

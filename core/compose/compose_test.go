@@ -238,6 +238,10 @@ func TestTemplateReferenceEditRoundTrip(t *testing.T) {
 			t.Fatalf("reference retained: %+v", removed)
 		}
 	}
+	omitted, err := Resolve(t.Context(), svc, cwd, Input{Text: "/tpl 正文 " + token, Terminal: []TerminalBlock{{"终端 1", token}}}, Input{})
+	if err != nil || omitted.EditableText() != "检查 正文\n"+token {
+		t.Fatal("terminal hid explicit reference", omitted, err)
+	}
 	manual := "正文" + hintStart + "- file: 中文 文件.md\n" + hintEnd
 	old := run(token, Input{})
 	if got := run(manual, old).EditableText(); got != manual {
@@ -248,6 +252,26 @@ func TestTemplateReferenceEditRoundTrip(t *testing.T) {
 		edited := run("修改"+first.EditableText(), first)
 		if first.EditableText() != body || edited.EditableText() != "修改"+body {
 			t.Fatalf("lost handwritten suffix: %+v", edited)
+		}
+	}
+}
+
+func TestTerminalLiteralAfterReferences(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "manual.txt", "file")
+	literal := "/new\n@image:missing.png\n```\n中文\n"
+	for _, text := range []string{"", "看 @manual.txt"} {
+		in := Input{Text: text, Terminal: []TerminalBlock{{"终端 1", literal}}}
+		got, err := Resolve(t.Context(), nil, dir, in, Input{})
+		if err != nil || len(got.Images) != 0 || len(got.Terminal) != 0 || !strings.HasSuffix(strings.TrimSuffix(got.Text, got.ReferenceHint), "[终端 1 · 终端输出]\n"+literal) {
+			t.Fatal(got, err)
+		}
+		if (text != "") != strings.Contains(got.ReferenceHint, "manual.txt") {
+			t.Fatal(got)
+		}
+		edited, err := Resolve(t.Context(), nil, dir, Input{Text: got.EditableText(), Terminal: got.EditableTerminal()}, got)
+		if err != nil || edited.Text != got.Text {
+			t.Fatal(edited, err)
 		}
 	}
 }
