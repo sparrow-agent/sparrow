@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -61,6 +62,9 @@ func TestCancelDuringLookup(t *testing.T) {
 }
 
 func TestLateSpawnAndCloseWithoutWindow(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS login guard")
+	}
 	tab, target, posts := fixture(t)
 	tab.checkpoint = time.Millisecond
 	p := &fakeProcess{make(chan struct{}), make(chan struct{}), 0}
@@ -98,6 +102,9 @@ func TestLateSpawnAndCloseWithoutWindow(t *testing.T) {
 }
 
 func TestRetryAndExit(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS login guard")
+	}
 	tab, target, posts := fixture(t)
 	tab.load.path = func() (string, error) { return "", errors.New("offline") }
 	tab.Start(target)
@@ -113,7 +120,7 @@ func TestRetryAndExit(t *testing.T) {
 	for _, code := range []int{-1, 7} {
 		p := &fakeProcess{make(chan struct{}), make(chan struct{}), code}
 		tab.spawn = func(o native.Options) (process, error) {
-			if o.Dir != dir || len(o.Command) != 2 || o.Command[0] != "/bin/sh" || o.Command[1] != "-l" {
+			if o.Dir != dir || len(o.Command) < 2 || o.Command[len(o.Command)-2] != "/bin/sh" || o.Command[len(o.Command)-1] != "-l" {
 				t.Error("invalid login options")
 			}
 			return p, nil
@@ -173,5 +180,45 @@ func TestViewRetryAndClose(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("Shell 已退出，退出码 7") || tt.Click("关闭终端") != nil || !closed {
 		t.Fatal(tt.Texts())
+	}
+}
+
+func TestDirectorySwapDuringLookup(t *testing.T) {
+	for _, mode := range []string{"replace", "redirect"} {
+		t.Run(mode, func(t *testing.T) {
+			tab, target, posts := fixture(t)
+			original := target.Dir
+			if mode == "redirect" {
+				target.Dir = filepath.Join(t.TempDir(), "link")
+				if err := os.Symlink(original, target.Dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			entered, release := make(chan struct{}), make(chan struct{})
+			tab.load.path = func() (string, error) { close(entered); <-release; return "", nil }
+			tab.Start(target)
+			receive(t, entered)
+			if mode == "replace" {
+				if err := os.Rename(original, filepath.Join(t.TempDir(), "old")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(original, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Remove(target.Dir); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(t.TempDir(), target.Dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			close(release)
+			receive(t, posts)()
+			st := tab.State.Peek()
+			if st.Phase != Failed || !errors.Is(st.Err, workspace.ErrRootChanged) {
+				t.Fatal(st)
+			}
+		})
 	}
 }

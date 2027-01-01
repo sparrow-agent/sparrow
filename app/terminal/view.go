@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"errors"
 	"fmt"
 
 	native "github.com/egoist/mygo/plugins/terminal"
@@ -25,6 +26,9 @@ func (t *Tab) View(retry, closeTab func()) {
 				ui.Text("正在关闭终端…")
 			case Exited:
 				ui.Text(fmt.Sprintf("Shell 已退出，退出码 %d", state.ExitCode))
+				if state.ExitCode == 125 {
+					ui.Text("请检查会话目录是否已变更。")
+				}
 			case Failed:
 				ui.Text("终端启动失败")
 			}
@@ -34,7 +38,9 @@ func (t *Tab) View(retry, closeTab func()) {
 			if state.Phase == Failed || state.Phase == Exited {
 				ui.Row().Style(s.Gap(8)).Children(func() {
 					ui.Button("关闭终端").OnClick(closeTab)
-					ui.Button("重新启动").OnClick(retry)
+					if !errors.Is(state.Err, errRestart) {
+						ui.Button("重新启动").OnClick(retry)
+					}
 				})
 			}
 		})

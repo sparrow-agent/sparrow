@@ -35,3 +35,37 @@ func TestNativeLogin(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeSwapBeforePTYStart(t *testing.T) {
+	if os.Getenv("SPARROW_TEST_TERMINAL") != "1" {
+		t.Skip("requires libghostty-vt")
+	}
+	tab, target, posts := fixture(t)
+	tab.load = &library
+	old := t.TempDir() + "/old"
+	tab.spawn = func(o native.Options) (process, error) {
+		term, err := native.New(o)
+		if err != nil {
+			return nil, err
+		}
+		// Without a view MyGo waits 500 ms before starting the PTY.
+		if err = os.Rename(target.Dir, old); err == nil {
+			err = os.Mkdir(target.Dir, 0700)
+		}
+		if err != nil {
+			term.Close()
+			return nil, err
+		}
+		return term, nil
+	}
+	defer tab.Close()
+	tab.Start(target)
+	receive(t, posts)()
+	if st := tab.State.Peek(); st.Phase != Running {
+		t.Fatal(st)
+	}
+	receive(t, posts)()
+	if st := tab.State.Peek(); st.Phase != Exited || st.ExitCode != 125 {
+		t.Fatal(st)
+	}
+}

@@ -74,7 +74,18 @@ func (l *loader) wait(ctx context.Context) error {
 	}
 }
 
-var library = loader{path: native.LibraryPath}
+var errRestart = errors.New("终端库加载失败，请修复后重启应用")
+
+var library = loader{path: func() (string, error) {
+	path, err := native.LibraryPath()
+	if err != nil {
+		return "", err
+	}
+	if err := native.Load(); err != nil {
+		return "", fmt.Errorf("%w: %w", errRestart, err)
+	}
+	return path, nil
+}}
 
 // Tab belongs to one window and one session. Start and Close are UI-thread
 // operations. The window owner must Close even hidden tabs on disposal.
@@ -155,7 +166,13 @@ func (t *Tab) run(a *attempt, target workspace.TerminalTarget) {
 			t.State.Set(final)
 		})
 	}()
-	p, err := t.open(a, target)
+	root, err := target.Open()
+	if err != nil {
+		final = State{Phase: Failed, Err: err}
+		return
+	}
+	defer root.Close()
+	p, err := t.open(a, target, root)
 	if err != nil {
 		final = State{Phase: Failed, Err: err}
 		return
@@ -178,10 +195,7 @@ func (t *Tab) run(a *attempt, target workspace.TerminalTarget) {
 	}
 }
 
-func (t *Tab) open(ctx context.Context, target workspace.TerminalTarget) (process, error) {
-	if _, err := target.Directory(); err != nil {
-		return nil, err
-	}
+func (t *Tab) open(ctx context.Context, target workspace.TerminalTarget, root *workspace.Root) (process, error) {
 	if err := t.load.wait(ctx); err != nil {
 		return nil, fmt.Errorf("无法加载终端库: %w", err)
 	}
@@ -190,18 +204,21 @@ func (t *Tab) open(ctx context.Context, target workspace.TerminalTarget) (proces
 		return nil, err
 	}
 	defer release()
-	dir, err := target.Directory()
-	if err != nil {
+	if err := root.Validate(); err != nil {
 		return nil, err
 	}
 	cmd, err := shellenv.LoginCommand()
 	if err != nil {
 		return nil, err
 	}
+	cmd, err = shellenv.GuardLogin(root.Identity().Info(), target.Dir, cmd)
+	if err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return t.spawn(native.Options{Dir: dir, Command: cmd, ShellIntegration: true})
+	return t.spawn(native.Options{Dir: root.Identity().Path, Command: cmd})
 }
 
 func (t *Tab) watchClose(a *attempt) {

@@ -13,7 +13,7 @@ func TestTerminalDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, target := range []TerminalTarget{{"", dir, true}, {"s", dir, false}, {"s", "", true}, {"s", ".", true}, {"s", file, true}, {"s", filepath.Join(dir, "missing"), true}} {
-		if _, err := target.Directory(); err == nil {
+		if _, err := target.Open(); err == nil {
 			t.Errorf("accepted %+v", target)
 		}
 	}
