@@ -16,6 +16,7 @@ import (
 	"github.com/sparrow-agent/sparrow/core/compose"
 	"github.com/sparrow-agent/sparrow/core/gitx"
 	"github.com/sparrow-agent/sparrow/core/timeline"
+	"github.com/sparrow-agent/sparrow/core/workspace"
 )
 
 const (
@@ -71,6 +72,8 @@ type SendRequest = compose.Input
 
 // CreateOptions configures SessionManager.CreateSession.
 type CreateOptions struct {
+	// ExpectedRoot requires exact provider, model and directory for scheduled creation.
+	ExpectedRoot  *workspace.Root
 	Cwd           string
 	Model         string
 	Provider      string
