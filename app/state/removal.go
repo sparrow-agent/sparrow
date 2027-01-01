@@ -122,6 +122,13 @@ func (s *SidebarState) removalCheck(d *WorktreeDialog, t gitx.Worktree, commit b
 				if err != nil {
 					return err
 				}
+				if s.ScheduleUses != nil {
+					tasks, err := s.ScheduleUses()
+					if err != nil {
+						return err
+					}
+					live = append(live, tasks...)
+				}
 				return workspace.CheckUses(t.Path, append(live, uses...))
 			}
 			var found bool

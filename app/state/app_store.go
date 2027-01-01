@@ -11,6 +11,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/schedule"
 	"github.com/sparrow-agent/sparrow/core/settings"
 )
 
@@ -33,6 +34,8 @@ type ActiveTerminal struct {
 // AppStore wires together SidebarState, ChatState, and ComposerState
 // for the desktop shell window.
 type AppStore struct {
+	Schedules       *schedule.Service
+	OpenSchedule    func(string)
 	ActiveTerminals func(session string) []ActiveTerminal
 	Draining        *ui.Signal[bool]
 	ForgetTerminals func(session string)

@@ -37,6 +37,9 @@ func SessionExecutor(m Sessions) Executor {
 			return "", ErrCreate
 		}
 		id := snap.SessionID
+		if run.bind != nil {
+			run.bind(id)
+		}
 		if snap.Cwd != opts.Cwd || run.Root.Validate() != nil {
 			return id, ErrDirectory
 		}
@@ -52,6 +55,9 @@ func SessionExecutor(m Sessions) Executor {
 		}
 		if result.SessionID != id || result.RunID == 0 {
 			return id, ErrExecution
+		}
+		if run.reported != nil {
+			run.reported()
 		}
 		switch result.Outcome {
 		case runner.RunCompleted:

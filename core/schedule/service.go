@@ -8,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	sdk "github.com/sparrow-agent/sparrow-agent/schedule"
+	"github.com/sparrow-agent/sparrow/core/workspace"
 )
 
 var (
@@ -24,7 +26,8 @@ var (
 )
 
 type Task struct {
-	ID string
+	ActiveSession string
+	ID            string
 	Config
 	NextFireAt time.Time
 	Running    bool
@@ -32,6 +35,8 @@ type Task struct {
 }
 
 type Service struct {
+	onStartFailure          func(string)
+	paused                  atomic.Bool
 	mu                      sync.Mutex
 	path                    string
 	lock                    *os.File
@@ -224,7 +229,11 @@ func (s *Service) ready() error {
 }
 
 func (s *Service) snapshot(j sdk.Job) Task {
-	return Task{j.ID, config(j), j.NextFireAt, s.active[j.ID] != nil, j.History}
+	task := Task{ID: j.ID, Config: config(j), NextFireAt: j.NextFireAt, Running: s.active[j.ID] != nil, History: j.History}
+	if run := s.active[j.ID]; run != nil {
+		task.ActiveSession = run.session
+	}
+	return task
 }
 
 // List also returns the last known snapshots on write failure, so callers
@@ -265,6 +274,12 @@ func (s *Service) Get(id string) (Task, error) {
 }
 
 func (s *Service) Create(c Config) (Task, error) {
+	leave, gateErr := workspace.Admit()
+	if gateErr != nil {
+		return Task{}, gateErr
+	}
+	defer leave()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ready(); err != nil {
@@ -286,6 +301,12 @@ func (s *Service) Create(c Config) (Task, error) {
 }
 
 func (s *Service) Update(id string, c Config) (Task, error) {
+	leave, gateErr := workspace.Admit()
+	if gateErr != nil {
+		return Task{}, gateErr
+	}
+	defer leave()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev, err := s.lookup(id)
@@ -330,6 +351,11 @@ func (s *Service) SetEnabled(id string, enabled bool) error {
 		return nil
 	}
 	if enabled {
+		leave, gateErr := workspace.Admit()
+		if gateErr != nil {
+			return gateErr
+		}
+		defer leave()
 		if err = config(j).Directory.Validate(); err != nil {
 			return err
 		}

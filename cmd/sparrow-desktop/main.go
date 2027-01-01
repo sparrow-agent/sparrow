@@ -16,6 +16,7 @@ import (
 	"github.com/sparrow-agent/sparrow/core/prefs"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/schedule"
 	"github.com/sparrow-agent/sparrow/core/settings"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 )
@@ -138,11 +139,19 @@ func initialize() (desktop.Options, func()) {
 		message = "无法读取桌面偏好，已使用默认值。更改外观将重新写入偏好文件。"
 		log.Print("preferences load failed")
 	}
+	jobs, err := schedule.Open(schedule.SessionExecutor(mgr))
+	if err != nil {
+		log.Print("schedule storage unavailable")
+	}
 	return desktop.Options{
-		Runner: mgr, Projects: projSvc, Config: loaded.Config, Catalog: catalog,
+		Schedules: jobs,
+		Runner:    mgr, Projects: projSvc, Config: loaded.Config, Catalog: catalog,
 		Settings: settingsSvc, Environment: envRes, Prefs: preferences, PrefsWarning: message,
 	}, func() {
 		defer unsubCatalog()
+		if err := jobs.Close(); err != nil {
+			log.Print("schedule shutdown failed")
+		}
 		// 5. Graceful shutdown: abort active runs and pending approvals.
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

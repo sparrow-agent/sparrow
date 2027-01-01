@@ -12,11 +12,13 @@ import (
 	"github.com/sparrow-agent/sparrow/app/views/shell"
 	"github.com/sparrow-agent/sparrow/core/prefs"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/schedule"
 
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 )
 
 type Options struct {
+	Schedules    *schedule.Service
 	Runner       state.AppRunner
 	Projects     state.SidebarProjects
 	Config       config.Config
@@ -30,6 +32,7 @@ type Options struct {
 }
 
 type desktop struct {
+	stopSchedules func()
 	systemState
 	windows    []*workspace // most recently focused first
 	confirming bool
@@ -64,6 +67,9 @@ func Start(opts Options) func() {
 	notification := mygo.App.OnNotificationClick(func(id string) { mygo.App.WhenReady(func() { d.notificationClick(id) }) })
 	willQuit := mygo.App.OnWillQuit(func(*mygo.QuitEvent) { d.stopSystem() })
 	return func() {
+		if d.stopSchedules != nil {
+			d.stopSchedules()
+		}
 		willQuit()
 		offRecovery()
 		offStatus()
@@ -99,6 +105,7 @@ func (d *desktop) bindPreferences() func() {
 func (d *desktop) start() {
 	mygo.App.SetMenu(d.menu())
 	d.startSystem()
+	d.startSchedules()
 }
 
 func focus(w *mygo.Window) {

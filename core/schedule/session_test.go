@@ -32,11 +32,15 @@ func TestSessionHistory(t *testing.T) {
 		{"create", errors.New("private"), nil, "", ErrCreate},
 		{"invalid", runner.ErrScheduledConfig, nil, "", ErrConfig},
 		{"submission", nil, errors.New("private"), "", ErrExecution},
+		{"rejected", nil, runner.ErrScheduledConfig, "", ErrConfig},
+		{"admitted failure", nil, nil, runner.RunFailed, ErrExecution},
 		{"abort", nil, nil, runner.RunAborted, ErrAborted},
 		{"completed", nil, nil, runner.RunCompleted, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, c, _ := setup(t, nil)
+			var notices []string
+			s.OnStartFailure(func(id string) { notices = append(notices, id) })
 			s.execute = SessionExecutor(testSessions{
 				create: func(opts runner.CreateOptions) (*runner.SessionSnapshot, error) {
 					if !strings.Contains(opts.Title, c.Name) || !strings.Contains(opts.Title, epoch.Local().Format("15:04:05")) || opts.Cwd != c.Directory.Path || opts.ExpectedRoot == nil {
@@ -58,6 +62,13 @@ func TestSessionHistory(t *testing.T) {
 			check(t, err)
 			if err = s.RunNow(t.Context(), j.ID); err != tc.want {
 				t.Fatal(err)
+			}
+			if tc.createErr != nil || tc.sendErr != nil {
+				if len(notices) != 1 || notices[0] != j.ID {
+					t.Fatal("missing admission failure", notices)
+				}
+			} else if len(notices) != 0 {
+				t.Fatal("duplicate result", notices)
 			}
 			got, err := s.Get(j.ID)
 			check(t, err)
