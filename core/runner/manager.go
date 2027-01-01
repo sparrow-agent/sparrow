@@ -86,6 +86,7 @@ type managedSession struct {
 	scheduledRoot   *workspace.Root
 	liveEdits       map[string]string
 	runID           uint64
+	operationID     uint64
 	aborted, failed bool
 	mgr             *SessionManager
 	id              string
@@ -1812,6 +1813,7 @@ func (ms *managedSession) beginIdleWriteOp(compacting bool) (storeStamp, error) 
 	baseStamp := ms.stamp
 	explicitRoot := ms.explicitRoot
 	if compacting {
+		ms.operationID = runSequence.Add(1)
 		ms.state = StateCompacting
 	}
 	ms.mu.Unlock()
@@ -2040,7 +2042,13 @@ func (ms *managedSession) touch(now time.Time) {
 }
 
 func (ms *managedSession) statusLocked() SessionStatus {
+	var operation uint64
+	switch ms.state {
+	case StateRunning, StateAwaitingApproval, StateCompacting:
+		operation = ms.operationID
+	}
 	return SessionStatus{
+		OperationID:      operation,
 		SessionID:        ms.id,
 		State:            ms.state,
 		PendingApprovals: ms.broker.PendingCount(),
@@ -2582,6 +2590,7 @@ func (ms *managedSession) beginResultLocked() {
 	ms.aborted = false
 	ms.failed = false
 	ms.runID = runSequence.Add(1)
+	ms.operationID = ms.runID
 }
 
 func (ms *managedSession) resultLocked(err error) RunOutcome {

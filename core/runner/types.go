@@ -54,6 +54,8 @@ const (
 // SessionStatus is the lightweight status summary consumed by sidebar rows and
 // global state subscribers.
 type SessionStatus struct {
+	// OperationID identifies the active run or manual compaction across handle rebuilds.
+	OperationID      uint64
 	SessionID        string
 	State            RunState
 	PendingApprovals int

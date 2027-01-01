@@ -156,3 +156,43 @@ func TestNotificationOpensScheduleWithoutWindow(t *testing.T) {
 		return a != nil && a.ScheduleVisible != nil && a.ScheduleVisible.Peek()
 	})
 }
+
+func TestQuitConsentAfterDrain(t *testing.T) {
+	w := new(workspace)
+	before := quitConsent{drafts: map[*workspace]bool{w: true}, installed: true, sessions: map[string]runner.SessionStatus{"scheduled": {State: runner.StateRunning}, "chat": {State: runner.StateAwaitingApproval, PendingApprovals: 1}}}
+	next := quitConsent{drafts: before.drafts, installed: true, sessions: map[string]runner.SessionStatus{"chat": before.sessions["chat"]}}
+	if !before.covers(next) {
+		t.Fatal("completed schedule triggered second confirmation")
+	}
+	before.approvals = map[runner.ApprovalRef]bool{{SessionID: "chat", ApprovalID: "a"}: true}
+	next.approvals = map[runner.ApprovalRef]bool{{SessionID: "chat", ApprovalID: "b"}: true}
+	if before.covers(next) {
+		t.Fatal("replacement approval bypassed confirmation")
+	}
+	next.approvals = nil
+	next.sessions["chat"] = runner.SessionStatus{State: runner.StateAwaitingApproval, PendingApprovals: 2}
+	if before.covers(next) {
+		t.Fatal("additional approval bypassed confirmation")
+	}
+	next.sessions = map[string]runner.SessionStatus{"other": before.sessions["chat"]}
+	if before.covers(next) {
+		t.Fatal("different session bypassed confirmation")
+	}
+	next.sessions = nil
+	next.drafts = map[*workspace]bool{new(workspace): true}
+	if before.covers(next) {
+		t.Fatal("different draft window bypassed confirmation")
+	}
+}
+
+func TestQuitConsentReplacedOperation(t *testing.T) {
+	for _, state := range []runner.RunState{runner.StateRunning, runner.StateCompacting, runner.StateAwaitingApproval} {
+		consent := func(id uint64) quitConsent {
+			return quitConsent{sessions: map[string]runner.SessionStatus{"same": {State: state, OperationID: id}}}
+		}
+		first := consent(1)
+		if !first.covers(consent(1)) || first.covers(consent(2)) || !first.covers(quitConsent{}) {
+			t.Fatal(state)
+		}
+	}
+}

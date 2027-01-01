@@ -297,7 +297,26 @@ func View(
 		newSession := func() { jobs.Active.Set(false); closeOverlay(); files.Exit(); appStore.StartNewDraft() }
 		search := func() { closeOverlay(); appStore.Sidebar.SearchOpen.Update(func(v bool) bool { return !v }) }
 		settings := openSettings("")
-		terminal := func() { jobs.Active.Set(false); panel.toggle() }
+		terminal := func() {
+			if c.FocusInOverlay() || appStore.Draining.Peek() {
+				return
+			}
+			if jobs.Active.Peek() {
+				if jobs.Composing() {
+					return
+				}
+				if panel.current() == nil {
+					if _, ok := panel.target(); !ok {
+						return
+					}
+				}
+				jobs.Active.Set(false)
+				if panel.visible() != nil {
+					return
+				}
+			}
+			panel.toggle()
+		}
 		ui.Shortcut(ui.Ctrl, ui.KeyBackquote, terminal)
 		ui.Shortcut(ui.Cmd, ui.KeyN, newSession)
 		ui.Shortcut(ui.Cmd, ui.KeyK, search)

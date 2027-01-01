@@ -66,6 +66,42 @@ func (d *desktop) closeWork(w *workspace, ev *mygo.CloseEvent) {
 	}
 }
 
+// Keep consent for the single continuation after asynchronous cleanup.
+// Completed runs may disappear. A new affected window, session or approval
+// needs a fresh decision even when the totals happen to match.
+type quitConsent struct {
+	drafts    map[*workspace]bool
+	sessions  map[string]runner.SessionStatus
+	approvals map[runner.ApprovalRef]bool
+	installed bool
+}
+
+func (q *quitConsent) covers(next quitConsent) bool {
+	if q == nil || q.installed != next.installed {
+		return false
+	}
+	for w := range next.drafts {
+		if !q.drafts[w] {
+			return false
+		}
+	}
+	for ref := range next.approvals {
+		if !q.approvals[ref] {
+			return false
+		}
+	}
+	for id, st := range next.sessions {
+		if st.PendingApprovals == 0 && st.State != runner.StateRunning && st.State != runner.StateCompacting && st.State != runner.StateAwaitingApproval {
+			continue
+		}
+		old, ok := q.sessions[id]
+		if !ok || old.OperationID != st.OperationID || old.State != st.State || old.PendingApprovals < st.PendingApprovals {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 	if ev.SessionEnding {
 		for _, tab := range activeTabs(d.windows, "") {
@@ -80,14 +116,14 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 		ev.PreventDefault()
 		return
 	}
+	resume := d.resumeQuit
+	d.resumeQuit = nil
 	for _, w := range d.windows {
 		if savingTask(w) {
 			ev.PreventDefault()
 			return
 		}
 	}
-	resume := d.resumeQuit
-	d.resumeQuit = ""
 	if jobs := d.opts.Schedules; jobs != nil {
 		defer func() {
 			if !d.ending && !d.draining {
@@ -123,13 +159,20 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 			return
 		}
 	}
-	var drafts, running, approvals, compacting int
+	var running, approvals, compacting int
+	consent := quitConsent{drafts: make(map[*workspace]bool)}
 	for _, w := range d.windows {
 		if w.store != nil && hasDraft(w.store) {
-			drafts++
+			consent.drafts[w] = true
 		}
 	}
+	drafts := len(consent.drafts)
 	statuses := d.opts.Runner.ActiveStatuses()
+	consent.sessions = statuses
+	consent.approvals = make(map[runner.ApprovalRef]bool)
+	for _, ref := range d.requests() {
+		consent.approvals[ref] = true
+	}
 	running = countScheduled(scheduled, statuses)
 	for _, st := range statuses {
 		approvals += st.PendingApprovals
@@ -144,6 +187,7 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 	if drafts+running+approvals+compacting+len(tabs) > 0 {
 		detail := fmt.Sprintf("将中断 %d 个运行任务、%d 个压缩任务，取消 %d 项待审批，并丢弃 %d 个窗口中的未发送文字、附件和未保存的定时任务表单。", running, compacting, approvals, drafts)
 		installed := d.opts.Updater != nil && d.opts.Updater.Installed()
+		consent.installed = installed
 		if installed {
 			detail += " 更新已安装，取消后仍会在下次启动生效。可通过“检查更新…”再次重新启动。"
 		}
@@ -166,7 +210,7 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 				return
 			}
 			d.drain(d.windows, tabs, true, func() {
-				d.resumeQuit = detail
+				d.resumeQuit = &consent
 				if r.Button == 2 {
 					mygo.App.Relaunch()
 				} else {
@@ -175,7 +219,7 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 			})
 			return
 		}
-		if resume != detail && !d.confirm(nil, "退出 Sparrow？", detail, "中断并退出") {
+		if !resume.covers(consent) && !d.confirm(nil, "退出 Sparrow？", detail, "中断并退出") {
 			ev.PreventDefault()
 			return
 		}

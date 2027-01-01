@@ -37,7 +37,7 @@ type desktop struct {
 	windows    []*workspace // most recently focused first
 	confirming bool
 	draining   bool
-	resumeQuit string
+	resumeQuit *quitConsent
 	ending     bool
 
 	opts      Options

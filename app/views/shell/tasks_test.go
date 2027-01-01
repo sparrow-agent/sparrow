@@ -109,6 +109,11 @@ func TestSchedulePage(t *testing.T) {
 	click("新建任务")
 	click("任务名称")
 	tt.Type("新任务")
+	tt.Key(ui.Ctrl, ui.KeyBackquote)
+	tt.Frame()
+	if !a.ScheduleVisible.Peek() || !tt.HasText("预览并确认") {
+		t.Fatal("terminal without session hid task form")
+	}
 	click("提示词")
 	tt.Type("send raw")
 	{
