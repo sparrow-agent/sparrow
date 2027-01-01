@@ -56,6 +56,7 @@ func (d *desktop) menu() *mygo.Menu {
 		}},
 		{Role: mygo.RoleEditMenu},
 		{Label: "显示", Submenu: []*mygo.MenuItem{
+			work("切换终端", "", &d.commands.OnTerminal),
 			work("切换工作区", "", &d.commands.OnFiles),
 			work("切换侧栏", "CmdOrCtrl+Alt+S", &d.commands.OnToggleSidebar),
 			work("切换会话详情", "", &d.commands.OnToggleInspector),

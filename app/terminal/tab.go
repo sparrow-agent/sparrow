@@ -91,6 +91,7 @@ var library = loader{path: func() (string, error) {
 // operations. The window owner must Close even hidden tabs on disposal.
 type Tab struct {
 	State      *ui.Signal[State]
+	OnToggle   func()
 	post       func(func())
 	session    string
 	current    *attempt
@@ -124,11 +125,16 @@ func (t *Tab) Start(target workspace.TerminalTarget) bool {
 		t.State.Set(State{Phase: Failed, Err: errors.New("请从原会话启动终端")})
 		return false
 	}
+	release, err := workspace.AdmitTerminal(t.session)
+	if err != nil {
+		t.State.Set(State{Phase: Failed, Err: err})
+		return false
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &attempt{Context: ctx, cancel: cancel, done: make(chan struct{})}
 	t.current = a
 	t.State.Set(State{Phase: Starting})
-	go t.run(a, target)
+	go t.run(a, target, release)
 	return true
 }
 
@@ -150,9 +156,10 @@ func (t *Tab) Close() <-chan struct{} {
 	return a.done
 }
 
-func (t *Tab) run(a *attempt, target workspace.TerminalTarget) {
+func (t *Tab) run(a *attempt, target workspace.TerminalTarget, release func()) {
 	var final State
 	defer func() {
+		release()
 		close(a.done)
 		t.post(func() {
 			if t.current != a {
@@ -218,7 +225,16 @@ func (t *Tab) open(ctx context.Context, target workspace.TerminalTarget, root *w
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return t.spawn(native.Options{Dir: root.Identity().Path, Command: cmd})
+	return t.spawn(native.Options{Dir: root.Identity().Path, Command: cmd,
+		// Keep the application search shortcut even when the shell has focus.
+		Keybinds: []native.Keybind{{Mods: ui.Cmd, Key: ui.KeyK, Action: native.ActionNone}},
+		OnKey: func(mods ui.Modifiers, key ui.Key) bool {
+			if mods == ui.Ctrl && key == ui.KeyBackquote && t.OnToggle != nil {
+				t.OnToggle()
+				return true
+			}
+			return false
+		}})
 }
 
 func (t *Tab) watchClose(a *attempt) {
@@ -231,5 +247,12 @@ func (t *Tab) watchClose(a *attempt) {
 				t.State.Set(State{Phase: Closing, Err: errors.New("终端清理尚未完成，正在等待 Shell 退出")})
 			}
 		})
+	}
+}
+
+// Dispose cancels a window-owned attempt without writing signals during unmount.
+func (t *Tab) Dispose() {
+	if t.current != nil {
+		t.current.cancel()
 	}
 }

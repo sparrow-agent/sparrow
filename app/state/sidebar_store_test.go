@@ -13,6 +13,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/workspace"
 )
 
 type fakeSidebarRunner struct {
@@ -448,4 +449,33 @@ func TestSidebarStateLateCreateAndForkDoNotOverrideNewerNavigation(t *testing.T)
 	if slices.Contains(events, "open:late-fork") {
 		t.Fatalf("late Fork should not fire OnOpenSession, events=%v", events)
 	}
+}
+
+func TestDeletionBlocksTerminalAdmission(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	r := newFakeSidebarRunner()
+	r.deleteFn = func(context.Context, string) error { close(entered); <-release; return errors.New("failed") }
+	sb := NewSidebarState(r, &fakeSidebarProjects{}, SidebarOptions{})
+	defer sb.Dispose()
+	id := "deletion-barrier"
+	sb.ConfirmDelete(&session.Summary{ID: id})
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("delete not started")
+	}
+	if stop, err := workspace.AdmitTerminal(id); err == nil {
+		stop()
+		close(release)
+		t.Fatal("admitted while deleting")
+	}
+	close(release)
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		if stop, err := workspace.AdmitTerminal(id); err == nil {
+			stop()
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("failed deletion still blocks launch")
 }

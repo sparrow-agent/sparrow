@@ -18,6 +18,10 @@ type treeRegistry interface {
 // DirectoryUses is called on the UI thread, including for hidden windows.
 // Copy strings only. Resolve aliases and check ancestry on the worker.
 func (a *AppStore) DirectoryUses(window int) ([]DirectoryUse, error) {
+	// A shell can cd outside its launch directory at any time.
+	if workspace.HasActiveTerminals() {
+		return nil, workspace.ErrActiveTerminal
+	}
 	c := a.Composer
 	a.Chat.bufMu.Lock()
 	opening := a.Chat.opening

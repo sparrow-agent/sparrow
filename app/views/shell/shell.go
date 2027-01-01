@@ -39,6 +39,7 @@ var diagCommands = []cmdCheck{
 
 // Commands exposes UI-thread-safe shell actions to the native application menu.
 type Commands struct {
+	OnTerminal        func()
 	OnFiles           func()
 	OnNewSession      func()
 	OnOpenSearch      func()
@@ -105,7 +106,9 @@ func View(
 			}
 			return 0
 		}
+		panel := newTerminalPanel(c, appStore)
 		files := state.NewFiles()
+		panel.filesActive = files.Active.Peek
 		ui.OnCleanup(files.Dispose)
 		ui.Watch(c.WindowHidden().Get, func(v, _ bool) { files.Review.Hide(v) })
 		files.Review.WatchActivation(c)
@@ -134,7 +137,7 @@ func View(
 			returnCard = nil
 			origin = nil
 			files.Exit()
-			ui.AfterFrame(func() {
+			c.Post(func() {
 				if card != nil {
 					card()
 					return
@@ -150,6 +153,7 @@ func View(
 			}
 		})
 		ui.Watch(func() uint64 { return uint64(appStore.Chat.ScrollToApproval.Get().Seq) }, func(_, _ uint64) {
+			panel.hide(false)
 			if files.Active.Peek() {
 				files.Exit()
 			}
@@ -288,6 +292,7 @@ func View(
 		newSession := func() { closeOverlay(); files.Exit(); appStore.StartNewDraft() }
 		search := func() { closeOverlay(); appStore.Sidebar.SearchOpen.Update(func(v bool) bool { return !v }) }
 		settings := openSettings("")
+		ui.Shortcut(ui.Ctrl, ui.KeyBackquote, panel.toggle)
 		ui.Shortcut(ui.Cmd, ui.KeyN, newSession)
 		ui.Shortcut(ui.Cmd, ui.KeyK, search)
 		ui.Shortcut(ui.Cmd, ui.KeyComma, settings)
@@ -295,7 +300,7 @@ func View(
 		ui.Shortcut(0, ui.KeyEscape, func() {
 			if overlayPanel.Peek() != "" {
 				closeOverlay()
-			} else if files.Active.Peek() && !c.FocusInOverlay() {
+			} else if files.Active.Peek() && !panel.focused() && !c.FocusInOverlay() {
 				if narrow() && files.Review.Visible.Peek() && files.Review.Path.Peek() != "" {
 					files.Review.SelectGroup(files.Review.Mode.Peek())
 					return
@@ -318,6 +323,7 @@ func View(
 				}
 			}
 			opts.OnReady(Commands{
+				OnTerminal:     command(panel.toggle),
 				OnFiles:        command(openFiles),
 				OnNewSession:   command(newSession),
 				OnOpenSearch:   command(search),
@@ -412,9 +418,9 @@ func View(
 
 		mainWorkspace := func() {
 			ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-				ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+				panel.layout(func() {
 					ui.Show(files.Active, func() {
-						workspace.View(files, appStore, back, toggleSidebar, func() bool { return !sidebarDocked() }, narrow)
+						workspace.View(files, appStore, back, toggleSidebar, panel.filesButton, func() bool { return !sidebarDocked() }, narrow)
 					})
 					ui.Box().Style(theme.Page).Hidden(files.Active).Children(func() {
 						chat.ViewWithOptions(appStore.Chat, func() {
@@ -425,7 +431,7 @@ func View(
 								OnManageTrust:  openSettings(state.SettingsTrust),
 							})
 						}, chat.Options{
-							OnReview: openReview, OnFiles: openFiles, RegisterFilesFocus: func(fn func()) { restore = fn },
+							TerminalButton: panel.button, OnReview: openReview, OnFiles: openFiles, RegisterFilesFocus: func(fn func()) { restore = fn },
 							SaveFile:           saveFile,
 							KeepAliveOnUnmount: true,
 							SidebarHidden:      func() bool { return !sidebarDocked() },

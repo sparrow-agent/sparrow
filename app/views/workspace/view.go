@@ -12,7 +12,7 @@ import (
 	"path"
 )
 
-func View(f *state.Files, a *state.AppStore, back, sidebar func(), hidden, narrow func() bool) {
+func View(f *state.Files, a *state.AppStore, back, sidebar, terminalButton func(), hidden, narrow func() bool) {
 	c := ui.Current()
 	bar := c.TitleBar()
 	ui.Column().Style(theme.Page, s.MinWidth(0), s.Gap(8)).Children(func() {
@@ -26,6 +26,7 @@ func View(f *state.Files, a *state.AppStore, back, sidebar func(), hidden, narro
 			ui.Show(hidden, func() { ui.Button("侧栏").OnClick(sidebar) })
 			ui.Button("返回对话").OnClick(back)
 			ui.Text("工作区").Style(s.Grow(1))
+			ui.Show(func() bool { return a.Chat.SessionID.Get() != "" }, terminalButton)
 			ui.Button(func() string { return fmt.Sprintf("待处理 %d", a.Sidebar.PendingCount.Get()) }).OnClick(func() { a.Sidebar.PendingOpen.Set(true) })
 			ui.Show(func() bool {
 				v := a.Chat.Status.Get().State
