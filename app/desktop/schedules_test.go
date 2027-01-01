@@ -120,3 +120,39 @@ func TestDrainFailureInTray(t *testing.T) {
 		}
 	}
 }
+
+func TestNotificationOpensScheduleWithoutWindow(t *testing.T) {
+	apptest.Reset()
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	mygo.App.SetPath(mygo.PathUserData, t.TempDir())
+	defer mygo.App.SetPath(mygo.PathUserData, "")
+	p, _ := prefs.NewService("")
+	jobs, err := schedule.Open(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jobs.Close()
+	d := &desktop{opts: Options{Schedules: jobs, Runner: &windowRunner{}, Prefs: p, Updater: UnavailableUpdater{}}}
+	off := mygo.App.OnNotificationClick(d.notificationClick)
+	defer off()
+	defer mygo.RunOnMain(func() {
+		d.stopSystem()
+		for len(d.windows) > 0 {
+			d.windows[0].win.Destroy()
+		}
+	})
+	mygo.RunOnMain(func() { d.notifyTask("private-id") })
+	awaitUI(t, "task failure notification", func() bool { return len(apptest.Notifications()) == 1 })
+	n := apptest.Notifications()[0]
+	if strings.Contains(n.Title+n.Group+n.Body+n.ID, "private-id") {
+		t.Fatal("leaked task ID")
+	}
+	apptest.ClickNotification(n.ID)
+	awaitUI(t, "tasks visible", func() bool {
+		if len(d.windows) == 0 {
+			return false
+		}
+		a := d.windows[0].store
+		return a != nil && a.ScheduleVisible != nil && a.ScheduleVisible.Peek()
+	})
+}
