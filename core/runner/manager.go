@@ -81,6 +81,9 @@ type SessionManager struct {
 var runSequence atomic.Uint64
 
 type managedSession struct {
+	// Single-use authority held only by the original strict handle. Reload
+	// creates a new managedSession. Any idle mutation or send consumes it.
+	scheduledRoot   *workspace.Root
 	liveEdits       map[string]string
 	runID           uint64
 	aborted, failed bool
@@ -431,6 +434,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 
 	cwdInfo, _ := os.Stat(sess.WorkingDir())
 	ms = &managedSession{
+		scheduledRoot: opts.ExpectedRoot,
 		cwdInfo:       cwdInfo,
 		mgr:           m,
 		id:            sess.ID(),
@@ -712,10 +716,11 @@ func (m *SessionManager) send(ctx context.Context, sessionID string, req SendReq
 		ms.mu.Unlock()
 		return ErrExternalConflict
 	}
-	if wait != nil && (ms.hasSentMsg || ms.provider != wait.provider || ms.model != wait.model || ms.cwd != wait.root.Identity().Path) {
+	if wait != nil && (ms.scheduledRoot != wait.root || ms.leafID != "" || ms.hasSentMsg || ms.provider != wait.provider || ms.model != wait.model || ms.cwd != wait.root.Identity().Path) {
 		ms.mu.Unlock()
 		return ErrScheduledConfig
 	}
+	ms.scheduledRoot = nil
 	ms.runInFlight = true
 	baseStamp := ms.stamp
 	explicitRoot := ms.explicitRoot
@@ -758,7 +763,7 @@ func (m *SessionManager) send(ctx context.Context, sessionID string, req SendReq
 			releaseBusy()
 			return workspace.ErrRootChanged
 		}
-		if sess.Model() != wait.model || sess.Provider() != wait.provider {
+		if sessLeaf != "" || sess.Model() != wait.model || sess.Provider() != wait.provider {
 			releaseBusy()
 			return ErrScheduledConfig
 		}
@@ -1802,6 +1807,7 @@ func (ms *managedSession) beginIdleWriteOp(compacting bool) (storeStamp, error) 
 		ms.mu.Unlock()
 		return storeStamp{}, ErrExternalConflict
 	}
+	ms.scheduledRoot = nil
 	ms.opInFlight = true
 	baseStamp := ms.stamp
 	explicitRoot := ms.explicitRoot
@@ -2165,6 +2171,7 @@ func (ms *managedSession) rebuildHandleForIdentity(ctx context.Context, targetRe
 	}
 	oldSess := ms.sess
 	oldUnsub := ms.unsub
+	ms.scheduledRoot = nil
 	ms.sess = newSess
 	ms.unsub = newUnsub
 	ms.leafID = targetLeaf
@@ -2286,7 +2293,9 @@ func (m *SessionManager) lookupCredentialRef(appCfg config.Config, cat *config.C
 				return entry, true
 			}
 		}
-		if prov != "" {
+		// Persisted aliases are explicit routes in their own right, even
+		// when the SDK inferred the provider from the alias name.
+		if id == trimmedAlias && trimmedAlias != mod {
 			for _, entry := range appCfg.Models {
 				if strings.TrimSpace(entry.ID) == id && strings.TrimSpace(entry.Provider) == "" {
 					return entry, true
@@ -2365,6 +2374,19 @@ func (m *SessionManager) buildAgentOptionsForTarget(ctx context.Context, targetP
 }
 
 func (m *SessionManager) buildAgentOptionsFromSnapshot(ctx context.Context, appCfg config.Config, hasCfg bool, cat *config.Catalog, targetProvider, targetAlias, targetModel string, fallbackTopProvider bool) ([]agent.Option, string, error) {
+	// A qualified route cannot inherit an unqualified gateway endpoint
+	// or credential on resume, model rebuild, or ordinary continuation.
+	if strings.TrimSpace(targetProvider) != "" {
+		var routes []config.ModelEntry
+		for _, entry := range appCfg.Models {
+			id := strings.TrimSpace(entry.ID)
+			if strings.TrimSpace(entry.Provider) == "" && id == targetModel {
+				continue
+			}
+			routes = append(routes, entry)
+		}
+		appCfg.Models = routes
+	}
 	var opts []agent.Option
 	opts = append(opts, agent.WithSessionStore(m.store), agent.WithSkills(), agent.WithMemory())
 

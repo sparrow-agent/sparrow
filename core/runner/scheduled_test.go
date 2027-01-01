@@ -43,7 +43,8 @@ func TestScheduledWait(t *testing.T) {
 					return "ok", nil
 				}
 			})
-			opts := CreateOptions{Cwd: root.Identity().Path, Model: "gpt-5", Provider: "openai", Title: "scheduled"}
+			strictFixture(t, m)
+			opts := CreateOptions{ExpectedRoot: root, Cwd: root.Identity().Path, Model: "gpt-5", Provider: "openai", Title: "scheduled"}
 			snap, err := m.CreateSession(ctx, opts)
 			if err != nil {
 				t.Fatal(err)
@@ -112,7 +113,8 @@ func TestScheduledResultSurvivesImmediateContinuation(t *testing.T) {
 			return "ok", nil
 		}
 	})
-	snap, err := m.CreateSession(t.Context(), CreateOptions{Cwd: root.Identity().Path})
+	strictFixture(t, m)
+	snap, err := m.CreateSession(t.Context(), CreateOptions{ExpectedRoot: root, Cwd: root.Identity().Path, Provider: "openai", Model: "gpt-5"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +158,8 @@ func TestScheduledRouteIgnoresWildcardCredential(t *testing.T) {
 	catalog := config.NewCatalog(nil)
 	catalog.MergeDiscovered("openai", []config.ModelEntry{{ID: id, Provider: "openai"}})
 	cfg := config.Config{Models: []config.ModelEntry{{ID: id, BaseURL: "https://private.invalid", Credential: "absent-gateway-key"}}}
-	m, err := NewManager(Options{SessionStore: session.NewMemoryStore(), ConfigStore: config.NewMemoryStore(cfg), Catalog: catalog, Credentials: config.NewMemoryCredentialManager()})
+	creds := config.NewMemoryCredentialManager()
+	m, err := NewManager(Options{SessionStore: session.NewMemoryStore(), ConfigStore: config.NewMemoryStore(cfg), Catalog: catalog, Credentials: creds})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,6 +170,23 @@ func TestScheduledRouteIgnoresWildcardCredential(t *testing.T) {
 	}
 	if snap.Provider != "openai" || snap.Model != id || m.getSession(snap.SessionID).activeCredRef != "" {
 		t.Fatal("wildcard credential selected")
+	}
+	if err := creds.Set("absent-gateway-key", "test-private-secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ReloadSession(t.Context(), snap.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	if m.getSession(snap.SessionID).activeCredRef != "" {
+		t.Fatal("reload selected gateway credential")
+	}
+	_, err = m.SendScheduled(t.Context(), snap.SessionID, "do not submit", CreateOptions{ExpectedRoot: root, Provider: "openai", Model: id})
+	if !errors.Is(err, ErrScheduledConfig) {
+		t.Fatal("accepted reloaded session", err)
+	}
+	live, err := m.Snapshot(snap.SessionID)
+	if err != nil || len(live.Timeline.Items) != 0 {
+		t.Fatal(live, err)
 	}
 }
 
@@ -221,4 +241,10 @@ func TestScheduledMovedAtAdmission(t *testing.T) {
 	if err != nil || len(tree.Entries) != 0 || len(live.Timeline.Items) != 0 || live.Seq != snap.Seq || ms.hasSentMsg || ms.runInFlight {
 		t.Fatal(live, err)
 	}
+}
+
+func strictFixture(t *testing.T, m *SessionManager) {
+	t.Helper()
+	t.Setenv("OPENAI_API_KEY", "fixture-key")
+	m.UpdateCatalog(config.NewCatalog([]config.ModelEntry{{Provider: "openai", ID: "gpt-5"}}))
 }
