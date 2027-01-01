@@ -302,6 +302,9 @@ func View(
 				return
 			}
 			if jobs.Active.Peek() {
+				if jobs.Composing() {
+					return
+				}
 				if panel.current() == nil {
 					if _, ok := panel.target(); !ok {
 						return

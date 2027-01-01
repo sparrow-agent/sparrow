@@ -184,3 +184,15 @@ func TestQuitConsentAfterDrain(t *testing.T) {
 		t.Fatal("different draft window bypassed confirmation")
 	}
 }
+
+func TestQuitConsentReplacedOperation(t *testing.T) {
+	for _, state := range []runner.RunState{runner.StateRunning, runner.StateCompacting, runner.StateAwaitingApproval} {
+		consent := func(id uint64) quitConsent {
+			return quitConsent{sessions: map[string]runner.SessionStatus{"same": {State: state, OperationID: id}}}
+		}
+		first := consent(1)
+		if !first.covers(consent(1)) || first.covers(consent(2)) || !first.covers(quitConsent{}) {
+			t.Fatal(state)
+		}
+	}
+}

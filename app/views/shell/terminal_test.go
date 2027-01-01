@@ -11,6 +11,7 @@ import (
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/app/terminal"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/schedule"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 	"github.com/sparrow-agent/sparrow/core/workspace"
 )
@@ -330,5 +331,83 @@ func TestSelectionConfirmation(t *testing.T) {
 	p.offer(tab, text)
 	if len(a.Composer.TerminalBlocks.Peek()) != 2 || p.pending.Peek() != nil {
 		t.Fatal("8 KiB boundary")
+	}
+}
+
+func TestTaskMenuComposition(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	jobs, err := schedule.Open(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jobs.Close()
+	dir := t.TempDir()
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := stubAppRunner{openSnap: &runner.SessionSnapshot{SessionID: "s1", Cwd: dir, CwdInfo: info, Status: runner.SessionStatus{SessionID: "s1", State: runner.StateIdle}}}
+	var a *state.AppStore
+	var cmd Commands
+	tt := ui.NewTester(View(nil, rr, stubProjects{}, config.Config{}, config.NewCatalog(nil), nil, shellenv.ProbeResult{}, Options{Configure: func(app *state.AppStore, _ *ui.Context) { a = app; app.Schedules = jobs }, OnReady: func(c Commands) { cmd = c }}), 1280, 1100)
+	defer tt.Close()
+	tt.Frame()
+	a.Chat.BindExisting(rr.openSnap)
+	tt.Frame()
+	a.OpenSchedule("")
+	tt.Frame()
+	if err := tt.Click("新建任务"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	for _, name := range []string{"任务名称", "提示词"} {
+		if err := tt.Click(name); err != nil {
+			t.Fatal(err)
+		}
+		tt.Compose("ni", 2)
+		cmd.OnTerminal()
+		tt.Frame()
+		if !a.ScheduleVisible.Peek() || !tt.Focused(name) {
+			t.Fatal(name, "composition interrupted")
+		}
+		tt.Compose("", 0)
+	}
+}
+
+func TestLateTerminalCloseFocus(t *testing.T) {
+	for _, typing := range []bool{false, true} {
+		var panel *terminalPanel
+		tt := ui.NewTester(func() {
+			a := state.NewAppStore(stubAppRunner{}, stubProjects{}, config.NewCatalog(nil))
+			a.Bind(ui.Current())
+			ui.OnCleanup(a.Dispose)
+			panel = newTerminalPanel(ui.Current(), a)
+			panel.layout(func() { panel.button(); ui.TextArea(a.Composer.Draft).Label("编辑器") })
+		}, 1200, 800)
+		tt.Frame()
+		g := &terminalGroup{id: panel.app.Chat.SessionID.Peek(), visible: ui.NewSignal(true), maximized: ui.NewSignal(false), selected: ui.NewSignal(0)}
+		tab := &shellTab{Tab: terminal.NewTab(panel.c, g.id), group: g, name: "test"}
+		tab.State.Set(terminal.State{Phase: terminal.Closing})
+		g.tabs = ui.NewSignalFunc([]*shellTab{tab}, nil)
+		panel.groups.Set(map[string]*terminalGroup{g.id: g})
+		tt.Frame()
+		if err := tt.Focus("关闭当前终端"); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		panel.removeAfterClose(tab, done)
+		if typing {
+			if err := tt.Focus("编辑器"); err != nil {
+				t.Fatal(err)
+			}
+			tt.Compose("ni", 2)
+		}
+		close(done)
+		waitShell(t, tt, func() bool { return panel.current() == nil }, "cleanup")
+		tt.Frame()
+		if typing && !tt.Focused("编辑器") || !typing && !tt.Focused("终端") {
+			t.Fatal("unexpected focus, typing", typing)
+		}
+		tt.Close()
 	}
 }

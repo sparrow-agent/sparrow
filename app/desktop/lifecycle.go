@@ -95,7 +95,7 @@ func (q *quitConsent) covers(next quitConsent) bool {
 			continue
 		}
 		old, ok := q.sessions[id]
-		if !ok || old.State != st.State || old.PendingApprovals < st.PendingApprovals {
+		if !ok || old.OperationID != st.OperationID || old.State != st.State || old.PendingApprovals < st.PendingApprovals {
 			return false
 		}
 	}

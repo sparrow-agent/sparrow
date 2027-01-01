@@ -36,6 +36,7 @@ type terminalGroup struct {
 	visible, maximized *ui.Signal[bool]
 	serial             int
 	returnInput        bool
+	controlsFocused    func() bool
 }
 
 type shellTab struct {
@@ -180,7 +181,7 @@ func (p *terminalPanel) hide(focus bool) {
 
 func (p *terminalPanel) returnFocus(g *terminalGroup) {
 	p.c.Post(func() {
-		if p.disposed || p.app.Chat.SessionID.Peek() != g.id || p.visible() != nil || p.c.FocusInOverlay() || p.app.Draining.Peek() || (p.app.ScheduleVisible != nil && p.app.ScheduleVisible.Peek()) {
+		if p.disposed || p.app.Chat.SessionID.Peek() != g.id || p.visible() != nil || p.c.FocusInOverlay() || p.c.FocusTakesText() || p.app.Draining.Peek() || (p.app.ScheduleVisible != nil && p.app.ScheduleVisible.Peek()) {
 			return
 		}
 
@@ -238,6 +239,11 @@ func (p *terminalPanel) close(t *shellTab) <-chan struct{} {
 		return t.Close()
 	}
 	done := t.Close()
+	p.removeAfterClose(t, done)
+	return done
+}
+
+func (p *terminalPanel) removeAfterClose(t *shellTab, done <-chan struct{}) {
 	go func() {
 		<-done
 		p.c.Post(func() {
@@ -255,10 +261,11 @@ func (p *terminalPanel) close(t *shellTab) <-chan struct{} {
 			}
 			tabs = slices.Delete(tabs, i, i+1)
 			if len(tabs) == 0 {
+				restore := g.visible.Peek() && g.controlsFocused != nil && g.controlsFocused()
 				groups := maps.Clone(p.groups.Peek())
 				delete(groups, g.id)
 				p.groups.Set(groups)
-				if g.visible.Peek() {
+				if restore {
 					p.returnFocus(g)
 				}
 				return
@@ -271,7 +278,6 @@ func (p *terminalPanel) close(t *shellTab) <-chan struct{} {
 			g.tabs.Set(tabs)
 		})
 	}()
-	return done
 }
 
 func (p *terminalPanel) compact() bool {
@@ -332,7 +338,9 @@ func (p *terminalPanel) body() {
 		if g == nil {
 			return
 		}
-		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(s.Palette.Background)).Children(func() {
+		controls := ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(s.Palette.Background))
+		g.controlsFocused = controls.FocusWithin
+		controls.Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Gap(4), s.Padding(4), s.Align(s.Center)).Children(func() {
 				ui.Row().Style(s.Overflow(s.ScrollX), s.MinWidth(0), s.Grow(1)).Children(func() {
 					ui.DynamicOnFunc(g.tabs.Get, func(tabs []*shellTab) {

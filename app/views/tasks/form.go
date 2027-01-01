@@ -122,10 +122,30 @@ func (p *Page) finishEdit(id string) {
 	p.message.Set("")
 }
 
+func (p *Page) trackInput(input editorInput) {
+	if p.inputs == nil {
+		p.inputs = make(map[editorInput]bool)
+	}
+	p.inputs[input] = true
+	ui.OnCleanup(func() { delete(p.inputs, input) })
+}
+
+// Composing also covers menu commands that bypass normal text key dispatch.
+func (p *Page) Composing() bool {
+	for input := range p.inputs {
+		if input.Focused() && input.Composing() {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Page) editor(f *form) {
 	field := func(name string, value *ui.Signal[string]) {
 		ui.Text(name)
-		ui.TextInput(value).Label(name).Disabled(p.busy)
+		input := ui.TextInput(value)
+		p.trackInput(input)
+		input.Label(name).Disabled(p.busy)
 	}
 	ui.Show(func() bool { return f.preview.Get() == nil }, func() {
 		field("任务名称", f.name)
@@ -158,7 +178,9 @@ func (p *Page) editor(f *form) {
 			return labels
 		}).Label("任务模型").Disabled(p.busy)
 		ui.Text("提示词 · 作为纯文本发送")
-		ui.TextArea(f.prompt).Lines(3, 8).Label("提示词").Disabled(p.busy)
+		input := ui.TextArea(f.prompt)
+		p.trackInput(input)
+		input.Lines(3, 8).Label("提示词").Disabled(p.busy)
 		ui.SelectNamed(f.frequency, []string{"hourly", "daily", "custom"}, func(v string) string {
 			return map[string]string{"hourly": "每隔 1 小时", "daily": "每天", "custom": "自定义 Cron"}[v]
 		}).Label("周期").Disabled(p.busy)

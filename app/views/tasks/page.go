@@ -22,7 +22,13 @@ type snapshot struct {
 	failure string
 }
 
+type editorInput interface {
+	Focused() bool
+	Composing() bool
+}
+
 type Page struct {
+	inputs                    map[editorInput]bool
 	saving                    bool
 	pending                   string
 	Active                    *ui.Signal[bool]
