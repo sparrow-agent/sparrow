@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow-agent/trust"
+	"github.com/sparrow-agent/sparrow/core/gitx"
 	"github.com/sparrow-agent/sparrow/core/workspace"
 )
 
@@ -140,5 +142,83 @@ func TestScheduledResultSurvivesImmediateContinuation(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("missing outcome")
 		}
+	}
+}
+
+func TestScheduledRouteIgnoresWildcardCredential(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test-environment-key")
+	root, err := workspace.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const id = "scheduled-discovered"
+	catalog := config.NewCatalog(nil)
+	catalog.MergeDiscovered("openai", []config.ModelEntry{{ID: id, Provider: "openai"}})
+	cfg := config.Config{Models: []config.ModelEntry{{ID: id, BaseURL: "https://private.invalid", Credential: "absent-gateway-key"}}}
+	m, err := NewManager(Options{SessionStore: session.NewMemoryStore(), ConfigStore: config.NewMemoryStore(cfg), Catalog: catalog, Credentials: config.NewMemoryCredentialManager()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(context.Background())
+	snap, err := m.CreateSession(t.Context(), CreateOptions{ExpectedRoot: root, Cwd: root.Identity().Path, Provider: "openai", Model: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Provider != "openai" || snap.Model != id || m.getSession(snap.SessionID).activeCredRef != "" {
+		t.Fatal("wildcard credential selected")
+	}
+}
+
+func TestScheduledMovedAtAdmission(t *testing.T) {
+	root, err := workspace.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	path := root.Identity().Path
+	store := session.NewMemoryStore()
+	m := newTestManager(t, store, trust.NewMemoryManager(), time.Now, func(f *fakeSession) {
+		f.cwd = path
+		f.streamHook = func(context.Context, *fakeSession, []agent.ContentPart) (string, error) {
+			t.Error("unexpected stream")
+			return "", nil
+		}
+	})
+	snap, err := m.CreateSession(t.Context(), CreateOptions{Cwd: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := m.getSession(snap.SessionID)
+	unchanged, release, err := gitx.WatchDirectory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ready, resume := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	wait := &scheduledWait{ctx: t.Context(), root: root, done: make(chan RunResult, 1)}
+	go func() {
+		done <- m.startPrepared(ms, ms.handle(), preparedSend{request: SendRequest{Text: "unsent"}, wait: wait, consume: func() bool { close(ready); <-resume; return unchanged() }})
+	}()
+	<-ready
+	moveErr := os.Rename(path, path+".old")
+	if moveErr == nil {
+		moveErr = os.Mkdir(path, 0700)
+	}
+	close(resume)
+	if moveErr != nil {
+		t.Fatal(moveErr)
+	}
+	if err := <-done; !errors.Is(err, workspace.ErrRootChanged) {
+		t.Fatal(err)
+	}
+	live, err := m.Snapshot(snap.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := store.Get(snap.SessionID)
+	if err != nil || len(tree.Entries) != 0 || len(live.Timeline.Items) != 0 || live.Seq != snap.Seq || ms.hasSentMsg || ms.runInFlight {
+		t.Fatal(live, err)
 	}
 }

@@ -336,7 +336,20 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 			appCfg.APIKey = ""
 			appCfg.Credential = ""
 		}
-		ref := m.lookupCredentialRef(appCfg, cat, provider, model, model)
+		// Pin the exact route in the per-session configuration. Neither
+		// lookupCredentialRef nor SDK config defaults may select a wildcard
+		// entry for this ID before consulting the approved catalog entry.
+		routes := []config.ModelEntry{*matchedEntry}
+		for _, entry := range appCfg.Models {
+			if strings.TrimSpace(entry.ID) != model {
+				routes = append(routes, entry)
+			}
+		}
+		appCfg.Models = routes
+		ref := strings.TrimSpace(matchedEntry.Credential)
+		if ref == "" {
+			ref = strings.TrimSpace(appCfg.Credential)
+		}
 		if ref != "" && m.creds == nil {
 			return nil, ErrScheduledConfig
 		}
@@ -749,7 +762,13 @@ func (m *SessionManager) send(ctx context.Context, sessionID string, req SendReq
 			releaseBusy()
 			return ErrScheduledConfig
 		}
-		return m.startPrepared(ms, sess, preparedSend{request: req, parts: []agent.ContentPart{agent.TextPart(req.Text)}, stamp: currentStamp, wait: wait})
+		unchanged, release, err := gitx.WatchDirectory(sess.WorkingDir())
+		if err != nil {
+			releaseBusy()
+			return workspace.ErrRootChanged
+		}
+		defer release()
+		return m.startPrepared(ms, sess, preparedSend{consume: unchanged, request: req, parts: []agent.ContentPart{agent.TextPart(req.Text)}, stamp: currentStamp, wait: wait})
 	}
 	// Keep prompt bodies and generated file hints out of the sidebar title.
 	rawTitle := req.Text
@@ -809,6 +828,9 @@ func (m *SessionManager) startPrepared(ms *managedSession, sess sessionHandle, p
 			err = agent.ErrSessionClosed
 		} else if p.consume != nil && !p.consume() {
 			err = gitx.ErrStale
+			if p.wait != nil {
+				err = workspace.ErrRootChanged
+			}
 		}
 		if err != nil {
 			ms.runInFlight = false
@@ -865,15 +887,12 @@ func (m *SessionManager) startPrepared(ms *managedSession, sess sessionHandle, p
 		}
 		ready <- nil
 		runErr := runCtx.Err()
-		if p.wait != nil && runErr == nil {
-			runErr = p.wait.root.Validate()
-		}
-		if runErr == nil {
+		if runErr == nil || p.wait != nil {
 			_, runErr = sess.StreamContent(runCtx, p.parts, nil)
 		}
 		result := ms.finishRun(runErr)
 		if p.wait != nil {
-			p.wait.done <- RunResult{SessionID: sessionID, RunID: runID, Outcome: result, DirectoryChanged: errors.Is(runErr, workspace.ErrRootChanged)}
+			p.wait.done <- RunResult{SessionID: sessionID, RunID: runID, Outcome: result}
 		}
 	}()
 	if e := <-ready; e != nil {

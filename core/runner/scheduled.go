@@ -13,10 +13,9 @@ import (
 var ErrScheduledConfig = errors.New("定时任务的模型或配置已变化")
 
 type RunResult struct {
-	SessionID        string
-	RunID            uint64
-	Outcome          RunOutcome
-	DirectoryChanged bool
+	SessionID string
+	RunID     uint64
+	Outcome   RunOutcome
 }
 
 type scheduledWait struct {
@@ -43,6 +42,11 @@ func (m *SessionManager) SendScheduled(ctx context.Context, id, prompt string, o
 // credentials check only this provider's config or environment, never another
 // model's credential reference.
 func scheduledKeyAvailable(cfg config.Config, provider string) bool {
+	// These SDK local routes support keyless inference.
+	switch strings.ToLower(provider) {
+	case "ollama", "llama.cpp", "llamacpp":
+		return true
+	}
 	if cfg.Provider == provider && strings.TrimSpace(cfg.APIKey) != "" {
 		return true
 	}

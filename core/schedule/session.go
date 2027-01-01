@@ -53,9 +53,6 @@ func SessionExecutor(m Sessions) Executor {
 		if result.SessionID != id || result.RunID == 0 {
 			return id, ErrExecution
 		}
-		if result.DirectoryChanged {
-			return id, ErrDirectory
-		}
 		switch result.Outcome {
 		case runner.RunCompleted:
 			return id, nil
