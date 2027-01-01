@@ -39,10 +39,14 @@ def version_key(version):
     return tuple(map(int, core.split("."))) + (not beta, int(beta or 0))
 
 
+def permissions(path):
+    return path.stat().st_mode & 0o777
+
+
 def bundle(directory, version):
     app = directory / "Sparrow.app"
     binary = app / "Contents/MacOS/Sparrow"
-    require(binary.is_file() and os.access(binary, os.X_OK), "missing executable")
+    require(binary.is_file() and permissions(binary) & 0o100 and os.access(binary, os.X_OK), "missing executable")
     for key, value in {"CFBundleIdentifier": "dev.sparrow-agent.sparrow",
                        "CFBundleShortVersionString": version}.items():
         actual = run("/usr/libexec/PlistBuddy", "-c", f"Print :{key}", app / "Contents/Info.plist")
@@ -51,6 +55,7 @@ def bundle(directory, version):
     library = app / "Contents/Resources/libghostty-vt.dylib"
     require(library.is_file() and library.resolve() == app.resolve() / "Contents/Resources/libghostty-vt.dylib",
             "missing or redirected libghostty-vt.dylib")
+    require(permissions(library) & 0o400, "unreadable terminal library")
     require(run("lipo", "-archs", library) == "arm64", "expected arm64 libghostty-vt.dylib")
     run("codesign", "--verify", "--strict", library)
     run("codesign", "--verify", "--deep", "--strict", app)
@@ -86,6 +91,7 @@ def check_archive(app, archive):
                 continue
             require(member.isfile() and path.is_file() and member.size == path.stat().st_size,
                     f"invalid update file: {member.name}")
+            require(member.mode & 0o777 == permissions(path), f"update permissions differ: {member.name}")
             with tar.extractfile(member) as stream:
                 digest = hashlib.sha256()
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -105,6 +111,9 @@ def final_assets(directory, version, signed):
             path = installed / relative
             require(path.is_file() and path.resolve() == installed.resolve() / relative and
                     sha(path) == sha(app / relative), f"missing or different DMG file: {relative}")
+            require(permissions(path) == permissions(app / relative), f"DMG permissions differ: {relative}")
+        require(permissions(installed / "Contents/MacOS/Sparrow") & 0o100, "DMG executable not runnable")
+        require(permissions(installed / library) & 0o400, "DMG library not readable")
         run("codesign", "--verify", "--deep", "--strict", installed)
         run("codesign", "--verify", "--strict", installed / library)
         require(run("lipo", "-archs", installed / library) == "arm64", "wrong DMG library architecture")

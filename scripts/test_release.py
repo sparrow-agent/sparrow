@@ -140,6 +140,36 @@ class PackageTests(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, "update"):
                         r.final_assets(self.dir, self.version, True)
 
+    def test_final_executable_mode(self):
+        app = self.dir / "Sparrow.app"
+        executable = "Contents/MacOS/Sparrow"
+        library = "Contents/Resources/libghostty-vt.dylib"
+        mounted = self.dir.parent / "mounted/Sparrow.app"
+        for root in (app, mounted):
+            for name in (executable, library, "Contents/Info.plist"):
+                file = root / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b"identical")
+                file.chmod(0o755 if name == executable else 0o644)
+        (mounted / executable).chmod(0o644)
+        with patch.object(r, "mounted_image", return_value=nullcontext(mounted)):
+            with self.assertRaisesRegex(SystemExit, "DMG permissions differ"):
+                r.final_assets(self.dir, self.version, False)
+
+        def strip_execute(member):
+            if member.name == "Sparrow.app/" + executable:
+                member.mode = 0o644
+            return member
+
+        archive = self.dir / self.archive
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(app, arcname="Sparrow.app", filter=strip_execute)
+        self.manifest["size"] = archive.stat().st_size
+        self.checksums()
+        self.verify()
+        with self.assertRaisesRegex(SystemExit, "update permissions differ"):
+            r.final_assets(self.dir, self.version, True)
+
     def test_build_guards(self):
         for args in (["--snapshot", "--platform", "darwin/amd64"],
                      ["--upload", "--version", "v0.1.0-beta.1"],

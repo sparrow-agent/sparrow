@@ -40,7 +40,7 @@ PR 和 main push 仅运行 Ubuntu 检查，包括 Apple Silicon 交叉编译和�
 
 ## Stage 5 macOS 回归
 
-快照与上传前均校验 Contents/Resources/libghostty-vt.dylib 为包内普通文件、arm64 且签名有效。自动只读挂载最终 DMG，对照构建目录核验库、主程序和 Info.plist 的摘要，复核架构与签名后推出。上传前逐项比对全量更新归档和已验签应用，拒绝异常路径、链接、缺失、重复或内容不同的文件，全程不解压到磁盘。make release-snapshot 在挂载期间对镜像内应用执行 `bash scripts/check-terminal-bundle.sh`。脚本在临时副本中替换主程序为 Go 测试，清空环境并隔离 HOME，检查 LibraryPath、加载动态库、启动登录 Shell 并验证目录和退出码。系统提供 sandbox-exec 时仅对探针及其子进程禁网，缺少该命令时单独记录离线检查待验。开发缓存或 MYGO_GHOSTTY_VT 不能作为通过依据。失败时检查锁定的 MyGo 插件和构建日志，重新构建整包，禁止手工补库。
+快照与上传前均校验 Contents/Resources/libghostty-vt.dylib 为包内普通文件、arm64 且签名有效。自动只读挂载最终 DMG，对照构建目录核验库、主程序和 Info.plist 的摘要与权限，复核架构与签名后推出。上传前逐项比对全量更新归档和已验签应用，拒绝异常路径、链接、缺失、重复、权限或内容不同的文件，全程不解压到磁盘。make release-snapshot 在挂载期间对镜像内应用执行 `bash scripts/check-terminal-bundle.sh`。脚本在临时副本中替换主程序为 Go 测试，清空环境并隔离 HOME，检查 LibraryPath、加载动态库、启动登录 Shell 并验证目录和退出码。系统提供 sandbox-exec 时仅对探针及其子进程禁网，缺少该命令时单独记录离线检查待验。开发缓存或 MYGO_GHOSTTY_VT 不能作为通过依据。失败时检查锁定的 MyGo 插件和构建日志，重新构建整包，禁止手工补库。
 
 | 范围 | 操作与证据 |
 | --- | --- |
@@ -58,4 +58,4 @@ PR 和 main push 仅运行 Ubuntu 检查，包括 Apple Silicon 交叉编译和�
 - 只读挂载镜像后，应用和库均通过 codesign 校验，lipo 报告 arm64，动态库与构建输出逐字节一致。镜像中应用的临时副本在空 HOME、禁网环境通过 TestBundleLogin。已推出镜像。
 - 单独运行锁定版本 MyGo 的 TestUpdater、TestUpdaterDelta、TestUpdaterCanceledBeforeCommit、TestUpdaterRollback，验签拒绝、增量回退、提交前取消和启动回滚通过。上述用例使用框架测试数据，未安装或发布两个真实 Sparrow 版本。
 
-评审后增加最终资产检查，发布工具共 17 项测试通过。在独立工作树使用测试标识和一次性临时密钥生成 MyGo Beta 全量归档。归档逐项比对和只读 DMG 检查通过。反例覆盖重新生成一致校验和后仍缺库或内容不同，以及链接、越界路径和重复条目。未上传测试资产，未执行真实更新。
+评审后增加最终资产检查，发布工具共 18 项测试通过。在独立工作树使用测试标识和一次性临时密钥生成 MyGo Beta 全量归档。归档逐项比对和只读 DMG 检查通过。反例覆盖重新生成一致校验和后仍缺库或内容不同，以及主程序丢失执行权限、链接、越界路径和重复条目。未上传测试资产，未执行真实更新。
