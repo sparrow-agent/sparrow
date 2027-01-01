@@ -1,4 +1,6 @@
 import json
+import tarfile
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import subprocess
@@ -86,6 +88,57 @@ class PackageTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 r.bundle(self.dir, self.version)
             run.assert_called_with("codesign", "--verify", "--strict", lib)
+
+    def test_final_dmg_library(self):
+        relative = Path("Contents/Resources/libghostty-vt.dylib")
+        staged = self.dir / "Sparrow.app" / relative
+        staged.parent.mkdir(parents=True)
+        staged.write_bytes(b"abc")
+        mounted = self.dir.parent / "mounted/Sparrow.app"
+        lib = mounted / relative
+        lib.parent.mkdir(parents=True)
+        with patch.object(r, "mounted_image", return_value=nullcontext(mounted)):
+            for content in (None, b"xyz"):
+                if content:
+                    lib.write_bytes(content)
+                (self.dir / f"sparrow-{self.version}-arm64.dmg").write_bytes(content or b"missing")
+                self.checksums()
+                self.verify()
+                with self.assertRaisesRegex(SystemExit, "DMG file"):
+                    r.final_assets(self.dir, self.version, False)
+
+    def test_final_update_library(self):
+        staged = self.dir / "Sparrow.app"
+        lib = staged / "Contents/Resources/libghostty-vt.dylib"
+        lib.parent.mkdir(parents=True)
+        archive = self.dir / self.archive
+        for case in ("ok", "missing", "different", "link", "escape", "duplicate"):
+            with self.subTest(case=case):
+                lib.write_bytes(b"abc")
+                if case == "missing":
+                    lib.unlink()
+                elif case == "different":
+                    lib.write_bytes(b"xyz")
+                elif case == "link":
+                    lib.unlink()
+                    lib.symlink_to("/outside")
+                with tarfile.open(archive, "w:gz") as tar:
+                    tar.add(staged, arcname="Sparrow.app")
+                    if case == "escape":
+                        tar.addfile(tarfile.TarInfo("../outside"))
+                    if case == "duplicate":
+                        tar.add(lib, arcname=lib.relative_to(self.dir).as_posix())
+                if lib.is_symlink():
+                    lib.unlink()
+                lib.write_bytes(b"abc")
+                self.manifest["size"] = archive.stat().st_size
+                self.checksums()
+                self.verify()
+                if case == "ok":
+                    r.check_archive(staged, archive)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "update"):
+                        r.final_assets(self.dir, self.version, True)
 
     def test_build_guards(self):
         for args in (["--snapshot", "--platform", "darwin/amd64"],
