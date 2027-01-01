@@ -125,11 +125,16 @@ func (t *Tab) Start(target workspace.TerminalTarget) bool {
 		t.State.Set(State{Phase: Failed, Err: errors.New("请从原会话启动终端")})
 		return false
 	}
+	release, err := workspace.AdmitTerminal(t.session)
+	if err != nil {
+		t.State.Set(State{Phase: Failed, Err: err})
+		return false
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &attempt{Context: ctx, cancel: cancel, done: make(chan struct{})}
 	t.current = a
 	t.State.Set(State{Phase: Starting})
-	go t.run(a, target)
+	go t.run(a, target, release)
 	return true
 }
 
@@ -151,9 +156,10 @@ func (t *Tab) Close() <-chan struct{} {
 	return a.done
 }
 
-func (t *Tab) run(a *attempt, target workspace.TerminalTarget) {
+func (t *Tab) run(a *attempt, target workspace.TerminalTarget, release func()) {
 	var final State
 	defer func() {
+		release()
 		close(a.done)
 		t.post(func() {
 			if t.current != a {

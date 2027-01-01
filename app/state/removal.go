@@ -19,8 +19,8 @@ type treeRegistry interface {
 // Copy strings only. Resolve aliases and check ancestry on the worker.
 func (a *AppStore) DirectoryUses(window int) ([]DirectoryUse, error) {
 	// A shell can cd outside its launch directory at any time.
-	if a.HasActiveTerminal != nil && a.HasActiveTerminal("") {
-		return nil, fmt.Errorf("请先关闭窗口 %d 的活动终端，再移除工作树", window)
+	if workspace.HasActiveTerminals() {
+		return nil, workspace.ErrActiveTerminal
 	}
 	c := a.Composer
 	a.Chat.bufMu.Lock()

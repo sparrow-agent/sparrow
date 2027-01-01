@@ -206,12 +206,6 @@ func (d *desktop) configure(w *workspace) {
 		return true
 	}
 	a.Sidebar.RouteDelete = func(summary *session.Summary) bool {
-		for _, other := range d.windows {
-			if other.store != nil && other.store.HasActiveTerminal != nil && other.store.HasActiveTerminal(summary.ID) {
-				w.ctx.Toast("请先关闭此会话的活动终端")
-				return true
-			}
-		}
 		target := d.owner(summary.ID)
 		if target == nil || target == w {
 			return false

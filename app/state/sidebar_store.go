@@ -16,6 +16,7 @@ import (
 	"github.com/sparrow-agent/sparrow/core/projects"
 	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/timeline"
+	"github.com/sparrow-agent/sparrow/core/workspace"
 )
 
 // SidebarRunner is the minimal runner interface consumed by SidebarState.
@@ -774,8 +775,17 @@ func (s *SidebarState) ConfirmDelete(summary *session.Summary) {
 		return
 	}
 	sid := summary.ID
+	finish, err := workspace.ReserveSessionDeletion(sid)
+	if err != nil {
+		if c := s.uiContext(); c != nil {
+			c.Toast(err.Error())
+		}
+		return
+	}
 	go func() {
-		if err := s.runner.DeleteSession(s.baseCtx, sid); err != nil {
+		err := s.runner.DeleteSession(s.baseCtx, sid)
+		finish(err == nil)
+		if err != nil {
 			errMsg := err.Error()
 			s.postUI(func() {
 				s.ErrorMsg.Set("删除会话失败：" + errMsg)

@@ -23,6 +23,11 @@ func ReserveRemoval() (func(), error) {
 	if !directoryGate.TryLock() {
 		return nil, ErrRemoving
 	}
+	// A shell can cd anywhere. Exclude new attempts until Git finishes.
+	if HasActiveTerminals() {
+		directoryGate.Unlock()
+		return nil, ErrActiveTerminal
+	}
 	return directoryGate.Unlock, nil
 }
 
@@ -58,4 +63,66 @@ func CheckUses(target string, uses []Use) error {
 		}
 	}
 	return nil
+}
+
+// Terminal attempts outlive their windows. Keep only counts and session IDs,
+// never UI references. A successful delete leaves a tombstone for stale UI
+// snapshots in other windows until process exit (session IDs are unique).
+var terminalGate = struct {
+	sync.Mutex
+	active   map[string]int
+	deleting map[string]bool
+}{active: make(map[string]int), deleting: make(map[string]bool)}
+
+var ErrActiveTerminal = errors.New("请先关闭活动终端并等待清理完成")
+
+// AdmitTerminal registers synchronously before starting the worker. Release
+// only once the PTY is gone, even when the originating window was destroyed.
+func AdmitTerminal(id string) (func(), error) {
+	leave, err := Admit()
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
+	terminalGate.Lock()
+	defer terminalGate.Unlock()
+	if terminalGate.deleting[id] {
+		return nil, errors.New("会话正在删除或已删除")
+	}
+	terminalGate.active[id]++
+	return sync.OnceFunc(func() {
+		terminalGate.Lock()
+		defer terminalGate.Unlock()
+		terminalGate.active[id]--
+		if terminalGate.active[id] == 0 {
+			delete(terminalGate.active, id)
+		}
+	}), nil
+}
+
+// ReserveSessionDeletion precedes launching the asynchronous delete. Never
+// wait for a Shell on the UI thread; the user can close it and retry.
+func ReserveSessionDeletion(id string) (finish func(success bool), err error) {
+	terminalGate.Lock()
+	defer terminalGate.Unlock()
+	if terminalGate.active[id] > 0 {
+		return nil, ErrActiveTerminal
+	}
+	if terminalGate.deleting[id] {
+		return nil, errors.New("会话正在删除或已删除")
+	}
+	terminalGate.deleting[id] = true
+	return func(success bool) {
+		if !success {
+			terminalGate.Lock()
+			delete(terminalGate.deleting, id)
+			terminalGate.Unlock()
+		}
+	}, nil
+}
+
+func HasActiveTerminals() bool {
+	terminalGate.Lock()
+	defer terminalGate.Unlock()
+	return len(terminalGate.active) > 0
 }

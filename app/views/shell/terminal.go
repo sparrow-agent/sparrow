@@ -49,7 +49,7 @@ func newTerminalPanel(c *ui.Context, a *state.AppStore) *terminalPanel {
 		confirm: ui.NewSignal[*shellTab](nil),
 		focused: func() bool { return false },
 	}
-	a.HasActiveTerminal = p.active
+	a.ForgetTerminals = p.forget
 	ui.OnCleanup(func() {
 		p.disposed = true
 		for _, g := range p.groups.Peek() {
@@ -76,19 +76,20 @@ func newTerminalPanel(c *ui.Context, a *state.AppStore) *terminalPanel {
 	return p
 }
 
-func (p *terminalPanel) active(session string) bool {
-	for id, g := range p.groups.Peek() {
-		if session != "" && id != session {
-			continue
-		}
-		for _, t := range g.tabs.Peek() {
-			switch t.State.Peek().Phase {
-			case terminal.Starting, terminal.Running, terminal.Closing:
-				return true
-			}
-		}
+func (p *terminalPanel) forget(id string) {
+	groups := maps.Clone(p.groups.Peek())
+	g := groups[id]
+	if g == nil {
+		return
 	}
-	return false
+	if t := p.confirm.Peek(); t != nil && t.group == g {
+		p.confirm.Set(nil)
+	}
+	for _, t := range g.tabs.Peek() {
+		t.Dispose()
+	}
+	delete(groups, id)
+	p.groups.Set(groups)
 }
 
 func (p *terminalPanel) current() *terminalGroup { return p.groups.Get()[p.app.Chat.SessionID.Get()] }
@@ -216,6 +217,9 @@ func (p *terminalPanel) close(t *shellTab) {
 				return
 			}
 			g := t.group
+			if p.groups.Peek()[g.id] != g {
+				return
+			}
 			tabs := slices.Clone(g.tabs.Peek())
 			i := slices.Index(tabs, t)
 			if i < 0 {

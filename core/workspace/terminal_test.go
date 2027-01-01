@@ -22,3 +22,36 @@ func TestTerminalDirectory(t *testing.T) {
 		}
 	}
 }
+
+func TestTerminalReservations(t *testing.T) {
+	id := t.TempDir()
+	first, err := AdmitTerminal(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := AdmitTerminal(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first()
+	if _, err = ReserveSessionDeletion(id); err == nil {
+		t.Fatal("second tab ignored")
+	}
+	second()
+	finish, err := ReserveSessionDeletion(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish(true)
+	if _, err = AdmitTerminal(id); err == nil {
+		t.Fatal("stale snapshot after success")
+	}
+	leave, err := ReserveRemoval()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer leave()
+	if _, err = AdmitTerminal("other"); err == nil {
+		t.Fatal("started during removal")
+	}
+}

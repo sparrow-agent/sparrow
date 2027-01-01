@@ -11,6 +11,7 @@ import (
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
+	"github.com/sparrow-agent/sparrow/core/workspace"
 )
 
 func TestTerminalPanel(t *testing.T) {
@@ -174,7 +175,8 @@ func TestNativeTerminalPanel(t *testing.T) {
 			term.Send([]byte("cd /\r"))
 		}
 	}
-	if !p.app.HasActiveTerminal("first") {
+	if finish, err := workspace.ReserveSessionDeletion("first"); err == nil {
+		finish(false)
 		t.Fatal("hidden activity lost")
 	}
 	if _, err := p.app.DirectoryUses(1); err == nil {

@@ -26,7 +26,7 @@ var _ AppRunner = (*runner.SessionManager)(nil)
 // AppStore wires together SidebarState, ChatState, and ComposerState
 // for the desktop shell window.
 type AppStore struct {
-	HasActiveTerminal func(session string) bool // empty session checks every tab in this window
+	ForgetTerminals func(session string)
 
 	CanBindCreated func(string) bool
 	Runner         AppRunner
@@ -70,6 +70,9 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 	}
 
 	onSessionDeleted := func(sessionID string) {
+		if app.ForgetTerminals != nil {
+			app.ForgetTerminals(sessionID)
+		}
 		app.Chat.cancelOpening(sessionID)
 		if app.prevSessionID == sessionID {
 			app.prevSessionID = ""

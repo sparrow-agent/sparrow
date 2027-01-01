@@ -227,3 +227,48 @@ func TestDirectorySwapDuringLookup(t *testing.T) {
 		})
 	}
 }
+
+func TestDisposeHoldsReservationsThroughCleanup(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS login guard")
+	}
+	tab, target, posts := fixture(t)
+	p := &fakeProcess{make(chan struct{}), make(chan struct{}), 0}
+	tab.spawn = func(native.Options) (process, error) { return p, nil }
+	if !tab.Start(target) {
+		t.Fatal("not started")
+	}
+	receive(t, posts)()
+	done := tab.current.done
+	tab.Dispose()
+	receive(t, p.closed)
+	if stop, err := workspace.ReserveRemoval(); !errors.Is(err, workspace.ErrActiveTerminal) {
+		if stop != nil {
+			stop()
+		}
+		t.Fatal("removal during cleanup", err)
+	}
+	if stop, err := workspace.ReserveSessionDeletion(target.SessionID); !errors.Is(err, workspace.ErrActiveTerminal) {
+		if stop != nil {
+			stop(false)
+		}
+		t.Fatal("delete during cleanup", err)
+	}
+	close(p.done)
+	receive(t, done)
+	// No window posts have been delivered since disposal.
+	stop, err := workspace.ReserveRemoval()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	finish, err := workspace.ReserveSessionDeletion(target.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish(false)
+	other, _, _ := fixture(t)
+	if other.Start(target) || other.Start(target) {
+		t.Fatal("started or retried during deletion")
+	}
+}
