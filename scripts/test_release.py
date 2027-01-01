@@ -63,6 +63,30 @@ class PackageTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "arm64"):
                 r.bundle(self.dir, self.version)
 
+    def test_terminal_library(self):
+        contents = self.dir / "Sparrow.app/Contents"
+        exe = contents / "MacOS/Sparrow"
+        exe.parent.mkdir(parents=True)
+        exe.touch(mode=0o755)
+        lib = contents / "Resources/libghostty-vt.dylib"
+        lib.parent.mkdir()
+        info = ["dev.sparrow-agent.sparrow", self.version, "arm64"]
+        for redirect in (False, True):
+            if redirect:
+                lib.symlink_to(exe)
+            with patch.object(r, "run", side_effect=info):
+                with self.assertRaisesRegex(SystemExit, "missing or redirected"):
+                    r.bundle(self.dir, self.version)
+        lib.unlink()
+        lib.touch()
+        with patch.object(r, "run", side_effect=info + ["x86_64"]):
+            with self.assertRaisesRegex(SystemExit, "arm64 libghostty"):
+                r.bundle(self.dir, self.version)
+        with patch.object(r, "run", side_effect=info + ["arm64", subprocess.CalledProcessError(1, "codesign")]) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                r.bundle(self.dir, self.version)
+            run.assert_called_with("codesign", "--verify", "--strict", lib)
+
     def test_build_guards(self):
         for args in (["--snapshot", "--platform", "darwin/amd64"],
                      ["--upload", "--version", "v0.1.0-beta.1"],

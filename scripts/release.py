@@ -45,6 +45,11 @@ def bundle(directory, version):
         actual = run("/usr/libexec/PlistBuddy", "-c", f"Print :{key}", app / "Contents/Info.plist")
         require(actual == value, f"unexpected {key}: {actual}")
     require(run("lipo", "-archs", binary) == "arm64", "expected arm64")
+    library = app / "Contents/Resources/libghostty-vt.dylib"
+    require(library.is_file() and library.resolve() == app.resolve() / "Contents/Resources/libghostty-vt.dylib",
+            "missing or redirected libghostty-vt.dylib")
+    require(run("lipo", "-archs", library) == "arm64", "expected arm64 libghostty-vt.dylib")
+    run("codesign", "--verify", "--strict", library)
     run("codesign", "--verify", "--deep", "--strict", app)
     run("hdiutil", "verify", directory / f"sparrow-{version}-arm64.dmg")
 

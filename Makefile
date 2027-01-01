@@ -80,3 +80,4 @@ release-check: ## Test release guards and validate metadata
 
 release-snapshot: ## Build and verify a local unsigned-update snapshot
 	bash scripts/release-build.sh --snapshot --platform darwin/arm64
+	bash scripts/check-terminal-bundle.sh
