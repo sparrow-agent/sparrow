@@ -2,7 +2,7 @@
   "name": "Sparrow",
   "slug": "sparrow",
   "identifier": "dev.sparrow-agent.sparrow",
-  "version": "0.1.0-beta.1",
+  "version": "0.1.0",
   "main": "./cmd/sparrow-desktop",
   "out": "dist",
   "macos": {
