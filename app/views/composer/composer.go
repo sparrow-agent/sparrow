@@ -54,10 +54,15 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 		if area != nil && area.Valid() {
 			area.Focus()
 		}
+	}, func() (bool, bool) {
+		if area == nil || !area.Valid() || !area.Focused() {
+			return false, false
+		}
+		return true, area.Composing()
 	})
 	ui.OnCleanup(func() {
 		unmounted.Store(true)
-		composer.RegisterFocus(nil)
+		composer.RegisterFocus(nil, nil)
 	})
 
 	pickDraftDir := func() {

@@ -35,6 +35,7 @@ type terminalGroup struct {
 	selected           *ui.Signal[int]
 	visible, maximized *ui.Signal[bool]
 	serial             int
+	returnInput        bool
 }
 
 type shellTab struct {
@@ -104,6 +105,9 @@ func (p *terminalPanel) forget(id string) {
 func (p *terminalPanel) current() *terminalGroup { return p.groups.Get()[p.app.Chat.SessionID.Get()] }
 
 func (p *terminalPanel) visible() *terminalGroup {
+	if p.app.ScheduleVisible != nil && p.app.ScheduleVisible.Get() {
+		return nil
+	}
 	if g := p.current(); g != nil && g.visible.Get() {
 		return g
 	}
@@ -134,11 +138,16 @@ func (p *terminalPanel) toggle() {
 	if p.c.FocusInOverlay() || p.disposed || p.app.Draining.Peek() {
 		return
 	}
+	focused, composing := p.app.Composer.InputState()
+	if composing {
+		return
+	}
 	if p.visible() != nil {
 		p.hide(true)
 		return
 	}
 	if g := p.current(); g != nil {
+		g.returnInput = focused
 		g.visible.Set(true)
 		return
 	}
@@ -147,11 +156,12 @@ func (p *terminalPanel) toggle() {
 		return
 	}
 	g := &terminalGroup{
-		id:        target.SessionID,
-		tabs:      ui.NewSignalFunc([]*shellTab{}, nil),
-		selected:  ui.NewSignal(0),
-		visible:   ui.NewSignal(true),
-		maximized: ui.NewSignal(false),
+		id:          target.SessionID,
+		returnInput: focused,
+		tabs:        ui.NewSignalFunc([]*shellTab{}, nil),
+		selected:    ui.NewSignal(0),
+		visible:     ui.NewSignal(true),
+		maximized:   ui.NewSignal(false),
 	}
 	groups := maps.Clone(p.groups.Peek())
 	groups[g.id] = g
@@ -160,22 +170,26 @@ func (p *terminalPanel) toggle() {
 }
 
 func (p *terminalPanel) hide(focus bool) {
-	if g := p.visible(); g != nil {
+	if g := p.current(); g != nil && g.visible.Peek() {
 		g.visible.Set(false)
 		if focus {
-			p.returnFocus(g.id)
+			p.returnFocus(g)
 		}
 	}
 }
 
-func (p *terminalPanel) returnFocus(id string) {
+func (p *terminalPanel) returnFocus(g *terminalGroup) {
 	p.c.Post(func() {
-		if !p.disposed && p.app.Chat.SessionID.Peek() == id && p.visible() == nil && !p.c.FocusInOverlay() {
-			if p.filesActive != nil && p.filesActive() && p.restoreFiles != nil {
-				p.restoreFiles()
-			} else if p.restore != nil {
-				p.restore()
-			}
+		if p.disposed || p.app.Chat.SessionID.Peek() != g.id || p.visible() != nil || p.c.FocusInOverlay() || p.app.Draining.Peek() || (p.app.ScheduleVisible != nil && p.app.ScheduleVisible.Peek()) {
+			return
+		}
+
+		if p.filesActive != nil && p.filesActive() && p.restoreFiles != nil {
+			p.restoreFiles()
+		} else if g.returnInput {
+			p.app.Composer.FocusInput()
+		} else if p.restore != nil {
+			p.restore()
 		}
 	})
 }
@@ -244,7 +258,9 @@ func (p *terminalPanel) close(t *shellTab) <-chan struct{} {
 				groups := maps.Clone(p.groups.Peek())
 				delete(groups, g.id)
 				p.groups.Set(groups)
-				p.returnFocus(g.id)
+				if g.visible.Peek() {
+					p.returnFocus(g)
+				}
 				return
 			}
 			sel := g.selected.Peek()

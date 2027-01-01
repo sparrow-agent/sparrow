@@ -63,11 +63,40 @@ func TestTerminalPanel(t *testing.T) {
 	if !tt.Focused("终端") {
 		t.Error("focus did not return")
 	}
+	a.Composer.FocusInput()
+	tt.Frame()
+	tt.Compose("ni", 2)
+	tt.Key(0, ui.KeyEnter)
+	commands.OnTerminal()
+	tt.Frame()
+	if tt.HasText("收起") || !tt.Focused("Message composer") {
+		t.Fatal("IME interrupted")
+	}
+	tt.Compose("", 0)
+	tt.Key(ui.Ctrl, ui.KeyBackquote)
+	tt.Frame()
+	click("收起")
+	tt.Frame()
+	if !tt.Focused("Message composer") {
+		t.Fatal("composer focus lost")
+	}
 	tt.Key(ui.Ctrl, ui.KeyBackquote)
 	tt.Frame()
 	if !failed("1") {
 		t.Fatal(tt.Texts())
 	}
+	tt.Key(ui.Cmd, ui.KeyK)
+	tt.Frame()
+	if !a.Sidebar.SearchOpen.Peek() {
+		t.Fatal("search unavailable")
+	}
+	commands.OnTerminal()
+	tt.Frame()
+	if !failed("1") {
+		t.Fatal("menu toggled through overlay")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
 	click("工作区")
 	if !failed("1") {
 		t.Fatal(tt.Texts())
@@ -140,11 +169,17 @@ func TestNativeTerminalPanel(t *testing.T) {
 		r.sessions[id] = &runner.SessionSnapshot{SessionID: id, Cwd: dir, CwdInfo: info, Status: runner.SessionStatus{SessionID: id, State: runner.StateIdle}}
 	}
 	var p *terminalPanel
+	var searches, leaks int
 	tt := ui.NewTester(func() {
 		a := state.NewAppStore(r, stubProjects{}, config.NewCatalog(nil))
 		a.Bind(ui.Current())
 		ui.OnCleanup(a.Dispose)
 		p = newTerminalPanel(ui.Current(), a)
+		a.ScheduleVisible = ui.NewSignal(false)
+		ui.Shortcut(ui.Cmd, ui.KeyK, func() { searches++ })
+		ui.Shortcut(ui.Ctrl, ui.KeyC, func() { leaks++ })
+		ui.Shortcut(0, ui.KeyEscape, func() { leaks++ })
+		ui.Shortcut(0, ui.KeyEnter, func() { leaks++ })
 		p.layout(p.button)
 	}, 1200, 800)
 	defer func() {
@@ -175,6 +210,39 @@ func TestNativeTerminalPanel(t *testing.T) {
 			processes = append(processes, term.Done())
 			term.Send([]byte("cd /\r"))
 		}
+	}
+	if !p.focused() {
+		t.Fatal("terminal did not take focus")
+	}
+	// Sending Ctrl+C during login can terminate the shell before its first prompt.
+	ready := t.TempDir() + "/ready"
+	term := p.current().tabs.Peek()[1].State.Peek().Terminal
+	term.Send([]byte(": > '" + strings.ReplaceAll(ready, "'", "'\\''") + "'\r"))
+	waitShell(t, tt, func() bool { _, err := os.Stat(ready); return err == nil }, "shell ready")
+	tt.Key(ui.Ctrl, ui.KeyC)
+	tt.Key(0, ui.KeyEnter)
+	tt.Key(0, ui.KeyEscape)
+	tt.Key(ui.Cmd, ui.KeyK)
+	tt.Frame()
+	if searches != 1 || leaks != 0 {
+		t.Fatalf("search=%d leaked shell keys=%d", searches, leaks)
+	}
+	tt.Key(ui.Ctrl, ui.KeyBackquote)
+	tt.Frame()
+	if p.visible() != nil {
+		t.Fatal("terminal did not collapse")
+	}
+	p.toggle()
+	tt.Frame()
+	p.app.ScheduleVisible.Set(true)
+	tt.Frame()
+	if p.visible() != nil {
+		t.Fatal("terminal under task page")
+	}
+	p.app.ScheduleVisible.Set(false)
+	tt.Frame()
+	if !p.focused() {
+		t.Fatal("terminal focus not restored")
 	}
 	if finish, err := workspace.ReserveSessionDeletion("first"); err == nil {
 		finish(false)

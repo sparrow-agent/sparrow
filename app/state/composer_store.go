@@ -158,6 +158,7 @@ type ComposerState struct {
 	mu            sync.Mutex
 	ctx           *ui.Context
 	focusFn       func()
+	inputState    func() (focused, composing bool)
 	labelMap      map[string]config.ModelEntry
 	decodeThumbFn func(raw []byte, maxSide int) (ui.ImageSource, error)
 
@@ -459,15 +460,26 @@ func (s *ComposerState) Dispose() {
 	s.baseCancel()
 	s.mu.Lock()
 	s.ctx = nil
-	s.focusFn = nil
+	s.focusFn, s.inputState = nil, nil
 	s.mu.Unlock()
 }
 
 // RegisterFocus installs the callback used to focus the composer TextArea.
-func (s *ComposerState) RegisterFocus(fn func()) {
+func (s *ComposerState) RegisterFocus(fn func(), state func() (focused, composing bool)) {
 	s.mu.Lock()
-	s.focusFn = fn
+	s.focusFn, s.inputState = fn, state
 	s.mu.Unlock()
+}
+
+// InputState queries the mounted editor on the UI thread.
+func (s *ComposerState) InputState() (focused, composing bool) {
+	s.mu.Lock()
+	read := s.inputState
+	s.mu.Unlock()
+	if read == nil {
+		return false, false
+	}
+	return read()
 }
 
 // FocusInput focuses the composer input if mounted.
