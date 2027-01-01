@@ -21,7 +21,7 @@ type form struct {
 
 type confirmation struct {
 	config schedule.Config
-	times  [3]time.Time
+	ticket schedule.Confirmation
 }
 
 func (p *Page) edit(t *schedule.Task) {
@@ -92,30 +92,34 @@ func (p *Page) prepare(f *form) {
 			return schedule.ErrDirectory
 		}
 		c.Directory = d
-		base := time.Now()
-		if plan.Frequency == schedule.Hourly && f.previous != nil && f.previous.Plan == plan && f.previous.NextFireAt.After(base) {
-			base = f.previous.NextFireAt.Local().Add(-time.Hour)
-		}
-		times, err := plan.Preview(base)
-		if err != nil {
-			return err
-		}
-		confirm.config, confirm.times = c, times
-		return nil
+		confirm.config = c
+		confirm.ticket, err = p.jobs.PreviewEdit(f.previous, c)
+		return err
+
 	}, func() { f.preview.Set(confirm) })
 }
 
 func (p *Page) save(f *form, v *confirmation) {
+	if p.busy.Peek() || p.app.Draining.Peek() {
+		return
+	}
 	var task schedule.Task
+	p.saving = true
 	p.work(func() error {
 		var err error
-		if f.previous == nil {
-			task, err = p.jobs.Create(v.config)
-		} else {
-			task, err = p.jobs.UpdateCurrent(*f.previous, v.config)
-		}
+		task, err = p.jobs.Save(v.ticket)
 		return err
-	}, func() { p.draft.Set(nil); p.selected.Set(task.ID) })
+	}, func() { p.finishEdit(task.ID) })
+}
+
+func (p *Page) finishEdit(id string) {
+	if p.pending != "" {
+		id = p.pending
+		p.pending = ""
+	}
+	p.draft.Set(nil)
+	p.selected.Set(id)
+	p.message.Set("")
 }
 
 func (p *Page) editor(f *form) {
@@ -181,12 +185,13 @@ func (p *Page) editor(f *form) {
 		} else {
 			ui.Text("保存为停用 · 以下为启用后的时间预览")
 		}
-		for _, at := range v.times {
+		for _, at := range v.ticket.Times() {
 			ui.Text(at.Format("2006-01-02 15:04:05 MST -0700"))
 		}
+		ui.Text("保存时跳过尚未领取的过期时刻。新设每小时间隔从保存时起算。")
 		ui.Text("每次执行将新建会话，可能产生模型费用并调用工具。沿用目录信任与会话审批。隐藏窗口后仍会运行，完全退出后停止。")
 		components.ActionButton("确认保存", components.VariantPrimary, func() { p.save(f, v) }).Disabled(p.busy)
 		components.ActionButton("继续编辑", components.VariantSecondary, func() { f.preview.Set(nil) }).Disabled(p.busy)
 	})
-	components.ActionButton("取消编辑", components.VariantGhost, func() { p.draft.Set(nil); p.message.Set("") }).Disabled(p.busy)
+	components.ActionButton("取消编辑", components.VariantGhost, func() { p.finishEdit(p.selected.Peek()) }).Disabled(p.busy)
 }

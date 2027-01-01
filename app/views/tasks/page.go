@@ -23,6 +23,8 @@ type snapshot struct {
 }
 
 type Page struct {
+	saving                    bool
+	pending                   string
 	Active                    *ui.Signal[bool]
 	app                       *state.AppStore
 	jobs                      *schedule.Service
@@ -46,6 +48,7 @@ func New(a *state.AppStore, pick func(string) (string, error)) *Page {
 	}
 	a.OpenSchedule = p.Open
 	a.ScheduleVisible = p.Active
+	a.ScheduleSaving = func() bool { return p.saving }
 	a.ScheduleEditing = func() bool { return p.draft.Peek() != nil }
 	ctx, cancel := context.WithCancel(context.Background())
 	removed := make(chan struct{}, 1)
@@ -124,9 +127,11 @@ func (p *Page) observe(ctx context.Context, removed <-chan struct{}, selection <
 
 func (p *Page) Open(id string) {
 	if id != "" && p.draft.Peek() != nil {
+		p.pending = id
 		p.ctx.Toast("已保留任务表单，完成或取消编辑后可查看通知对应的任务。")
+	} else if p.draft.Peek() == nil {
+		p.selected.Set(id)
 	}
-	p.selected.Set(id)
 	p.Active.Set(true)
 	p.message.Set("")
 }
@@ -140,6 +145,7 @@ func (p *Page) work(fn func() error, success func()) {
 	go func() {
 		err := fn()
 		p.ctx.Post(func() {
+			p.saving = false
 			p.busy.Set(false)
 			if err != nil {
 				p.message.Set(err.Error())

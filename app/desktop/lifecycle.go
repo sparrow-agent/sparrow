@@ -22,11 +22,24 @@ func (d *desktop) confirm(parent *mygo.Window, title, detail, action string) boo
 	return err == nil && result.Button == 1
 }
 
+func savingTask(w *workspace) bool {
+	if w.store == nil || w.store.ScheduleSaving == nil || !w.store.ScheduleSaving() {
+		return false
+	}
+	focus(w.win)
+	w.ctx.Toast("定时任务正在保存，请等待保存结果后重试。")
+	return true
+}
+
 func (d *desktop) closeWork(w *workspace, ev *mygo.CloseEvent) {
 	if ev.Quitting || w.closing {
 		return
 	}
 	if d.confirming || d.draining {
+		ev.PreventDefault()
+		return
+	}
+	if savingTask(w) {
 		ev.PreventDefault()
 		return
 	}
@@ -66,6 +79,12 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 	if d.confirming || d.draining {
 		ev.PreventDefault()
 		return
+	}
+	for _, w := range d.windows {
+		if savingTask(w) {
+			ev.PreventDefault()
+			return
+		}
 	}
 	resume := d.resumeQuit
 	d.resumeQuit = ""

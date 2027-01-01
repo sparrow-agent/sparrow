@@ -296,7 +296,9 @@ func (s *Service) Get(id string) (Task, error) {
 	return s.snapshot(j), nil
 }
 
-func (s *Service) Create(c Config) (Task, error) {
+func (s *Service) Create(c Config) (Task, error) { return s.create(c, nil) }
+
+func (s *Service) create(c Config, v *Confirmation) (Task, error) {
 	leave, gateErr := workspace.Admit()
 	if gateErr != nil {
 		return Task{}, gateErr
@@ -315,6 +317,9 @@ func (s *Service) Create(c Config) (Task, error) {
 	if err = c.Directory.Validate(); err != nil {
 		return Task{}, err
 	}
+	if v != nil && !v.times[0].After(s.now()) {
+		return Task{}, ErrPreviewExpired
+	}
 	j, err := s.store.Create(in)
 	if err != nil {
 		return Task{}, err
@@ -324,16 +329,16 @@ func (s *Service) Create(c Config) (Task, error) {
 }
 
 func (s *Service) Update(id string, c Config) (Task, error) {
-	return s.update(id, c, nil)
+	return s.update(id, c, nil, nil)
 }
 
 // UpdateCurrent protects edits made in a different window while a form
 // is open. History changes alone do not invalidate the form.
 func (s *Service) UpdateCurrent(previous Task, c Config) (Task, error) {
-	return s.update(previous.ID, c, &previous.Config)
+	return s.update(previous.ID, c, &previous.Config, nil)
 }
 
-func (s *Service) update(id string, c Config, expected *Config) (Task, error) {
+func (s *Service) update(id string, c Config, expected *Config, v *Confirmation) (Task, error) {
 	leave, gateErr := workspace.Admit()
 	if gateErr != nil {
 		return Task{}, gateErr
@@ -359,11 +364,16 @@ func (s *Service) update(id string, c Config, expected *Config) (Task, error) {
 	if err = c.Directory.Validate(); err != nil {
 		return Task{}, err
 	}
+	now := s.now()
+	if v != nil && (!prev.NextFireAt.Equal(v.next) || !v.times[0].After(now)) {
+		return Task{}, ErrPreviewExpired
+	}
 	j, err := s.store.Update(id, func(j *sdk.Job) error {
 		j.Name, j.Prompt, j.Model, j.WorkingDir, j.Metadata = in.Name, in.Prompt, in.Model, in.WorkingDir, in.Metadata
 		j.Kind, j.IntervalSeconds, j.Cron, j.TimeZone = in.Kind, in.IntervalSeconds, in.Cron, in.TimeZone
 		j.Enabled = c.Enabled
-		if !prev.Enabled && c.Enabled && !prev.NextFireAt.After(s.now()) {
+		// A confirmed edit skips an overdue slot even within SDK misfire grace.
+		if (v != nil || !prev.Enabled && c.Enabled) && !prev.NextFireAt.After(now) {
 			j.NextFireAt = time.Time{}
 		}
 		return nil

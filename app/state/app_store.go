@@ -37,6 +37,7 @@ type AppStore struct {
 	Schedules       *schedule.Service
 	OpenSchedule    func(string)
 	ScheduleEditing func() bool
+	ScheduleSaving  func() bool
 	ScheduleVisible *ui.Signal[bool]
 	ActiveTerminals func(session string) []ActiveTerminal
 	Draining        *ui.Signal[bool]

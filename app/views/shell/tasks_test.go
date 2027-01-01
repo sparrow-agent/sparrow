@@ -3,15 +3,15 @@ package shell
 import (
 	"context"
 	"fmt"
-	"github.com/sparrow-agent/sparrow-agent/session"
-	"github.com/sparrow-agent/sparrow/core/runner"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow/app/state"
+	"github.com/sparrow-agent/sparrow/core/runner"
 	"github.com/sparrow-agent/sparrow/core/schedule"
 	"github.com/sparrow-agent/sparrow/core/shellenv"
 )
@@ -67,6 +67,38 @@ func TestSchedulePage(t *testing.T) {
 	tt.Frame()
 	click("确认保存")
 	waitShell(t, tt, func() bool { return tt.HasText("删除") }, "saved")
+	listBefore, err := jobs.List()
+	if err != nil || len(listBefore) != 1 {
+		t.Fatal(err, listBefore)
+	}
+	other := listBefore[0].Config
+	other.Name = "另一任务"
+	b, err := jobs.Create(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	click("编辑")
+	click("任务名称")
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("已修改")
+	a.OpenSchedule(b.ID)
+	tt.Frame()
+	click("预览并确认")
+	waitShell(t, tt, func() bool { return tt.HasText("确认保存") }, "second preview")
+	click("确认保存")
+	waitShell(t, tt, func() bool { return tt.HasText("另一任务") && tt.HasText("删除") }, "notification after save")
+	saved, err := jobs.Get(listBefore[0].ID)
+	if err != nil || saved.Name != "已修改" {
+		t.Fatal(err, saved)
+	}
+	click("编辑")
+	a.OpenSchedule(saved.ID)
+	tt.Frame()
+	click("取消编辑")
+	waitShell(t, tt, func() bool { return tt.HasText("已修改") && tt.HasText("删除") }, "notification after cancel")
+	if err := jobs.Delete(b.ID); err != nil {
+		t.Fatal(err)
+	}
 	click("删除")
 	click("确认删除")
 	waitShell(t, tt, func() bool { return tt.HasText("还没有定时任务。选择「新建任务」开始。") }, "delete")

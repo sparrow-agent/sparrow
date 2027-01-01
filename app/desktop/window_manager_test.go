@@ -178,6 +178,15 @@ func TestTerminalWindowClose(t *testing.T) {
 	done := make(chan struct{})
 	var stops int
 	mygo.RunOnMain(func() {
+		saving := true
+		a.store.ScheduleSaving = func() bool { return saving }
+		a.win.Close()
+		quit := &mygo.QuitEvent{}
+		d.beforeQuit(quit)
+		if a.win.IsDestroyed() || !quit.DefaultPrevented() || d.ending {
+			t.Error("task save did not block close/quit")
+		}
+		saving = false
 		a.store.ActiveTerminals = func(string) []state.ActiveTerminal {
 			return []state.ActiveTerminal{{Name: "other", Stop: func() <-chan struct{} { t.Error("wrong window"); return done }}}
 		}
