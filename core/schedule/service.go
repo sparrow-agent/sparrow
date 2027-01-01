@@ -17,6 +17,7 @@ import (
 )
 
 var (
+	ErrStale       = errors.New("任务已变化，请核对最新状态后重试")
 	ErrStorage     = errors.New("定时任务存储不可用，请检查文件后重试")
 	ErrMissing     = errors.New("找不到定时任务")
 	ErrBusy        = errors.New("任务正在运行")
@@ -26,6 +27,7 @@ var (
 )
 
 type Task struct {
+	completed     int
 	ActiveSession string
 	ID            string
 	Config
@@ -126,7 +128,28 @@ func (s *Service) load() error {
 		if _, err = j.NextFire(s.now()); err != nil {
 			return ErrStorage
 		}
+		for _, record := range j.History {
+			if record.Status == sdk.RunStatusRunning && record.StartedAt.IsZero() {
+				return ErrStorage
+			}
+		}
 		seen[j.ID] = true
+	}
+	// Only repair after validating the entire file and holding its exclusive
+	// lock. A partial repair can be retried: completed rows no longer match.
+	for _, job := range jobs {
+		for _, record := range job.History {
+			if record.Status != sdk.RunStatusRunning {
+				continue
+			}
+
+			record.FinishedAt = s.now().UTC()
+			record.Status = sdk.RunStatusFailed
+			record.Error = "上次运行中断"
+			if fs.RecordRun(job.ID, record) != nil {
+				return ErrStorage
+			}
+		}
 	}
 	s.store = fs
 	return nil
@@ -229,7 +252,7 @@ func (s *Service) ready() error {
 }
 
 func (s *Service) snapshot(j sdk.Job) Task {
-	task := Task{ID: j.ID, Config: config(j), NextFireAt: j.NextFireAt, Running: s.active[j.ID] != nil, History: j.History}
+	task := Task{completed: j.RunCount, ID: j.ID, Config: config(j), NextFireAt: j.NextFireAt, Running: s.active[j.ID] != nil, History: j.History}
 	if run := s.active[j.ID]; run != nil {
 		task.ActiveSession = run.session
 	}
@@ -301,6 +324,16 @@ func (s *Service) Create(c Config) (Task, error) {
 }
 
 func (s *Service) Update(id string, c Config) (Task, error) {
+	return s.update(id, c, nil)
+}
+
+// UpdateCurrent protects edits made in a different window while a form
+// is open. History changes alone do not invalidate the form.
+func (s *Service) UpdateCurrent(previous Task, c Config) (Task, error) {
+	return s.update(previous.ID, c, &previous.Config)
+}
+
+func (s *Service) update(id string, c Config, expected *Config) (Task, error) {
 	leave, gateErr := workspace.Admit()
 	if gateErr != nil {
 		return Task{}, gateErr
@@ -312,6 +345,9 @@ func (s *Service) Update(id string, c Config) (Task, error) {
 	prev, err := s.lookup(id)
 	if err != nil {
 		return Task{}, err
+	}
+	if expected != nil && config(prev) != *expected {
+		return Task{}, errors.New("任务已在其他窗口修改，请重新打开编辑")
 	}
 	if s.active[id] != nil {
 		return Task{}, ErrBusy
@@ -368,11 +404,17 @@ func (s *Service) SetEnabled(id string, enabled bool) error {
 	return nil
 }
 
-func (s *Service) Delete(id string) error {
+func (s *Service) Delete(id string) error            { return s.remove(id, nil) }
+func (s *Service) DeleteCurrent(previous Task) error { return s.remove(previous.ID, &previous) }
+func (s *Service) remove(id string, previous *Task) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.lookup(id); err != nil {
+	j, err := s.lookup(id)
+	if err != nil {
 		return err
+	}
+	if previous != nil && (config(j) != previous.Config || j.RunCount != previous.completed) {
+		return ErrStale
 	}
 	if s.active[id] != nil {
 		return ErrBusy

@@ -22,6 +22,7 @@ import (
 
 // Options configures host integrations for the sidebar view.
 type Options struct {
+	OnSchedules func()
 	// PickDirectory opens a native directory chooser off the UI thread and
 	// returns "" when canceled. When nil, mygo.Dialog.Open is used.
 	PickDirectory func(title string) (string, error)
@@ -219,8 +220,12 @@ func View(sidebar *state.SidebarState, getWin func() *mygo.Window, opts Options)
 						})
 					})
 				})
+			if opts.OnSchedules != nil {
+				ui.ButtonBase().Label("定时任务").Style(theme.NavRow).OnClick(opts.OnSchedules).Children(func() {
+					ui.Text("定时任务").Style(s.FontSize(14), s.FontWeight(s.Medium), s.Padding(0, 0, 0, 24))
+				})
+			}
 		})
-
 		// Inline error notice
 		ui.Show(func() bool { return sidebar.ErrorMsg.Get() != "" }, func() {
 			ui.Row().Style(theme.BannerError, s.Margin(0, 10, 6, 10), s.Width(s.Auto), s.Align(s.Center), s.Justify(s.SpaceBetween), s.NoShrink(true)).Children(func() {

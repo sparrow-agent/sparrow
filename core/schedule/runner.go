@@ -20,7 +20,7 @@ var (
 // preparation. Never substitute another working directory on failure.
 type Invocation struct {
 	reported func()
-	bind     func(string)
+	bind     func(string) error
 	Task
 	Root      *workspace.Root
 	StartedAt time.Time
@@ -109,18 +109,33 @@ func (s *Service) invoke(run *execution) (out sdk.RunOutcome) {
 	if err != nil || dir != run.task.Directory {
 		return sdk.RunOutcome{Err: ErrDirectory}
 	}
-	session, err := s.execute(run.ctx, Invocation{reported: func() { reported = true }, Task: run.task, Root: root, StartedAt: run.started, bind: func(id string) {
+	session, err := s.execute(run.ctx, Invocation{reported: func() { reported = true }, Task: run.task, Root: root, StartedAt: run.started, bind: func(id string) error {
 		s.mu.Lock()
+		defer s.mu.Unlock()
+		defer s.notify()
 		run.session = id
-		s.notify()
-		s.mu.Unlock()
+		// Keep the history link even if this process stops before settlement.
+		_, err := s.store.Update(run.task.ID, func(j *sdk.Job) error {
+			for i := len(j.History) - 1; i >= 0; i-- {
+				h := &j.History[i]
+				if h.Status == sdk.RunStatusRunning && h.StartedAt.Equal(run.started) {
+					h.SessionID = id
+					return nil
+				}
+			}
+			return ErrStorage
+		})
+		if err != nil {
+			return ErrStorage
+		}
+		return nil
 	}})
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, ErrAborted):
 		err = ErrAborted
 	case errors.Is(err, workspace.ErrRootChanged), errors.Is(err, ErrDirectory):
 		err = ErrDirectory
-	case err == ErrConfig, err == ErrCreate:
+	case err == ErrConfig, err == ErrCreate, err == ErrStorage:
 	// Safe categories from SessionExecutor.
 	case err != nil:
 		err = ErrExecution
@@ -143,12 +158,22 @@ func (s *Service) finish(id string, rec sdk.RunRecord) error {
 
 // RunNow blocks through completion. It also works for disabled jobs and never
 // advances the automatic schedule.
-func (s *Service) RunNow(ctx context.Context, id string) error {
+func (s *Service) RunNow(ctx context.Context, id string) error { return s.runNow(ctx, id, nil) }
+
+// RunCurrent guards against stale clicks from a second window, including
+// attempts which finished between the click and admission.
+func (s *Service) RunCurrent(ctx context.Context, t Task) error { return s.runNow(ctx, t.ID, &t) }
+
+func (s *Service) runNow(ctx context.Context, id string, previous *Task) error {
 	s.mu.Lock()
 	j, err := s.lookup(id)
 	if err != nil {
 		s.mu.Unlock()
 		return err
+	}
+	if previous != nil && (config(j) != previous.Config || j.RunCount != previous.completed) {
+		s.mu.Unlock()
+		return ErrStale
 	}
 	start := s.now().UTC()
 	run, err := s.begin(ctx, j, start, false)
@@ -170,10 +195,15 @@ func (s *Service) RunNow(ctx context.Context, id string) error {
 	return out.Err
 }
 
-func (s *Service) Abort(id string) error {
+func (s *Service) Abort(id string) error     { return s.abort(id, nil) }
+func (s *Service) AbortCurrent(t Task) error { return s.abort(t.ID, &t) }
+func (s *Service) abort(id string, previous *Task) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if run := s.active[id]; run != nil {
+		if previous != nil && (!previous.Running || previous.completed != run.task.completed) {
+			return ErrStale
+		}
 		run.cancel()
 		return nil
 	}

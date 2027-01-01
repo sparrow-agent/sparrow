@@ -40,10 +40,10 @@ func (d *desktop) closeWork(w *workspace, ev *mygo.CloseEvent) {
 		return
 	}
 	tabs := activeTabs([]*workspace{w}, "")
-	if len(tabs) == 0 && (w.store == nil || !w.store.Composer.HasUnsent()) {
+	if len(tabs) == 0 && (w.store == nil || !hasDraft(w.store)) {
 		return
 	}
-	if !d.confirm(w.win, "关闭这个窗口？", "此窗口所有会话的未发送文字和附件将丢失。运行中的 Agent 任务会继续。"+tabDetail(tabs), "丢弃并关闭") {
+	if !d.confirm(w.win, "关闭这个窗口？", "此窗口所有会话的未发送文字、附件和未保存的定时任务表单将丢失。运行中的 Agent 任务会继续。"+tabDetail(tabs), "丢弃并关闭") {
 		ev.PreventDefault()
 		return
 	}
@@ -106,7 +106,7 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 	}
 	var drafts, running, approvals, compacting int
 	for _, w := range d.windows {
-		if w.store != nil && w.store.Composer.HasUnsent() {
+		if w.store != nil && hasDraft(w.store) {
 			drafts++
 		}
 	}
@@ -123,7 +123,7 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 	}
 	tabs := activeTabs(d.windows, "")
 	if drafts+running+approvals+compacting+len(tabs) > 0 {
-		detail := fmt.Sprintf("将中断 %d 个运行任务、%d 个压缩任务，取消 %d 项待审批，并丢弃 %d 个窗口中的未发送文字和附件。", running, compacting, approvals, drafts)
+		detail := fmt.Sprintf("将中断 %d 个运行任务、%d 个压缩任务，取消 %d 项待审批，并丢弃 %d 个窗口中的未发送文字、附件和未保存的定时任务表单。", running, compacting, approvals, drafts)
 		installed := d.opts.Updater != nil && d.opts.Updater.Installed()
 		if installed {
 			detail += " 更新已安装，取消后仍会在下次启动生效。可通过“检查更新…”再次重新启动。"
@@ -277,4 +277,7 @@ func quitFailure(err error) mygo.MessageOptions {
 		detail = "执行记录未保存，请检查存储空间和权限后重新退出。"
 	}
 	return mygo.MessageOptions{Message: "Sparrow 未能退出", Detail: detail + "应用将继续运行，已中止的任务不会恢复。", Buttons: []string{"知道了"}, DefaultButton: 0, CancelButton: 0}
+}
+func hasDraft(a *state.AppStore) bool {
+	return a.Composer.HasUnsent() || a.ScheduleEditing != nil && a.ScheduleEditing()
 }

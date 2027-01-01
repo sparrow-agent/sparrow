@@ -38,7 +38,9 @@ func SessionExecutor(m Sessions) Executor {
 		}
 		id := snap.SessionID
 		if run.bind != nil {
-			run.bind(id)
+			if err := run.bind(id); err != nil {
+				return id, err
+			}
 		}
 		if snap.Cwd != opts.Cwd || run.Root.Validate() != nil {
 			return id, ErrDirectory

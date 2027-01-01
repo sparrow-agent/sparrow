@@ -203,6 +203,13 @@ func (d *desktop) configure(w *workspace) {
 			a.Chat.CancelPendingOpen()
 			focus(target.win)
 		}
+		if visible := target.store.ScheduleVisible; visible != nil {
+			target.ctx.Post(func() {
+				if !target.win.IsDestroyed() {
+					visible.Set(false)
+				}
+			})
+		}
 		chat := target.store.Chat
 		displayed, ok := chat.DisplayedSessionID()
 		if ok && displayed == id {

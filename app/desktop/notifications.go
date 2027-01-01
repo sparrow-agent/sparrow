@@ -60,7 +60,7 @@ func (d *desktop) notify(ev runner.GlobalEvent) {
 	if body == "" {
 		return
 	}
-	if w := d.owner(ev.SessionID); w != nil && w.win.IsVisible() && w.win.IsFocused() && w.store.Chat.SessionID.Peek() == ev.SessionID {
+	if w := d.owner(ev.SessionID); w != nil && w.win.IsVisible() && w.win.IsFocused() && w.store.Chat.SessionID.Peek() == ev.SessionID && (w.store.ScheduleVisible == nil || !w.store.ScheduleVisible.Peek()) {
 		return
 	}
 	ref := runner.ApprovalRef{SessionID: ev.SessionID, ApprovalID: ev.ApprovalID, Order: ev.ApprovalOrder}
