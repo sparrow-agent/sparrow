@@ -159,7 +159,7 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if strings.TrimSpace(req.Text) == "" && len(req.Images) == 0 {
+	if strings.TrimSpace(req.Text) == "" && len(req.Images) == 0 && len(req.Terminal) == 0 {
 		return fmt.Errorf("runner: message text or images must not be empty")
 	}
 	if strings.TrimSpace(userEntryID) == "" {

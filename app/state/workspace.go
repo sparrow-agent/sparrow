@@ -22,7 +22,12 @@ func (s *ChatState) cancelOpening(id string) {
 // HasUnsent includes inactive drafts and the draft stashed during branch edits.
 // The live draft supersedes the cached copy for the displayed session.
 func (s *ComposerState) HasUnsent() bool {
-	if s.Draft.Peek() != "" || len(s.Attachments.Peek()) > 0 || s.stashedDraft != "" || len(s.stashedAttachments) > 0 {
+	for _, blocks := range s.terminalBySession {
+		if len(blocks) > 0 {
+			return true
+		}
+	}
+	if len(s.TerminalBlocks.Peek()) > 0 || len(s.stashedTerminal) > 0 || s.Draft.Peek() != "" || len(s.Attachments.Peek()) > 0 || s.stashedDraft != "" || len(s.stashedAttachments) > 0 {
 		return true
 	}
 	for id, d := range s.draftsBySession {

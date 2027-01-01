@@ -119,6 +119,9 @@ type DraftDirConfirmPrompt struct {
 // ComposerState manages draft text, image attachments, per-session draft
 // persistence, serialized model/thinking hot-switching, compact, abort, and send actions.
 type ComposerState struct {
+	TerminalBlocks         *ui.Signal[[]*compose.TerminalBlock]
+	terminalBySession      map[string][]*compose.TerminalBlock
+	stashedTerminal        []*compose.TerminalBlock
 	CommandDialog          *ui.Signal[*CommandDialog]
 	CompletionRevision     *ui.Signal[uint64]
 	extensions             compose.Extensions
@@ -355,6 +358,8 @@ func NewComposerStateWithConfig(r ComposerRunner, chat *ChatState, appCfg config
 		DraftCwd:               ui.NewSignal(""),
 		DraftCwdIsFallback:     ui.NewSignal(false),
 		PendingDraftDirConfirm: ui.NewSignal[*DraftDirConfirmPrompt](nil),
+		TerminalBlocks:         ui.NewSignalFunc([]*compose.TerminalBlock(nil), nil),
+		terminalBySession:      make(map[string][]*compose.TerminalBlock),
 		Attachments:            ui.NewSignalFunc([]*ImageAttachment(nil), nil),
 		AvailableModels:        avail,
 		ModelOptionLabels:      modelOptionLabels,
@@ -591,10 +596,12 @@ func (s *ComposerState) EnterBranchEdit(originalText string) {
 	if !s.hasBranchStash {
 		s.stashedCommand = s.draftCommands[s.currentSessionID]
 		s.stashedDraft = s.Draft.Peek()
+		s.stashedTerminal = s.TerminalBlocks.Peek()
 		s.stashedAttachments = slices.Clone(s.Attachments.Peek())
 		s.hasBranchStash = true
 	}
 	delete(s.draftCommands, s.currentSessionID)
+	s.TerminalBlocks.Set(nil)
 	s.Draft.Set(originalText)
 	s.Attachments.Set(nil)
 	s.ErrorMsg.Set("")
@@ -611,15 +618,18 @@ func (s *ComposerState) ExitBranchEdit(restore bool) {
 	pin := s.stashedCommand
 	delete(s.draftCommands, s.currentSessionID)
 	draft := s.stashedDraft
+	blocks := s.stashedTerminal
 	atts := s.stashedAttachments
 	s.hasBranchStash = false
 	s.stashedCommand = compose.Candidate{}
 	s.stashedDraft = ""
 	s.stashedAttachments = nil
+	s.stashedTerminal = nil
 	if restore {
 		s.PinCommand(pin)
 		s.Draft.Set(draft)
 		s.Attachments.Set(atts)
+		s.TerminalBlocks.Set(blocks)
 		s.ErrorMsg.Set("")
 	}
 }
@@ -634,18 +644,23 @@ func (s *ComposerState) OnSessionSwitching(prevID, nextID string) {
 	s.draftDirEpoch++
 	if s.hasBranchStash {
 		s.PinCommand(s.stashedCommand)
+		s.terminalBySession[prevID] = s.stashedTerminal
 		s.draftsBySession[prevID] = s.stashedDraft
 		s.attachmentsBySession[prevID] = slices.Clone(s.stashedAttachments)
 		s.hasBranchStash = false
 		s.stashedCommand = compose.Candidate{}
 		s.stashedDraft = ""
 		s.stashedAttachments = nil
+		s.stashedTerminal = nil
 	} else {
+		s.terminalBySession[prevID] = s.TerminalBlocks.Peek()
 		s.draftsBySession[prevID] = s.Draft.Peek()
 		s.attachmentsBySession[prevID] = slices.Clone(s.Attachments.Peek())
 	}
 	s.CommandDialog.Set(nil)
 	s.currentSessionID = nextID
+	s.TerminalBlocks.Set(s.terminalBySession[nextID])
+	delete(s.terminalBySession, nextID)
 	s.Draft.Set(s.draftsBySession[nextID])
 	s.Attachments.Set(slices.Clone(s.attachmentsBySession[nextID]))
 	s.Submitting.Set(s.submittingBySession[nextID])
@@ -663,6 +678,7 @@ func (s *ComposerState) OnSessionDeleted(sessionID string) {
 	delete(s.sessionDirs, sessionID)
 	delete(s.draftCommands, sessionID)
 	delete(s.draftsBySession, sessionID)
+	delete(s.terminalBySession, sessionID)
 	delete(s.attachmentsBySession, sessionID)
 	delete(s.submittingBySession, sessionID)
 	delete(s.configPendingBySession, sessionID)
@@ -676,7 +692,9 @@ func (s *ComposerState) OnSessionDeleted(sessionID string) {
 		s.stashedCommand = compose.Candidate{}
 		s.stashedDraft = ""
 		s.stashedAttachments = nil
+		s.stashedTerminal = nil
 		s.currentSessionID = ""
+		s.TerminalBlocks.Set(nil)
 		s.Draft.Set(s.draftsBySession[""])
 		s.Attachments.Set(slices.Clone(s.attachmentsBySession[""]))
 		s.Submitting.Set(s.submittingBySession[""])
@@ -812,7 +830,7 @@ func (s *ComposerState) submit(kind submitKind) {
 
 	text := s.Draft.Peek()
 	atts := s.Attachments.Peek()
-	if strings.TrimSpace(text) == "" && len(atts) == 0 {
+	if strings.TrimSpace(text) == "" && len(atts) == 0 && len(s.TerminalBlocks.Peek()) == 0 {
 		return
 	}
 
@@ -849,6 +867,12 @@ func (s *ComposerState) submit(kind submitKind) {
 					c.Toast(msg)
 				}
 				return
+			}
+			// Adding blocks is locked during submission.
+			if s.currentSessionID == sid {
+				s.TerminalBlocks.Set(nil)
+			} else {
+				delete(s.terminalBySession, sid)
 			}
 			// Consume ONLY the exact draft text and attachment IDs that were submitted;
 			// preserve any new edits or attachments added while the request was in flight.
@@ -904,7 +928,7 @@ func (s *ComposerState) submitBranchEdit(sid string) {
 	}
 	text := s.Draft.Peek()
 	atts := s.Attachments.Peek()
-	if strings.TrimSpace(text) == "" && len(atts) == 0 {
+	if strings.TrimSpace(text) == "" && len(atts) == 0 && len(s.TerminalBlocks.Peek()) == 0 {
 		return
 	}
 	req, submittedAttIDs := s.request(text, atts)
@@ -932,6 +956,7 @@ func (s *ComposerState) submitBranchEdit(sid string) {
 		// Only consume the exact submitted payload when this edit session token
 		// is still active — never wipe a restored original draft or newer edits.
 		if s.currentSessionID == sid && s.editOpGen == myEditGen {
+			s.TerminalBlocks.Set(nil)
 			if s.Draft.Peek() == text {
 				delete(s.draftCommands, sid)
 				s.Draft.Set("")
@@ -969,7 +994,7 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 	}
 	text := s.Draft.Peek()
 	atts := s.Attachments.Peek()
-	if strings.TrimSpace(text) == "" && len(atts) == 0 {
+	if strings.TrimSpace(text) == "" && len(atts) == 0 && len(s.TerminalBlocks.Peek()) == 0 {
 		return
 	}
 
@@ -1140,6 +1165,7 @@ func (s *ComposerState) submitDraftConfirmed(skipDirConfirm bool) {
 				launcher.OnSessionReady(snap, navGen)
 				if s.currentSessionID == snap.SessionID && snap.SessionID != "" {
 					s.migrateColdDraftTo(snap.SessionID)
+					s.TerminalBlocks.Set(nil)
 					s.Draft.Set(s.draftsBySession[""])
 					s.Attachments.Set(s.attachmentsBySession[""])
 					delete(s.draftCommands, "")

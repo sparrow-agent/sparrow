@@ -26,9 +26,13 @@ type Image struct {
 	MIMEType string
 }
 
+// TerminalBlock is a literal selection, never input to the command or file parser.
+type TerminalBlock struct{ Source, Text string }
+
 type Input struct {
-	Text   string
-	Images []Image
+	Terminal []TerminalBlock
+	Text     string
+	Images   []Image
 	// CommandPath pins a menu selection to its original source. It is never
 	// used to open a file, only compared against freshly discovered metadata.
 	CommandPath string
@@ -211,6 +215,22 @@ func Resolve(ctx context.Context, ext Extensions, cwd string, in, history Input)
 		if err != nil {
 			return Input{}, err
 		}
+	}
+	if len(in.Terminal) > 0 {
+		var b strings.Builder
+		b.WriteString(strings.TrimSuffix(in.Text, in.ReferenceHint))
+		for _, block := range in.Terminal {
+			if block.Text == "" {
+				continue
+			}
+			if b.Len() > 0 {
+				b.WriteString("\n\n")
+			}
+			fmt.Fprintf(&b, "[%s · 终端输出]\n%s", block.Source, block.Text)
+		}
+		b.WriteString(in.ReferenceHint)
+		in.Text = b.String()
+		in.Terminal = nil
 	}
 	if strings.TrimSpace(in.Text) == "" && len(in.Images) == 0 {
 		return Input{}, fmt.Errorf("消息展开后为空")

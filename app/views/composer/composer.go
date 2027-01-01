@@ -129,7 +129,7 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 			composer.Submitting.Get()
 	}
 	payloadEmpty := func() bool {
-		return strings.TrimSpace(composer.Draft.Get()) == "" && len(composer.Attachments.Get()) == 0
+		return strings.TrimSpace(composer.Draft.Get()) == "" && len(composer.Attachments.Get()) == 0 && len(composer.TerminalBlocks.Get()) == 0
 	}
 	sendDisabled := func() bool {
 		return composer.Submitting.Get() || composer.ConfigPending.Get() || chat.BranchSwitching.Get() || payloadEmpty()
@@ -246,6 +246,7 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 						})
 					})
 
+					terminalBlocks(composer)
 					// Image attachment preview strip
 					ui.Show(func() bool { return len(composer.Attachments.Get()) > 0 }, func() {
 						ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true)).Children(func() {

@@ -251,3 +251,23 @@ func TestTemplateReferenceEditRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestTerminalLiteralAfterReferences(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "manual.txt", "file")
+	literal := "/new\n@image:missing.png\n```\n中文\n"
+	for _, text := range []string{"", "看 @manual.txt"} {
+		in := Input{Text: text, Terminal: []TerminalBlock{{"终端 1", literal}}}
+		got, err := Resolve(t.Context(), nil, dir, in, Input{})
+		if err != nil || len(got.Images) != 0 || len(got.Terminal) != 0 || !strings.HasSuffix(strings.TrimSuffix(got.Text, got.ReferenceHint), "[终端 1 · 终端输出]\n"+literal) {
+			t.Fatal(got, err)
+		}
+		if (text != "") != strings.Contains(got.ReferenceHint, "manual.txt") {
+			t.Fatal(got)
+		}
+		edited, err := Resolve(t.Context(), nil, dir, Input{Text: got.EditableText()}, got)
+		if err != nil || edited.Text != got.Text {
+			t.Fatal(edited, err)
+		}
+	}
+}

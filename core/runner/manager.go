@@ -637,7 +637,7 @@ func (m *SessionManager) Send(ctx context.Context, sessionID string, req SendReq
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if strings.TrimSpace(req.Text) == "" && len(req.Images) == 0 {
+	if strings.TrimSpace(req.Text) == "" && len(req.Images) == 0 && len(req.Terminal) == 0 {
 		return fmt.Errorf("runner: message text or images must not be empty")
 	}
 
@@ -947,7 +947,7 @@ func (m *SessionManager) enqueue(ctx context.Context, sessionID string, req Send
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if strings.TrimSpace(req.Text) == "" && len(req.Images) == 0 {
+	if strings.TrimSpace(req.Text) == "" && len(req.Images) == 0 && len(req.Terminal) == 0 {
 		return fmt.Errorf("runner: message text or images must not be empty")
 	}
 

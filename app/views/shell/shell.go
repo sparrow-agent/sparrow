@@ -132,6 +132,7 @@ func View(
 		narrow := func() bool { return effectiveWinW()-effectiveS() < 840 }
 		var restore, returnCard func()
 		var origin *state.TimelineRow
+		panel.toChat = func() { origin = nil; returnCard = nil; files.Exit() }
 		back := func() {
 			card := returnCard
 			returnCard = nil

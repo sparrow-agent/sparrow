@@ -580,3 +580,40 @@ func TestComposerImagePickerBoundToOriginatingSession(t *testing.T) {
 	cs.OnSessionSwitching("sess-B", "sess-A")
 	waitFrame(t, tt, time.Second, func() bool { return len(cs.Attachments.Peek()) == 1 && cs.Attachments.Peek()[0].Name == "secret-a.png" }, "image attached to originating Session A")
 }
+
+func TestTerminalBlockPreview(t *testing.T) {
+	r := &stubRunner{}
+	chat := state.NewChatState(r, state.ChatStateOptions{})
+	c := state.NewComposerState(r, chat, config.NewCatalog(nil))
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		ui.OnCleanup(chat.Dispose)
+		ui.OnCleanup(c.Dispose)
+		View(c, chat)
+	}, 800, 600)
+	defer tt.Close()
+	chat.ApplySnapshot(&runner.SessionSnapshot{SessionID: "s"})
+	c.OnSessionSwitching("", "s")
+	c.AddTerminal("s", "终端 1", "@image:missing")
+	tt.Frame()
+	if err := tt.Click("展开"); err != nil {
+		t.Fatal(err, tt.Texts())
+	}
+	for _, dark := range []bool{true, false} {
+		tt.SetDark(dark)
+		for _, zoom := range []float32{1, 1.25, 1.5} {
+			tt.SetZoom(zoom)
+			tt.Frame()
+			if !tt.HasText("@image:missing") {
+				t.Fatal(tt.Texts())
+			}
+		}
+	}
+	if err := tt.Click("移除"); err != nil {
+		t.Fatal(err, tt.Texts())
+	}
+	tt.Frame()
+	if len(c.TerminalBlocks.Peek()) != 0 || !tt.Focused("Message composer") || len(tt.OwnedWrites()) != 0 {
+		t.Fatal("remove", tt.Texts(), tt.OwnedWrites())
+	}
+}

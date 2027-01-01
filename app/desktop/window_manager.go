@@ -14,6 +14,7 @@ import (
 )
 
 type workspace struct {
+	closing    bool
 	afterMount []func(*workspace)
 	win        *mygo.Window
 	slot       int
@@ -23,7 +24,7 @@ type workspace struct {
 }
 
 func (d *desktop) restore() {
-	if d.ending {
+	if d.ending || d.draining {
 		return
 	}
 	if d.work == nil || d.work.IsDestroyed() {
@@ -45,7 +46,7 @@ func (d *desktop) selectWork(w *workspace) {
 
 func (d *desktop) newWork(cwd string) { d.newTarget(cwd, nil) }
 func (d *desktop) newTarget(cwd string, tree *state.TreeTarget) {
-	if d.ending {
+	if d.ending || d.draining {
 		return
 	}
 	leave, e := ws.Admit()
@@ -155,6 +156,9 @@ func (d *desktop) configure(w *workspace) {
 	w.ctx.Post(func() { d.syncWorkStatuses(w) })
 	a.Sidebar.OpenWindow = d.newWork
 	a.Sidebar.WindowUses = func() ([]state.DirectoryUse, error) {
+		if tabs := activeTabs(d.windows, ""); len(tabs) > 0 {
+			return nil, fmt.Errorf("请先关闭以下终端，Shell 可能已切换目录%s", tabDetail(tabs))
+		}
 		var uses []state.DirectoryUse
 		for _, other := range d.windows {
 			if other.store == nil {
@@ -208,7 +212,27 @@ func (d *desktop) configure(w *workspace) {
 	a.Sidebar.RouteDelete = func(summary *session.Summary) bool {
 		target := d.owner(summary.ID)
 		if target == nil || target == w {
-			return false
+			if a.Sidebar.IsSessionBusyPeek(summary.ID) {
+				return false
+			}
+			tabs := activeTabs(d.windows, summary.ID)
+			if len(tabs) == 0 {
+				return false
+			}
+			if !d.confirm(w.win, "关闭终端并删除会话？", "未保存的终端工作会丢失。"+tabDetail(tabs), "关闭并删除") {
+				return true
+			}
+			waitTabs(tabs, func(ok bool) {
+				if w.win.IsDestroyed() {
+					return
+				}
+				if !ok {
+					w.ctx.Toast("终端仍在清理，会话未删除，请稍后重试")
+					return
+				}
+				a.Sidebar.ConfirmDelete(summary)
+			})
+			return true
 		}
 		focus(target.win)
 		target.ctx.Post(func() {
