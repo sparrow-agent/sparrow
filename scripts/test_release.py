@@ -1,4 +1,6 @@
 import json
+import tarfile
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import subprocess
@@ -62,6 +64,111 @@ class PackageTests(unittest.TestCase):
         with patch.object(r, "run", side_effect=["dev.sparrow-agent.sparrow", self.version, "x86_64"]):
             with self.assertRaisesRegex(SystemExit, "arm64"):
                 r.bundle(self.dir, self.version)
+
+    def test_terminal_library(self):
+        contents = self.dir / "Sparrow.app/Contents"
+        exe = contents / "MacOS/Sparrow"
+        exe.parent.mkdir(parents=True)
+        exe.touch(mode=0o755)
+        lib = contents / "Resources/libghostty-vt.dylib"
+        lib.parent.mkdir()
+        info = ["dev.sparrow-agent.sparrow", self.version, "arm64"]
+        for redirect in (False, True):
+            if redirect:
+                lib.symlink_to(exe)
+            with patch.object(r, "run", side_effect=info):
+                with self.assertRaisesRegex(SystemExit, "missing or redirected"):
+                    r.bundle(self.dir, self.version)
+        lib.unlink()
+        lib.touch()
+        with patch.object(r, "run", side_effect=info + ["x86_64"]):
+            with self.assertRaisesRegex(SystemExit, "arm64 libghostty"):
+                r.bundle(self.dir, self.version)
+        with patch.object(r, "run", side_effect=info + ["arm64", subprocess.CalledProcessError(1, "codesign")]) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                r.bundle(self.dir, self.version)
+            run.assert_called_with("codesign", "--verify", "--strict", lib)
+
+    def test_final_dmg_library(self):
+        relative = Path("Contents/Resources/libghostty-vt.dylib")
+        staged = self.dir / "Sparrow.app" / relative
+        staged.parent.mkdir(parents=True)
+        staged.write_bytes(b"abc")
+        mounted = self.dir.parent / "mounted/Sparrow.app"
+        lib = mounted / relative
+        lib.parent.mkdir(parents=True)
+        with patch.object(r, "mounted_image", return_value=nullcontext(mounted)):
+            for content in (None, b"xyz"):
+                if content:
+                    lib.write_bytes(content)
+                (self.dir / f"sparrow-{self.version}-arm64.dmg").write_bytes(content or b"missing")
+                self.checksums()
+                self.verify()
+                with self.assertRaisesRegex(SystemExit, "DMG file"):
+                    r.final_assets(self.dir, self.version, False)
+
+    def test_final_update_library(self):
+        staged = self.dir / "Sparrow.app"
+        lib = staged / "Contents/Resources/libghostty-vt.dylib"
+        lib.parent.mkdir(parents=True)
+        archive = self.dir / self.archive
+        for case in ("ok", "missing", "different", "link", "escape", "duplicate"):
+            with self.subTest(case=case):
+                lib.write_bytes(b"abc")
+                if case == "missing":
+                    lib.unlink()
+                elif case == "different":
+                    lib.write_bytes(b"xyz")
+                elif case == "link":
+                    lib.unlink()
+                    lib.symlink_to("/outside")
+                with tarfile.open(archive, "w:gz") as tar:
+                    tar.add(staged, arcname="Sparrow.app")
+                    if case == "escape":
+                        tar.addfile(tarfile.TarInfo("../outside"))
+                    if case == "duplicate":
+                        tar.add(lib, arcname=lib.relative_to(self.dir).as_posix())
+                if lib.is_symlink():
+                    lib.unlink()
+                lib.write_bytes(b"abc")
+                self.manifest["size"] = archive.stat().st_size
+                self.checksums()
+                self.verify()
+                if case == "ok":
+                    r.check_archive(staged, archive)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "update"):
+                        r.final_assets(self.dir, self.version, True)
+
+    def test_final_executable_mode(self):
+        app = self.dir / "Sparrow.app"
+        executable = "Contents/MacOS/Sparrow"
+        library = "Contents/Resources/libghostty-vt.dylib"
+        mounted = self.dir.parent / "mounted/Sparrow.app"
+        for root in (app, mounted):
+            for name in (executable, library, "Contents/Info.plist"):
+                file = root / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b"identical")
+                file.chmod(0o755 if name == executable else 0o644)
+        (mounted / executable).chmod(0o644)
+        with patch.object(r, "mounted_image", return_value=nullcontext(mounted)):
+            with self.assertRaisesRegex(SystemExit, "DMG permissions differ"):
+                r.final_assets(self.dir, self.version, False)
+
+        def strip_execute(member):
+            if member.name == "Sparrow.app/" + executable:
+                member.mode = 0o644
+            return member
+
+        archive = self.dir / self.archive
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(app, arcname="Sparrow.app", filter=strip_execute)
+        self.manifest["size"] = archive.stat().st_size
+        self.checksums()
+        self.verify()
+        with self.assertRaisesRegex(SystemExit, "update permissions differ"):
+            r.final_assets(self.dir, self.version, True)
 
     def test_build_guards(self):
         for args in (["--snapshot", "--platform", "darwin/amd64"],

@@ -1,5 +1,8 @@
 """macOS package verification and GitHub draft promotion for Sparrow."""
 import argparse
+from contextlib import contextmanager
+import tarfile
+import tempfile
 import hashlib
 import json
 import os
@@ -36,17 +39,86 @@ def version_key(version):
     return tuple(map(int, core.split("."))) + (not beta, int(beta or 0))
 
 
+def permissions(path):
+    return path.stat().st_mode & 0o777
+
+
 def bundle(directory, version):
     app = directory / "Sparrow.app"
     binary = app / "Contents/MacOS/Sparrow"
-    require(binary.is_file() and os.access(binary, os.X_OK), "missing executable")
+    require(binary.is_file() and permissions(binary) & 0o100 and os.access(binary, os.X_OK), "missing executable")
     for key, value in {"CFBundleIdentifier": "dev.sparrow-agent.sparrow",
                        "CFBundleShortVersionString": version}.items():
         actual = run("/usr/libexec/PlistBuddy", "-c", f"Print :{key}", app / "Contents/Info.plist")
         require(actual == value, f"unexpected {key}: {actual}")
     require(run("lipo", "-archs", binary) == "arm64", "expected arm64")
+    library = app / "Contents/Resources/libghostty-vt.dylib"
+    require(library.is_file() and library.resolve() == app.resolve() / "Contents/Resources/libghostty-vt.dylib",
+            "missing or redirected libghostty-vt.dylib")
+    require(permissions(library) & 0o400, "unreadable terminal library")
+    require(run("lipo", "-archs", library) == "arm64", "expected arm64 libghostty-vt.dylib")
+    run("codesign", "--verify", "--strict", library)
     run("codesign", "--verify", "--deep", "--strict", app)
     run("hdiutil", "verify", directory / f"sparrow-{version}-arm64.dmg")
+
+
+@contextmanager
+def mounted_image(image):
+    # Never recursively remove a mount point, even if detach fails.
+    mount = Path(tempfile.mkdtemp(prefix="sparrow-image-"))
+    try:
+        run("hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen",
+            "-mountpoint", mount, image)
+        try:
+            yield mount / "Sparrow.app"
+        finally:
+            run("hdiutil", "detach", mount)
+    finally:
+        if not mount.is_mount():
+            mount.rmdir()
+
+
+def check_archive(app, archive):
+    # MyGo WriteArchive stores the app relative to its parent. Compare bytes
+    # with the verified bundle without ever extracting a member to disk.
+    expected = {p.relative_to(app.parent).as_posix(): p for p in [app, *app.rglob("*")]}
+    with tarfile.open(archive, "r:gz") as tar:
+        for member in tar:
+            path = expected.pop(member.name, None)
+            require(path is not None and not path.is_symlink(), f"unexpected update path: {member.name}")
+            if member.isdir():
+                require(path.is_dir(), f"wrong directory: {member.name}")
+                continue
+            require(member.isfile() and path.is_file() and member.size == path.stat().st_size,
+                    f"invalid update file: {member.name}")
+            require(member.mode & 0o777 == permissions(path), f"update permissions differ: {member.name}")
+            with tar.extractfile(member) as stream:
+                digest = hashlib.sha256()
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            require(digest.hexdigest() == sha(path), f"update content differs: {member.name}")
+    require(not expected, f"missing update files: {sorted(expected)}")
+
+
+def final_assets(directory, version, signed):
+    app = directory / "Sparrow.app"
+    library = Path("Contents/Resources/libghostty-vt.dylib")
+    if signed:
+        check_archive(app, directory / f"sparrow-{version}-{TARGET}.tar.gz")
+    with mounted_image(directory / f"sparrow-{version}-arm64.dmg") as installed:
+        require(not installed.is_symlink() and installed.is_dir(), "missing DMG app")
+        for relative in (library, Path("Contents/MacOS/Sparrow"), Path("Contents/Info.plist")):
+            path = installed / relative
+            require(path.is_file() and path.resolve() == installed.resolve() / relative and
+                    sha(path) == sha(app / relative), f"missing or different DMG file: {relative}")
+            require(permissions(path) == permissions(app / relative), f"DMG permissions differ: {relative}")
+        require(permissions(installed / "Contents/MacOS/Sparrow") & 0o100, "DMG executable not runnable")
+        require(permissions(installed / library) & 0o400, "DMG library not readable")
+        run("codesign", "--verify", "--deep", "--strict", installed)
+        run("codesign", "--verify", "--strict", installed / library)
+        require(run("lipo", "-archs", installed / library) == "arm64", "wrong DMG library architecture")
+        if not signed:
+            subprocess.run(["bash", "scripts/check-terminal-bundle.sh", installed], check=True)
 
 
 def verify_notarization(directory, version):
@@ -249,6 +321,7 @@ if __name__ == "__main__":
     if args.action == "verify":
         assets(args.dir, args.version, args.with_updates)
         bundle(args.dir, args.version)
+        final_assets(args.dir, args.version, args.with_updates)
         if args.with_updates and "-" not in args.version:
             verify_notarization(args.dir, args.version)
     else:
