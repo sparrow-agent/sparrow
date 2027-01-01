@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/sparrow-agent/sparrow/app/state"
 	"github.com/sparrow-agent/sparrow/core/runner"
+	"github.com/sparrow-agent/sparrow/core/schedule"
 )
 
 func (d *desktop) confirm(parent *mygo.Window, title, detail, action string) bool {
@@ -47,7 +49,7 @@ func (d *desktop) closeWork(w *workspace, ev *mygo.CloseEvent) {
 	}
 	if len(tabs) > 0 {
 		ev.PreventDefault()
-		d.drain([]*workspace{w}, tabs, func() { w.closing = true; w.win.Close(); w.closing = false })
+		d.drain([]*workspace{w}, tabs, false, func() { w.closing = true; w.win.Close(); w.closing = false })
 	}
 }
 
@@ -67,6 +69,13 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 	}
 	resume := d.resumeQuit
 	d.resumeQuit = ""
+	if jobs := d.opts.Schedules; jobs != nil {
+		defer func() {
+			if !d.ending && !d.draining {
+				jobs.Resume()
+			}
+		}()
+	}
 	if e := d.editor; e != nil && e.st != nil && (e.st.DefaultsDirty.Peek() || e.nav.Busy()) {
 		ev.PreventDefault()
 		focus(e.win)
@@ -75,13 +84,35 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 		})
 		return
 	}
+	var scheduled []string
+	if jobs := d.opts.Schedules; jobs != nil {
+		var err error
+		scheduled, err = jobs.Pause()
+		if err != nil {
+			ev.PreventDefault()
+			if err == schedule.ErrStorage {
+				go func() {
+					msg := "定时任务记录已补写，请再次退出。"
+					if jobs.Retry() != nil {
+						msg = "无法保存定时任务记录。请修复存储后再次退出。"
+					}
+					mygo.RunOnMain(func() { d.withWork(func(w *workspace) { w.ctx.Toast(msg) }) })
+				}()
+			} else {
+				d.withWork(func(w *workspace) { w.ctx.Toast("定时任务正在保存，请稍后重试退出。") })
+			}
+			return
+		}
+	}
 	var drafts, running, approvals, compacting int
 	for _, w := range d.windows {
 		if w.store != nil && w.store.Composer.HasUnsent() {
 			drafts++
 		}
 	}
-	for _, st := range d.opts.Runner.ActiveStatuses() {
+	statuses := d.opts.Runner.ActiveStatuses()
+	running = countScheduled(scheduled, statuses)
+	for _, st := range statuses {
 		approvals += st.PendingApprovals
 		switch st.State {
 		case runner.StateRunning, runner.StateAwaitingApproval:
@@ -97,7 +128,7 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 		if installed {
 			detail += " 更新已安装，取消后仍会在下次启动生效。可通过“检查更新…”再次重新启动。"
 		}
-		if len(tabs) > 0 {
+		if len(tabs) > 0 || len(scheduled) > 0 {
 			ev.PreventDefault()
 			// QuitEvent does not distinguish Quit from Relaunch. When an update
 			// is installed, let the user explicitly choose the continuation.
@@ -115,7 +146,7 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 			if err != nil || r.Button < 1 {
 				return
 			}
-			d.drain(d.windows, tabs, func() {
+			d.drain(d.windows, tabs, true, func() {
 				d.resumeQuit = detail
 				if r.Button == 2 {
 					mygo.App.Relaunch()
@@ -181,7 +212,7 @@ func waitTabs(tabs []state.ActiveTerminal, complete func(bool)) {
 	}()
 }
 
-func (d *desktop) drain(windows []*workspace, tabs []state.ActiveTerminal, resume func()) {
+func (d *desktop) drain(windows []*workspace, tabs []state.ActiveTerminal, quit bool, resume func()) {
 	d.draining = true
 	for _, w := range windows {
 		if w.store != nil {
@@ -189,23 +220,44 @@ func (d *desktop) drain(windows []*workspace, tabs []state.ActiveTerminal, resum
 		}
 	}
 	waitTabs(tabs, func(ok bool) {
-		d.draining = false
-		proceed := ok
-		for _, w := range windows {
-			if w.store == nil || w.win.IsDestroyed() {
-				proceed = false
-				continue
+		if quit && ok && d.opts.Schedules != nil {
+			for _, w := range windows {
+				if w.store != nil && !w.store.Draining.Peek() {
+					d.finishDrain(windows, quit, resume, true)
+					return
+				}
 			}
-			if !w.store.Draining.Peek() {
-				proceed = false
-			}
-			w.store.Draining.Set(false)
-			if !ok {
-				w.ctx.Toast("终端清理尚未完成，请稍后重试")
-			}
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				err := d.opts.Schedules.Drain(ctx)
+				mygo.RunOnMain(func() { d.finishDrain(windows, quit, resume, err == nil) })
+			}()
+			return
 		}
-		if proceed {
-			resume()
-		}
+		d.finishDrain(windows, quit, resume, ok)
 	})
+}
+
+func (d *desktop) finishDrain(windows []*workspace, quit bool, resume func(), ok bool) {
+	d.draining = false
+	proceed := ok
+	for _, w := range windows {
+		if w.store == nil || w.win.IsDestroyed() {
+			proceed = false
+			continue
+		}
+		if !w.store.Draining.Peek() {
+			proceed = false
+		}
+		w.store.Draining.Set(false)
+		if !ok {
+			w.ctx.Toast("终端清理或任务保存尚未完成，请检查后重试")
+		}
+	}
+	if proceed {
+		resume()
+	} else if quit && d.opts.Schedules != nil {
+		d.opts.Schedules.Resume()
+	}
 }

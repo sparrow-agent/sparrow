@@ -13,6 +13,7 @@ import (
 )
 
 type notice struct {
+	taskID string
 	ref    runner.ApprovalRef
 	runID  uint64
 	native *mygo.Notification
@@ -75,6 +76,20 @@ func (d *desktop) notify(ev runner.GlobalEvent) {
 		}
 		d.lastApproval[ref] = true
 	}
+	d.showNotice(ev, ref, body, "")
+}
+
+func (d *desktop) notifyTask(id string) {
+	if d.ending || !mygo.NotificationsSupported() {
+		return
+	}
+	p := d.opts.Prefs.Get().Preferences
+	if p.NotificationsEnabled && p.NotifyOnError {
+		d.showNotice(runner.GlobalEvent{}, runner.ApprovalRef{}, "定时任务未能启动，请打开 Sparrow 查看", id)
+	}
+}
+
+func (d *desktop) showNotice(ev runner.GlobalEvent, ref runner.ApprovalRef, body, task string) {
 	if d.notes == nil {
 		d.notes = make(map[string]*notice)
 	}
@@ -97,10 +112,17 @@ func (d *desktop) notify(ev runner.GlobalEvent) {
 			d.dismiss(oldest)
 		}
 	}
+	if task != "" {
+		for id, n := range d.notes {
+			if n.taskID == task {
+				d.dismiss(id)
+			}
+		}
+	}
 	id := rand.Text()
 	native := mygo.NewNotification(mygo.NotificationOptions{ID: id, Title: "Sparrow", Body: body, Group: fmt.Sprintf("%x", sha256.Sum256([]byte(ev.SessionID)))})
 	ctx, cancel := context.WithCancel(context.Background())
-	n := &notice{ref: ref, runID: ev.RunID, native: native, cancel: cancel}
+	n := &notice{taskID: task, ref: ref, runID: ev.RunID, native: native, cancel: cancel}
 	d.notes[id] = n
 	go func() {
 		err := native.ShowContext(ctx)
@@ -134,6 +156,16 @@ func (d *desktop) notificationClick(id string) {
 		return
 	}
 	d.dismiss(id)
+	if n.taskID != "" {
+		d.withWork(func(w *workspace) {
+			if w.store.OpenSchedule != nil {
+				w.store.OpenSchedule(n.taskID)
+			} else {
+				w.ctx.Toast("定时任务未能启动，请检查目录、模型和凭证")
+			}
+		})
+		return
+	}
 	if n.runID != 0 {
 		d.openResult(n.ref.SessionID, n.runID)
 		return

@@ -152,6 +152,10 @@ func (d *desktop) owner(id string) *workspace {
 func (d *desktop) configure(w *workspace) {
 	a := w.store
 	a.Sidebar.HostStatuses = true
+	if d.opts.Schedules != nil {
+		a.Schedules = d.opts.Schedules
+		a.Sidebar.ScheduleUses = d.opts.Schedules.DirectoryUses
+	}
 	// Read the latest host snapshot at delivery, not the one captured at mount.
 	w.ctx.Post(func() { d.syncWorkStatuses(w) })
 	a.Sidebar.OpenWindow = d.newWork

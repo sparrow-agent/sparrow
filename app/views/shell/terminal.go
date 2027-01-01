@@ -54,8 +54,8 @@ func newTerminalPanel(c *ui.Context, a *state.AppStore) *terminalPanel {
 	p.mountSelection()
 	a.ActiveTerminals = p.active
 	ui.Dialog(a.Draining, func(el ui.Element) {
-		ui.Text("正在关闭终端…").Style(theme.Title)
-		ui.Text("取消后窗口保持打开，已开始关闭的终端不会恢复。")
+		ui.Text("正在结束任务并保存记录…").Style(theme.Title)
+		ui.Text("取消后窗口保持打开，已开始关闭的终端和已中止的任务不会恢复。")
 		ui.Button("取消").OnClick(func() { a.Draining.Set(false) })
 	})
 	a.ForgetTerminals = p.forget

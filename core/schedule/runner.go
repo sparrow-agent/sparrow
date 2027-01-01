@@ -19,6 +19,7 @@ var (
 // revalidate Root at both session creation and send admission after any blocking
 // preparation. Never substitute another working directory on failure.
 type Invocation struct {
+	bind func(string)
 	Task
 	Root      *workspace.Root
 	StartedAt time.Time
@@ -29,6 +30,8 @@ type Invocation struct {
 type Executor func(context.Context, Invocation) (sessionID string, err error)
 
 type execution struct {
+	session   string
+	done      chan struct{}
 	ctx       context.Context
 	cancel    context.CancelFunc
 	automatic bool
@@ -37,6 +40,9 @@ type execution struct {
 }
 
 func (s *Service) begin(ctx context.Context, j sdk.Job, start time.Time, automatic bool) (*execution, error) {
+	if s.paused.Load() {
+		return nil, ErrBusy
+	}
 	if s.execute == nil {
 		return nil, ErrUnavailable
 	}
@@ -53,7 +59,7 @@ func (s *Service) begin(ctx context.Context, j sdk.Job, start time.Time, automat
 		return nil, ErrStorage
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	run := &execution{ctx, cancel, automatic, s.snapshot(j), start}
+	run := &execution{ctx: ctx, cancel: cancel, automatic: automatic, task: s.snapshot(j), started: start, done: make(chan struct{})}
 	run.task.Running = true
 	s.active[j.ID] = run
 	s.notify()
@@ -76,7 +82,9 @@ func (s *Service) invoke(run *execution) sdk.RunOutcome {
 	if err != nil {
 		return sdk.RunOutcome{Err: ErrDirectory}
 	}
-	defer leave()
+	// Once begin has published active, removal workers can see the
+	// reservation through DirectoryUses, including after disabling a job.
+	leave()
 	root, err := workspace.Open(run.task.Directory.Path)
 	if err != nil {
 		return sdk.RunOutcome{Err: ErrDirectory}
@@ -86,7 +94,12 @@ func (s *Service) invoke(run *execution) sdk.RunOutcome {
 	if err != nil || dir != run.task.Directory {
 		return sdk.RunOutcome{Err: ErrDirectory}
 	}
-	session, err := s.execute(run.ctx, Invocation{run.task, root, run.started})
+	session, err := s.execute(run.ctx, Invocation{Task: run.task, Root: root, StartedAt: run.started, bind: func(id string) {
+		s.mu.Lock()
+		run.session = id
+		s.notify()
+		s.mu.Unlock()
+	}})
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, ErrAborted):
 		err = ErrAborted
@@ -101,6 +114,10 @@ func (s *Service) invoke(run *execution) sdk.RunOutcome {
 }
 
 func (s *Service) finish(id string, rec sdk.RunRecord) error {
+	if cb := s.onStartFailure; cb != nil && rec.Status == sdk.RunStatusFailed && rec.SessionID == "" && rec.Error != ErrAborted.Error() {
+		go cb(id)
+	}
+	defer close(s.active[id].done)
 	s.active[id].cancel()
 	delete(s.active, id)
 	defer s.notify()
@@ -170,7 +187,7 @@ func (s *Service) Run(ctx context.Context) error {
 	s.polling = true
 	adapter := &runnerStore{s.store, s, ctx}
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); s.polling = false; s.mu.Unlock() }()
+	defer func() { s.mu.Lock(); s.polling = false; clear(s.claimed); s.mu.Unlock() }()
 	runner, err := sdk.NewRunner(sdk.RunnerOptions{Store: adapter, Dispatch: adapter.dispatch, Now: s.now,
 		TickInterval: sdk.DefaultTickInterval, OverlapPolicy: sdk.OverlapSkip, MisfirePolicy: sdk.MisfireSkip})
 	if err != nil {
@@ -197,9 +214,12 @@ func (a *runnerStore) DrainDue(now time.Time, skip bool) []sdk.Job {
 	s := a.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ready() != nil || a.ctx.Err() != nil {
+	if s.paused.Load() || s.ready() != nil || a.ctx.Err() != nil {
 		return nil
 	}
+	// Only the SDK polling goroutine calls DrainDue. Any previous claims
+	// not consumed by launch were skipped by its own overlap guard.
+	clear(s.claimed)
 	due := false
 	for _, j := range s.store.List() {
 		if j.Enabled && !j.NextFireAt.After(now) {
@@ -237,6 +257,7 @@ func (a *runnerStore) RecordRun(id string, rec sdk.RunRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if rec.Status == sdk.RunStatusRunning {
+		defer delete(s.claimed, id)
 		if s.failed && s.claimed[id] {
 			s.missed(id, rec.StartedAt)
 			return ErrStorage
