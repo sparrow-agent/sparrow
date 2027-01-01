@@ -758,7 +758,7 @@ func (m *SessionManager) startPrepared(ms *managedSession, sess sessionHandle, p
 		ms.runCancel = runCancel
 		ms.runDone = runDone
 
-		userPatch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, ReferenceHint: req.ReferenceHint})
+		userPatch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, TerminalParts: req.TerminalParts, ReferenceHint: req.ReferenceHint})
 
 		if !ms.hasSentMsg && ms.title == "" {
 			if trimmed := strings.TrimSpace(rawTitle); trimmed != "" {
@@ -1012,7 +1012,7 @@ func (m *SessionManager) enqueue(ctx context.Context, sessionID string, req Send
 		kind = "steer"
 	}
 	ms.lastActiveAt = m.clock()
-	patch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, ReferenceHint: req.ReferenceHint, Queued: kind})
+	patch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, TerminalParts: req.TerminalParts, ReferenceHint: req.ReferenceHint, Queued: kind})
 	shouldDispatch := ms.enqueueLocked([]SessionEvent{{SessionID: sessionID, Kind: SessionEventPatch, Patch: &patch}}, nil)
 	ms.mu.Unlock()
 
@@ -2328,7 +2328,10 @@ func (m *SessionManager) prepareContentParts(ctx context.Context, cwd, provider,
 	limits := m.lookupImageLimits(provider, model)
 	parts := make([]agent.ContentPart, 0, len(req.Images)+1)
 	if req.Text != "" {
-		parts = append(parts, agent.TextPart(strings.TrimSuffix(req.Text, req.ReferenceHint)))
+		parts = append(parts, agent.TextPart(req.Body()))
+		for _, part := range req.TerminalParts {
+			parts = append(parts, agent.TextPart(part))
+		}
 		if req.ReferenceHint != "" {
 			parts = append(parts, agent.TextPart(req.ReferenceHint))
 		}

@@ -95,6 +95,7 @@ type ImageRef struct {
 
 // UserItem holds payload data for an ItemUser timeline entry.
 type UserItem struct {
+	TerminalParts []string   `json:"terminalParts,omitempty"`
 	ReferenceHint string     `json:"referenceHint,omitempty"`
 	Text          string     `json:"text"`
 	Images        []ImageRef `json:"images,omitempty"`
@@ -325,6 +326,7 @@ func CloneItem(item Item) Item {
 	out := item
 	if item.User != nil {
 		u := *item.User
+		u.TerminalParts = append([]string(nil), item.User.TerminalParts...)
 		if len(u.Images) > 0 {
 			u.Images = append([]ImageRef(nil), item.User.Images...)
 		}

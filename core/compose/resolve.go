@@ -30,9 +30,10 @@ type Image struct {
 type TerminalBlock struct{ Source, Text string }
 
 type Input struct {
-	Terminal []TerminalBlock
-	Text     string
-	Images   []Image
+	Terminal      []TerminalBlock
+	TerminalParts []string // exact, separately persisted SDK text parts on resolved rows
+	Text          string
+	Images        []Image
 	// CommandPath pins a menu selection to its original source. It is never
 	// used to open a file, only compared against freshly discovered metadata.
 	CommandPath string
@@ -155,6 +156,7 @@ func (in Input) EditableText() string {
 }
 
 func (in Input) edit() (string, []string) {
+	in.Text = in.withoutTerminal()
 	rows := referenceRows(in.ReferenceHint)
 	body, ok := strings.CutSuffix(in.Text, in.ReferenceHint)
 	if !ok || len(rows) == 0 {
@@ -184,6 +186,12 @@ func Resolve(ctx context.Context, ext Extensions, cwd string, in, history Input)
 		return Input{}, err
 	}
 	previous, priorRows := history.edit()
+	history.Text = history.withoutTerminal()
+	if len(in.TerminalParts) > 0 {
+		in.Text = in.withoutTerminal()
+		in.Terminal = in.EditableTerminal()
+		in.TerminalParts = nil
+	}
 	// Full-row callers identify the separate part explicitly. An editor
 	// can paste the exact same suffix as ordinary text and must keep it.
 	if len(priorRows) > 0 && in.ReferenceHint == history.ReferenceHint {
@@ -223,10 +231,12 @@ func Resolve(ctx context.Context, ext Extensions, cwd string, in, history Input)
 			if block.Text == "" {
 				continue
 			}
+			part := fmt.Sprintf("[%s · 终端输出]\n%s", block.Source, block.Text)
 			if b.Len() > 0 {
-				b.WriteString("\n\n")
+				part = "\n\n" + part
 			}
-			fmt.Fprintf(&b, "[%s · 终端输出]\n%s", block.Source, block.Text)
+			in.TerminalParts = append(in.TerminalParts, part)
+			b.WriteString(part)
 		}
 		b.WriteString(in.ReferenceHint)
 		in.Text = b.String()

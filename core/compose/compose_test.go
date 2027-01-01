@@ -238,6 +238,10 @@ func TestTemplateReferenceEditRoundTrip(t *testing.T) {
 			t.Fatalf("reference retained: %+v", removed)
 		}
 	}
+	omitted, err := Resolve(t.Context(), svc, cwd, Input{Text: "/tpl 正文 " + token, Terminal: []TerminalBlock{{"终端 1", token}}}, Input{})
+	if err != nil || omitted.EditableText() != "检查 正文\n"+token {
+		t.Fatal("terminal hid explicit reference", omitted, err)
+	}
 	manual := "正文" + hintStart + "- file: 中文 文件.md\n" + hintEnd
 	old := run(token, Input{})
 	if got := run(manual, old).EditableText(); got != manual {
@@ -265,7 +269,7 @@ func TestTerminalLiteralAfterReferences(t *testing.T) {
 		if (text != "") != strings.Contains(got.ReferenceHint, "manual.txt") {
 			t.Fatal(got)
 		}
-		edited, err := Resolve(t.Context(), nil, dir, Input{Text: got.EditableText()}, got)
+		edited, err := Resolve(t.Context(), nil, dir, Input{Text: got.EditableText(), Terminal: got.EditableTerminal()}, got)
 		if err != nil || edited.Text != got.Text {
 			t.Fatal(edited, err)
 		}

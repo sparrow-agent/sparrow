@@ -128,7 +128,7 @@ func NewAppStoreWithSettings(r AppRunner, proj SidebarProjects, appCfg config.Co
 			if target == nil {
 				return
 			}
-			app.Composer.EnterBranchEdit(target.OriginalText)
+			app.Composer.EnterBranchEdit(target.OriginalText, target.Terminal...)
 		},
 		OnCancelBranchEdit: func(restoreDraft bool) {
 			app.Composer.ExitBranchEdit(restoreDraft)

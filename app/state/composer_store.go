@@ -591,7 +591,7 @@ func (s *ComposerState) DefaultNewSessionSelection() (ModelSelection, bool) {
 
 // EnterBranchEdit stashes the current draft/attachments and loads originalText
 // into the composer for editing a historical user message into a new branch.
-func (s *ComposerState) EnterBranchEdit(originalText string) {
+func (s *ComposerState) EnterBranchEdit(originalText string, terminal ...compose.TerminalBlock) {
 	s.editOpGen++
 	if !s.hasBranchStash {
 		s.stashedCommand = s.draftCommands[s.currentSessionID]
@@ -601,7 +601,11 @@ func (s *ComposerState) EnterBranchEdit(originalText string) {
 		s.hasBranchStash = true
 	}
 	delete(s.draftCommands, s.currentSessionID)
-	s.TerminalBlocks.Set(nil)
+	blocks := make([]*compose.TerminalBlock, 0, len(terminal))
+	for _, b := range terminal {
+		blocks = append(blocks, &b)
+	}
+	s.TerminalBlocks.Set(blocks)
 	s.Draft.Set(originalText)
 	s.Attachments.Set(nil)
 	s.ErrorMsg.Set("")

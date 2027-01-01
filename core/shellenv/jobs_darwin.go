@@ -82,20 +82,36 @@ func (j *Jobs) Cleanup() {
 	if j.sid == 0 {
 		return
 	}
+	j.reap(processTable{
+		list:   func() ([]unix.KinfoProc, error) { return unix.SysctlKinfoProcSlice("kern.proc.all") },
+		sid:    unix.Getsid,
+		lookup: func(pid int) (*unix.KinfoProc, error) { return unix.SysctlKinfoProc("kern.proc.pid", pid) },
+		signal: unix.Kill,
+	})
+}
+
+type processTable struct {
+	list   func() ([]unix.KinfoProc, error)
+	sid    func(int) (int, error)
+	lookup func(int) (*unix.KinfoProc, error)
+	signal func(int, unix.Signal) error
+}
+
+func (j *Jobs) reap(table processTable) {
 	for pass := 0; ; pass++ {
 		sig := unix.SIGTERM
 		if pass >= 5 {
 			sig = unix.SIGKILL
 		}
-		if j.sweep(sig) {
+		if j.sweep(table, sig) {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 }
 
-func (j *Jobs) sweep(sig unix.Signal) bool {
-	all, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+func (j *Jobs) sweep(table processTable, sig unix.Signal) bool {
+	all, err := table.list()
 	if err != nil {
 		return false
 	}
@@ -104,25 +120,51 @@ func (j *Jobs) sweep(sig unix.Signal) bool {
 			return true
 		} // recycled leader ID
 	}
+	// Reading the SID is not atomic with enumeration. A disappearing
+	// parent may have forked a child just outside the first snapshot.
+	seen := make(map[int32]unix.Timeval, len(all))
 	empty := true
 	for _, k := range all {
 		pid := int(k.Proc.P_pid)
 		if pid <= 1 || k.Proc.P_stat == 5 {
 			continue
 		} // zombies have released their files
-		sid, err := unix.Getsid(pid)
-		if err != nil || sid != j.sid {
+		sid, err := table.sid(pid)
+		if err != nil {
+			empty = false
+			continue
+		}
+		seen[k.Proc.P_pid] = k.Proc.P_starttime
+		if sid != j.sid {
 			continue
 		}
 		empty = false
 		// Check both birth time and session again just before signalling.
-		live, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+		live, err := table.lookup(pid)
 		if err != nil || live.Proc.P_starttime != k.Proc.P_starttime {
 			continue
 		}
-		if sid, err = unix.Getsid(pid); err == nil && sid == j.sid {
-			_ = unix.Kill(pid, sig)
+		if sid, err = table.sid(pid); err == nil && sid == j.sid {
+			_ = table.signal(pid, sig)
 		}
 	}
-	return empty
+	if !empty {
+		return false
+	}
+	// Require every live process at the second snapshot to have a known
+	// non-matching SID and the same birth time. New and recycled PIDs
+	// require another pass, including a child whose parent left the SID.
+	after, err := table.list()
+	if err != nil {
+		return false
+	}
+	for _, k := range after {
+		if k.Proc.P_pid <= 1 || k.Proc.P_stat == 5 {
+			continue
+		}
+		if start, ok := seen[k.Proc.P_pid]; !ok || start != k.Proc.P_starttime {
+			return false
+		}
+	}
+	return true
 }

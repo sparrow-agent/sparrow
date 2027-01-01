@@ -213,7 +213,8 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 	}
 
 	// Prepare and validate payload AND target credential BEFORE mutating the active branch.
-	previous := SendRequest{Text: target.Message.Text(), ReferenceHint: timeline.ReferencePart(target.Message)}
+	terminal, hint := timeline.UserParts(target.Message)
+	previous := SendRequest{Text: target.Message.Text(), TerminalParts: terminal, ReferenceHint: hint}
 	parts, imgRefs, err := m.prepareContentParts(ctx, ms.cwd, targetProvider, targetModel, &req, previous)
 	if err != nil {
 		ms.abortIdleWriteOp()
@@ -370,7 +371,7 @@ func (m *SessionManager) EditFromEntry(ctx context.Context, sessionID, userEntry
 	ms.runDone = runDone
 
 	reloadedSnap := ms.snapshotLocked()
-	userPatch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, ReferenceHint: req.ReferenceHint})
+	userPatch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, TerminalParts: req.TerminalParts, ReferenceHint: req.ReferenceHint})
 	ms.hasSentMsg = true
 	st := ms.statusLocked()
 	sessEvents = append(sessEvents,

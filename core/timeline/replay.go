@@ -5,20 +5,40 @@ import (
 	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/session"
+	"github.com/sparrow-agent/sparrow/core/compose"
 )
 
-// ReferencePart preserves the second text block of a composed user message.
-// The composer validates the format before treating it as metadata.
-func ReferencePart(msg *session.Message) string {
-	if len(msg.Content) < 2 || msg.Content[0].Type != session.ContentTypeText || msg.Content[1].Type != session.ContentTypeText {
-		return ""
+// UserParts only trusts independent SDK text blocks following the user
+// body. Never search inside the body or the terminal output for markers.
+func UserParts(msg *session.Message) ([]string, string) {
+	if len(msg.Content) < 2 || msg.Content[0].Type != session.ContentTypeText {
+		return nil, ""
 	}
-	for _, block := range msg.Content[2:] {
-		if block.Type != session.ContentTypeImage {
-			return ""
+	var terminal []string
+	var hint string
+	images := false
+	for _, b := range msg.Content[1:] {
+		if b.Type == session.ContentTypeImage {
+			images = true
+			continue
+		}
+		if images || b.Type != session.ContentTypeText || hint != "" {
+			return nil, ""
+		}
+		if _, ok := compose.ParseTerminalPart(b.Text); ok {
+			terminal = append(terminal, b.Text)
+		} else {
+			hint = b.Text
 		}
 	}
-	return msg.Content[1].Text
+	return terminal, hint
+}
+
+// ReferencePart returns the optional SDK reference hint following the body
+// and any literal terminal blocks.
+func ReferencePart(msg *session.Message) string {
+	_, hint := UserParts(msg)
+	return hint
 }
 
 // FromTranscript replays a persisted session transcript along res.Path (or
@@ -71,6 +91,7 @@ func FromTranscriptAtLeaf(tr *session.Transcript, res *session.BranchResolution,
 			msg := e.Message
 			switch msg.Role {
 			case session.RoleUser:
+				terminal, hint := UserParts(msg)
 				var textBuf strings.Builder
 				var images []ImageRef
 				for _, b := range msg.Content {
@@ -91,7 +112,8 @@ func FromTranscriptAtLeaf(tr *session.Transcript, res *session.BranchResolution,
 					Kind:          ItemUser,
 					Timestamp:     e.Timestamp,
 					User: &UserItem{
-						ReferenceHint: ReferencePart(msg),
+						TerminalParts: terminal,
+						ReferenceHint: hint,
 						Text:          textBuf.String(),
 						Images:        images,
 					},
