@@ -42,6 +42,7 @@ type Service struct {
 	active                  map[string]*execution
 	pending                 map[string]sdk.RunRecord
 	claimed                 map[string]bool
+	rollbackID              string
 	polling, closed, failed bool
 }
 
@@ -139,6 +140,14 @@ func (s *Service) Retry() error {
 		if err := s.load(); err != nil {
 			return err
 		}
+	}
+	// A failed DrainDue left the schedule unchanged. Force a real atomic
+	// save without consuming the due time before allowing another tick.
+	if s.rollbackID != "" {
+		if _, err := s.store.Update(s.rollbackID, func(*sdk.Job) error { return nil }); err != nil {
+			return ErrStorage
+		}
+		s.rollbackID = ""
 	}
 	for id, rec := range s.pending {
 		if s.store.RecordRun(id, rec) != nil {

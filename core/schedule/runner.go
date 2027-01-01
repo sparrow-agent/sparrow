@@ -6,6 +6,7 @@ import (
 	"time"
 
 	sdk "github.com/sparrow-agent/sparrow-agent/schedule"
+	"github.com/sparrow-agent/sparrow/core/workspace"
 )
 
 var (
@@ -14,15 +15,25 @@ var (
 	ErrDirectory = errors.New("任务目录已失效，请重新确认")
 )
 
+// Invocation borrows a pinned directory until Executor returns. Executors must
+// revalidate Root at both session creation and send admission after any blocking
+// preparation. Never substitute another working directory on failure.
+type Invocation struct {
+	Task
+	Root      *workspace.Root
+	StartedAt time.Time
+}
+
 // Executor must wait for the actual terminal outcome, including cancellation.
 // Only the session ID and safe error categories reach the history file.
-type Executor func(context.Context, Task) (sessionID string, err error)
+type Executor func(context.Context, Invocation) (sessionID string, err error)
 
 type execution struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	automatic bool
 	task      Task
+	started   time.Time
 }
 
 func (s *Service) begin(ctx context.Context, j sdk.Job, start time.Time, automatic bool) (*execution, error) {
@@ -37,29 +48,50 @@ func (s *Service) begin(ctx context.Context, j sdk.Job, start time.Time, automat
 	}
 	delete(s.claimed, j.ID)
 	if err := s.store.RecordRun(j.ID, sdk.RunRecord{StartedAt: start, Status: sdk.RunStatusRunning}); err != nil {
-		s.failed = true
+		s.missed(j.ID, start)
 		s.notify()
 		return nil, ErrStorage
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	run := &execution{ctx, cancel, automatic, s.snapshot(j)}
+	run := &execution{ctx, cancel, automatic, s.snapshot(j), start}
 	run.task.Running = true
 	s.active[j.ID] = run
 	s.notify()
 	return run, nil
 }
 
+// The SDK has already advanced NextFireAt. Persist a failed attempt on
+// recovery instead of replaying a consumed trigger or silently dropping it.
+func (s *Service) missed(id string, start time.Time) {
+	s.failed = true
+	delete(s.claimed, id)
+	s.pending[id] = sdk.RunRecord{StartedAt: start, FinishedAt: s.now().UTC(), Status: sdk.RunStatusFailed, Error: "存储失败，未执行"}
+}
+
 func (s *Service) invoke(run *execution) sdk.RunOutcome {
 	if run.ctx.Err() != nil {
 		return sdk.RunOutcome{Err: ErrAborted}
 	}
-	if run.task.Directory.Validate() != nil {
+	leave, err := workspace.Admit()
+	if err != nil {
 		return sdk.RunOutcome{Err: ErrDirectory}
 	}
-	session, err := s.execute(run.ctx, run.task)
+	defer leave()
+	root, err := workspace.Open(run.task.Directory.Path)
+	if err != nil {
+		return sdk.RunOutcome{Err: ErrDirectory}
+	}
+	defer root.Close()
+	dir, err := confirmed(root)
+	if err != nil || dir != run.task.Directory {
+		return sdk.RunOutcome{Err: ErrDirectory}
+	}
+	session, err := s.execute(run.ctx, Invocation{run.task, root, run.started})
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, ErrAborted):
 		err = ErrAborted
+	case errors.Is(err, workspace.ErrRootChanged), errors.Is(err, ErrDirectory):
+		err = ErrDirectory
 	case err != nil:
 		err = ErrExecution
 	}
@@ -183,6 +215,7 @@ func (a *runnerStore) DrainDue(now time.Time, skip bool) []sdk.Job {
 	for _, j := range s.store.List() {
 		if j.Enabled && !j.NextFireAt.After(now) {
 			s.failed = true
+			s.rollbackID = j.ID
 			return nil
 		}
 	}
@@ -202,6 +235,10 @@ func (a *runnerStore) RecordRun(id string, rec sdk.RunRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if rec.Status == sdk.RunStatusRunning {
+		if s.failed && s.claimed[id] {
+			s.missed(id, rec.StartedAt)
+			return ErrStorage
+		}
 		j, err := s.lookup(id)
 		if err != nil {
 			return err

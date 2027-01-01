@@ -86,6 +86,10 @@ func ConfirmDirectory(path string) (Directory, error) {
 		return Directory{}, err
 	}
 	defer root.Close()
+	return confirmed(root)
+}
+
+func confirmed(root *workspace.Root) (Directory, error) {
 	id := root.Identity()
 	st, ok := id.Info().Sys().(*syscall.Stat_t)
 	if !ok || !validText(id.Path) {

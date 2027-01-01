@@ -32,7 +32,7 @@ func TestGrace(t *testing.T) {
 
 func TestRunnerAbort(t *testing.T) {
 	started := make(chan struct{})
-	s, c, now := setup(t, func(ctx context.Context, j Task) (string, error) {
+	s, c, now := setup(t, func(ctx context.Context, j Invocation) (string, error) {
 		close(started)
 		<-ctx.Done()
 		return "session", ctx.Err()
@@ -80,7 +80,7 @@ func TestRunnerAbort(t *testing.T) {
 }
 
 func TestReplacedDirectory(t *testing.T) {
-	s, c, _ := setup(t, func(context.Context, Task) (string, error) { t.Fatal("ran in replacement"); return "", nil })
+	s, c, _ := setup(t, func(context.Context, Invocation) (string, error) { t.Fatal("ran in replacement"); return "", nil })
 	j, err := s.Create(c)
 	check(t, err)
 	check(t, os.Rename(c.Directory.Path, c.Directory.Path+".old"))
@@ -105,7 +105,7 @@ func blockWrites(t *testing.T, s *Service) func() {
 func TestWriteFailure(t *testing.T) {
 	var restore func()
 	calls := 0
-	s, c, now := setup(t, func(context.Context, Task) (string, error) {
+	s, c, now := setup(t, func(context.Context, Invocation) (string, error) {
 		calls++
 		return "done", nil
 	})
@@ -119,6 +119,9 @@ func TestWriteFailure(t *testing.T) {
 	}
 	if len(a.DrainDue(*now, true)) != 0 {
 		t.Fatal("dispatched on rollback")
+	}
+	if s.Retry() != ErrStorage {
+		t.Fatal("false recovery after claim rollback")
 	}
 	if _, err = s.List(); err != ErrStorage {
 		t.Fatal(err)
@@ -137,13 +140,16 @@ func TestWriteFailure(t *testing.T) {
 	a.dispatch(t.Context(), due[0])
 	rec.Status = sdk.RunStatusFailed
 	check(t, a.RecordRun(j.ID, rec))
+	if s.Retry() != ErrStorage {
+		t.Fatal("false recovery after start failure")
+	}
 	if calls != 0 {
 		t.Fatal("executed without start record")
 	}
 	restore()
 	check(t, s.Retry())
 	original := s.execute
-	s.execute = func(ctx context.Context, j Task) (string, error) {
+	s.execute = func(ctx context.Context, j Invocation) (string, error) {
 		restore = blockWrites(t, s)
 		return original(ctx, j)
 	}
@@ -154,14 +160,14 @@ func TestWriteFailure(t *testing.T) {
 	check(t, s.Retry())
 	got, err := s.Get(j.ID)
 	check(t, err)
-	if calls != 1 || len(got.History) != 1 || got.History[0].SessionID != "done" {
+	if calls != 1 || len(got.History) != 2 || got.History[0].Error != "存储失败，未执行" || got.History[1].SessionID != "done" {
 		t.Fatal(calls, got)
 	}
 }
 
 func TestClaimInvalidation(t *testing.T) {
 	calls := 0
-	s, c, now := setup(t, func(context.Context, Task) (string, error) { calls++; return "s", nil })
+	s, c, now := setup(t, func(context.Context, Invocation) (string, error) { calls++; return "s", nil })
 	j, err := s.Create(c)
 	check(t, err)
 	a := runnerStore{s.store, s, t.Context()}
@@ -205,7 +211,7 @@ func TestRestartDispatch(t *testing.T) {
 			*now = job.NextFireAt.Add(time.Second)
 			ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
 			defer stop()
-			s, err := open(func(_ context.Context, task Task) (string, error) {
+			s, err := open(func(_ context.Context, task Invocation) (string, error) {
 				defer stop()
 				if task.Config != c || task.ID != job.ID {
 					t.Errorf("unexpected task %+v", task)
@@ -224,5 +230,37 @@ func TestRestartDispatch(t *testing.T) {
 				t.Fatal(got)
 			}
 		})
+	}
+}
+
+func TestPinnedAdmission(t *testing.T) {
+	ready, resume := make(chan struct{}), make(chan struct{})
+	s, c, _ := setup(t, func(ctx context.Context, run Invocation) (string, error) {
+		close(ready)
+		<-resume
+		if err := run.Root.Validate(); err != nil {
+			return "", err
+		}
+		return "wrong", nil
+	})
+	j, err := s.Create(c)
+	check(t, err)
+	done := make(chan error, 1)
+	go func() { done <- s.RunNow(t.Context(), j.ID) }()
+	select {
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		t.Fatal("not started")
+	}
+	check(t, os.Rename(c.Directory.Path, c.Directory.Path+".old"))
+	check(t, os.Mkdir(c.Directory.Path, 0700))
+	close(resume)
+	if err := <-done; err != ErrDirectory {
+		t.Fatal(err)
+	}
+	got, err := s.Get(j.ID)
+	check(t, err)
+	if len(got.History) != 1 || got.History[0].Error != ErrDirectory.Error() || got.History[0].SessionID != "" {
+		t.Fatal(got)
 	}
 }

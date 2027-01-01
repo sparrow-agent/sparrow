@@ -170,7 +170,7 @@ func TestCorruptStore(t *testing.T) {
 
 func TestHistory(t *testing.T) {
 	count := 0
-	s, c, now := setup(t, func(ctx context.Context, j Task) (string, error) {
+	s, c, now := setup(t, func(ctx context.Context, j Invocation) (string, error) {
 		count++
 		if count == 22 {
 			return "failed", errors.New("sensitive output")
