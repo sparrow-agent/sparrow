@@ -54,6 +54,8 @@ const (
 // SessionStatus is the lightweight status summary consumed by sidebar rows and
 // global state subscribers.
 type SessionStatus struct {
+	HasReminders    bool
+	ReminderWarning string
 	// OperationID identifies the active run or manual compaction across handle rebuilds.
 	OperationID      uint64
 	SessionID        string
@@ -188,6 +190,8 @@ type Options struct {
 
 // sessionHandle is the internal seam implemented by *agent.Session and test fakes.
 type sessionHandle interface {
+	NextReminderFire() time.Time
+	ClaimDueReminders(time.Time) []string
 	ID() string
 	WorkingDir() string
 	Model() string

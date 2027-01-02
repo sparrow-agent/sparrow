@@ -52,6 +52,9 @@ type desktop struct {
 // Start restores the saved appearance before the first native frame.
 func Start(opts Options) func() {
 	d := &desktop{opts: opts}
+	if r, ok := opts.Runner.(reminderController); ok {
+		r.SetReminderGuard(d.allowReminder)
+	}
 	unsubscribe := d.bindPreferences()
 	offRecovery := watchRecovery(opts.Updater.Version().Version)
 	offStatus := d.observeStatuses()

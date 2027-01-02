@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -92,6 +93,11 @@ func TestStrictScheduledCreation(t *testing.T) {
 	snap, err := m.CreateSession(t.Context(), opts)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, name := range m.getSession(snap.SessionID).handle().(*agent.Session).ToolNames() {
+		if slices.Contains([]string{"schedule_create", "schedule_delete", "schedule_list"}, name) {
+			t.Fatal("unexpected scheduled tool", name)
+		}
 	}
 	if snap.Cwd != opts.Cwd || snap.Provider != opts.Provider || snap.Model != opts.Model {
 		t.Fatal(snap)

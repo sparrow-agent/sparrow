@@ -20,6 +20,10 @@ import (
 )
 
 type fakeSession struct {
+	claimHook       func()
+	reminderMu      sync.Mutex
+	fire            time.Time
+	prompts         []string
 	mu              sync.Mutex
 	id              string
 	cwd             string

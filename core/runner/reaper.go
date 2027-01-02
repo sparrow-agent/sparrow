@@ -44,10 +44,13 @@ func (m *SessionManager) reapOnce() int {
 			ms.state == StateIdle &&
 			!ms.runInFlight &&
 			!ms.opInFlight &&
+			!ms.hasRemindersLocked() &&
+			(ms.reminders.disabled || ms.sess.NextReminderFire().IsZero()) &&
 			ms.broker.PendingCount() == 0 &&
 			now.Sub(ms.lastActiveAt) >= m.idleTTL
 		if eligible {
 			ms.closed = true
+			ms.stopReminderLocked()
 			delete(m.sessions, id)
 			toClose = append(toClose, ms)
 		}

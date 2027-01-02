@@ -41,6 +41,8 @@ type queuedEvent struct {
 // SessionManager orchestrates multiple concurrent agent sessions across projects,
 // mediating lifecycle, event reduction, approvals, conflict checks, and idle reaping.
 type SessionManager struct {
+	remindersPaused  atomic.Bool
+	reminderGuard    func(context.Context, string, func()) bool
 	reviewDir        string
 	extensions       compose.Extensions
 	store            session.Store
@@ -81,6 +83,7 @@ type SessionManager struct {
 var runSequence atomic.Uint64
 
 type managedSession struct {
+	reminders reminderState
 	// Single-use authority held only by the original strict handle. Reload
 	// creates a new managedSession. Any idle mutation or send consumes it.
 	scheduledRoot   *workspace.Root
@@ -406,7 +409,11 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 			return nil, err
 		}
 	}
-	sess, err := m.newHandleFunc(aOpts...)
+	mode := agent.SessionRemindersHostWakeup
+	if opts.ExpectedRoot != nil {
+		mode = agent.SessionRemindersDisabled
+	}
+	sess, err := m.newHandleFunc(append(aOpts, agent.WithSessionReminders(mode))...)
 	if err != nil {
 		return nil, err
 	}
@@ -436,6 +443,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 	cwdInfo, _ := os.Stat(sess.WorkingDir())
 	ms = &managedSession{
 		scheduledRoot: opts.ExpectedRoot,
+		reminders:     reminderState{disabled: opts.ExpectedRoot != nil},
 		cwdInfo:       cwdInfo,
 		mgr:           m,
 		id:            sess.ID(),
@@ -477,6 +485,7 @@ func (m *SessionManager) CreateSession(ctx context.Context, opts CreateOptions) 
 	epoch := m.nextHandleEpoch
 	ms.mu.Lock()
 	ms.epoch = epoch
+	ms.armReminderLocked(0)
 	snap.Epoch = epoch
 	ms.unsub = unsub
 	shouldDispatch := ms.enqueueLocked(nil, []GlobalEvent{{SessionID: ms.id, Status: &st, ListDirty: true}})
@@ -549,6 +558,7 @@ func (m *SessionManager) OpenSession(ctx context.Context, sessionID string, opts
 	epoch := m.nextHandleEpoch
 	ms.mu.Lock()
 	ms.epoch = epoch
+	ms.armReminderLocked(0)
 	snap.Epoch = epoch
 	st := snap.Status
 	shouldDispatch := ms.enqueueLocked(nil, []GlobalEvent{{SessionID: sessionID, Status: &st}})
@@ -606,7 +616,7 @@ func (m *SessionManager) loadSession(ctx context.Context, sessionID string, opts
 	})
 	aOpts = append(aOpts, agent.WithApprovalHandler(broker.Handler))
 
-	sess, err := m.resumeHandleFunc(ctx, m.store, sessionID, aOpts...)
+	sess, err := m.resumeHandleFunc(ctx, m.store, sessionID, append(aOpts, agent.WithSessionReminders(agent.SessionRemindersHostWakeup))...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -722,6 +732,7 @@ func (m *SessionManager) send(ctx context.Context, sessionID string, req SendReq
 		return ErrScheduledConfig
 	}
 	ms.scheduledRoot = nil
+	ms.stopReminderLocked()
 	ms.runInFlight = true
 	baseStamp := ms.stamp
 	explicitRoot := ms.explicitRoot
@@ -735,6 +746,7 @@ func (m *SessionManager) send(ctx context.Context, sessionID string, req SendReq
 	releaseBusy := func() {
 		ms.mu.Lock()
 		ms.runInFlight = false
+		ms.armReminderLocked(0)
 		ms.mu.Unlock()
 	}
 
@@ -796,17 +808,19 @@ func (m *SessionManager) send(ctx context.Context, sessionID string, req SendReq
 		}
 
 	}
-	return m.startPrepared(ms, sess, preparedSend{consume, req, rawTitle, parts, imgRefs, currentStamp, nil})
+	return m.startPrepared(ms, sess, preparedSend{consume: consume, request: req, title: rawTitle, parts: parts, images: imgRefs, stamp: currentStamp})
 }
 
 type preparedSend struct {
-	consume func() bool
-	request SendRequest
-	title   string
-	parts   []agent.ContentPart
-	images  []timeline.ImageRef
-	stamp   storeStamp
-	wait    *scheduledWait
+	consume  func() bool
+	request  SendRequest
+	title    string
+	parts    []agent.ContentPart
+	images   []timeline.ImageRef
+	stamp    storeStamp
+	wait     *scheduledWait
+	reminder bool
+	guard    func(context.Context, string, func()) bool
 }
 
 // The streaming goroutine consumes the selection before publishing any
@@ -822,68 +836,97 @@ func (m *SessionManager) startPrepared(ms *managedSession, sess sessionHandle, p
 		if p.wait != nil {
 			err = p.wait.root.Validate()
 		}
-		m.mu.Lock()
-		ms.mu.Lock()
-		if p.wait != nil && err == nil {
-			err = p.wait.ctx.Err()
-			if ms.configRev != m.configRev {
-				err = ErrScheduledConfig
+		var runID uint64
+		runCtx, runCancel := context.WithCancel(m.baseCtx)
+		defer runCancel()
+		runDone := make(chan struct{})
+		admit := func() {
+			m.mu.Lock()
+			ms.mu.Lock()
+			if p.wait != nil && err == nil {
+				err = p.wait.ctx.Err()
+				if ms.configRev != m.configRev {
+					err = ErrScheduledConfig
+				}
 			}
+			if p.reminder && (m.remindersPaused.Load() || ms.configRev != m.configRev || m.baseCtx.Err() != nil) {
+				err = agent.ErrSessionBusy
+			}
+			if m.closed || ms.closed {
+				err = agent.ErrSessionClosed
+			} else if p.consume != nil && !p.consume() {
+				err = gitx.ErrStale
+				if p.wait != nil {
+					err = workspace.ErrRootChanged
+				}
+			}
+			if err != nil {
+				ms.runInFlight = false
+				ms.scheduleReminderLocked(reminderRetry)
+				ms.mu.Unlock()
+				m.mu.Unlock()
+				return
+			}
+			if p.reminder {
+				ms.reminders.starting = req.Text
+				ms.reminders.queue = ms.reminders.queue[1:]
+				ms.reminders.warning = ""
+			}
+			ms.state = StateRunning
+			ms.lastActiveAt = m.clock()
+			ms.lastError = ""
+			ms.preRunStamp = currentStamp
+			ms.beginResultLocked()
+			runID = ms.runID
+			ms.runCancel = runCancel
+			ms.runDone = runDone
+
+			var events []SessionEvent
+			if !p.reminder {
+				userPatch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, TerminalParts: req.TerminalParts, ReferenceHint: req.ReferenceHint})
+				events = append(events, SessionEvent{SessionID: sessionID, Kind: SessionEventPatch, Patch: &userPatch})
+			}
+
+			if !ms.hasSentMsg && ms.title == "" {
+				if trimmed := strings.TrimSpace(rawTitle); trimmed != "" {
+					autoTitle = truncateTitle(trimmed, 80)
+					ms.title = autoTitle
+				}
+			}
+			ms.hasSentMsg = true
+			st := ms.statusLocked()
+			shouldDispatch = ms.enqueueLocked(
+				append(events, SessionEvent{SessionID: sessionID, Kind: SessionEventStatus, Status: &st}),
+				[]GlobalEvent{{SessionID: sessionID, Status: &st}},
+			)
+
+			m.bgWG.Add(1)
+			if autoTitle != "" {
+				m.bgWG.Add(1)
+			}
+			ms.mu.Unlock()
+			m.mu.Unlock()
 		}
-		if m.closed || ms.closed {
-			err = agent.ErrSessionClosed
-		} else if p.consume != nil && !p.consume() {
-			err = gitx.ErrStale
-			if p.wait != nil {
-				err = workspace.ErrRootChanged
+		if p.guard == nil {
+			admit()
+		} else {
+			// Treat a missing callback as a refusal. Only the admission transition
+			// registers bgWG work and assigns a run ID.
+			p.guard(m.baseCtx, sessionID, admit)
+			if err == nil && runID == 0 {
+				ms.mu.Lock()
+				ms.runInFlight = false
+				ms.armReminderLocked(reminderRetry)
+				ms.mu.Unlock()
+				err = agent.ErrSessionBusy
 			}
 		}
 		if err != nil {
-			ms.runInFlight = false
-			ms.mu.Unlock()
-			m.mu.Unlock()
 			ready <- err
 			return
 		}
-		runCtx, runCancel := context.WithCancel(m.baseCtx)
-		runDone := make(chan struct{})
-		ms.state = StateRunning
-		ms.lastActiveAt = m.clock()
-		ms.lastError = ""
-		ms.preRunStamp = currentStamp
-		ms.beginResultLocked()
-		runID := ms.runID
-		ms.runCancel = runCancel
-		ms.runDone = runDone
-
-		userPatch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, TerminalParts: req.TerminalParts, ReferenceHint: req.ReferenceHint})
-
-		if !ms.hasSentMsg && ms.title == "" {
-			if trimmed := strings.TrimSpace(rawTitle); trimmed != "" {
-				autoTitle = truncateTitle(trimmed, 80)
-				ms.title = autoTitle
-			}
-		}
-		ms.hasSentMsg = true
-		st := ms.statusLocked()
-		shouldDispatch = ms.enqueueLocked(
-			[]SessionEvent{
-				{SessionID: sessionID, Kind: SessionEventPatch, Patch: &userPatch},
-				{SessionID: sessionID, Kind: SessionEventStatus, Status: &st},
-			},
-			[]GlobalEvent{{SessionID: sessionID, Status: &st}},
-		)
-
-		m.bgWG.Add(1)
-		if autoTitle != "" {
-			m.bgWG.Add(1)
-		}
-		ms.mu.Unlock()
-		m.mu.Unlock()
-
 		defer m.bgWG.Done()
 		defer close(runDone)
-		defer runCancel()
 		if p.wait != nil {
 			stop := context.AfterFunc(p.wait.ctx, runCancel)
 			defer stop()
@@ -895,6 +938,9 @@ func (m *SessionManager) startPrepared(ms *managedSession, sess sessionHandle, p
 		runErr := runCtx.Err()
 		if runErr == nil || p.wait != nil {
 			_, runErr = sess.StreamContent(runCtx, p.parts, nil)
+		}
+		if p.reminder && ms.reminderRejected(runErr) {
+			return
 		}
 		result := ms.finishRun(runErr)
 		if p.wait != nil {
@@ -986,7 +1032,8 @@ func (ms *managedSession) finishRun(runErr error) RunOutcome {
 	ms.mu.Unlock()
 
 	// Post-run optimistic conflict check and lightweight tree/EntryID sync.
-	postStamp, stampErr, treeSync, replayed := ms.readTreeSync(sessLeaf, explicitRoot)
+	tr, readErr := ms.mgr.store.Get(ms.id)
+	postStamp, stampErr, treeSync, replayed := ms.treeSyncFrom(tr, readErr, sessLeaf, explicitRoot)
 	if stampErr == nil && !conflictsAfterRun(preRun, sessLeaf, postStamp) {
 		ms.saveProofs(preRun.EntryCount, live, replayed)
 	}
@@ -997,6 +1044,15 @@ func (ms *managedSession) finishRun(runErr error) RunOutcome {
 	ms.leafID = sessLeaf
 	ms.explicitRoot = explicitRoot
 	if treeSync != nil {
+		if ms.reminders.busyClaim && !conflictsAfterRun(preRun, sessLeaf, postStamp) && len(tr.Entries) > preRun.EntryCount {
+			fresh := make(map[string]bool)
+			for _, entry := range tr.Entries[preRun.EntryCount:] {
+				fresh[entry.ID] = true
+			}
+			if patch := ms.reducer.RestoreFollowUps(ms.reminders.runStart, replayed.Items, fresh); patch != nil {
+				sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventPatch, Patch: patch})
+			}
+		}
 		bindings := ms.reducer.SyncEntryIDs(replayed.Items, sessLeaf, treeSync.Tree)
 		treeSync.EntryByID = bindings
 		sessEvents = append(sessEvents, SessionEvent{
@@ -1019,6 +1075,7 @@ func (ms *managedSession) finishRun(runErr error) RunOutcome {
 	ms.runCancel = nil
 	ms.runDone = nil
 	ms.lastActiveAt = ms.mgr.clock()
+	ms.armReminderLocked(0)
 	st := ms.statusLocked()
 	if detectedConflict {
 		sessEvents = append(sessEvents, SessionEvent{
@@ -1395,6 +1452,7 @@ func (m *SessionManager) ReloadSession(ctx context.Context, sessionID string) (*
 			return nil, agent.ErrSessionBusy
 		}
 		old.closed = true
+		old.stopReminderLocked()
 		delete(m.sessions, sessionID)
 		old.mu.Unlock()
 	}
@@ -1431,6 +1489,7 @@ func (m *SessionManager) ReloadSession(ctx context.Context, sessionID string) (*
 	epoch := m.nextHandleEpoch
 	ms.mu.Lock()
 	ms.epoch = epoch
+	ms.armReminderLocked(0)
 	snap.Epoch = epoch
 	st := snap.Status
 	shouldDispatch := ms.enqueueLocked(
@@ -1479,6 +1538,7 @@ func (m *SessionManager) DeleteSession(ctx context.Context, sessionID string) er
 			return agent.ErrSessionBusy
 		}
 		old.closed = true
+		old.stopReminderLocked()
 		delete(m.sessions, sessionID)
 		old.mu.Unlock()
 	}
@@ -1640,6 +1700,7 @@ func (m *SessionManager) Close(ctx context.Context) error {
 		for id, ms := range m.sessions {
 			ms.mu.Lock()
 			ms.closed = true
+			ms.stopReminderLocked()
 			handles = append(handles, ms)
 			ms.mu.Unlock()
 			delete(m.sessions, id)
@@ -1686,7 +1747,16 @@ func (ms *managedSession) handleAgentEvent(ev agent.Event) {
 	}
 
 	ms.mu.Lock()
-	patches := ms.reducer.Apply(ev)
+	var patches []timeline.Patch
+	if _, started := ev.(agent.AgentStartEvent); started && ms.reminders.starting != "" {
+		patches = append(patches, ms.reducer.AppendUserMessage(ms.reminders.starting, nil, ""))
+		ms.reminders.starting = ""
+	}
+	if len(patches) == 0 {
+		patches = ms.reducer.Apply(ev)
+	} else {
+		patches = append(patches, ms.reducer.Apply(ev)...)
+	}
 	if _, ok := ev.(agent.ToolExecutionEndEvent); ok && ms.runInFlight && !ms.finishing {
 		for _, p := range patches {
 			if p.Item == nil {
@@ -1709,6 +1779,12 @@ func (ms *managedSession) handleAgentEvent(ev agent.Event) {
 	statusChanged := false
 
 	switch e := ev.(type) {
+	case agent.ReminderUpdateEvent:
+		if e.Action == "claimed" && ms.state == StateRunning && !ms.reminders.claiming {
+			ms.reminders.busyClaim = true
+		}
+		ms.armReminderLocked(0)
+		statusChanged = !ms.reminders.claiming
 	case agent.ApprovalRequiredEvent:
 		if ms.runInFlight && !ms.closed {
 			ms.state = StateAwaitingApproval
@@ -1809,6 +1885,7 @@ func (ms *managedSession) beginIdleWriteOp(compacting bool) (storeStamp, error) 
 		return storeStamp{}, ErrExternalConflict
 	}
 	ms.scheduledRoot = nil
+	ms.stopReminderLocked()
 	ms.opInFlight = true
 	baseStamp := ms.stamp
 	explicitRoot := ms.explicitRoot
@@ -1826,6 +1903,7 @@ func (ms *managedSession) beginIdleWriteOp(compacting bool) (storeStamp, error) 
 		if compacting {
 			ms.state = StateIdle
 		}
+		ms.armReminderLocked(0)
 		ms.mu.Unlock()
 		return storeStamp{}, err
 	}
@@ -1838,6 +1916,10 @@ func (ms *managedSession) beginIdleWriteOp(compacting bool) (storeStamp, error) 
 
 func (ms *managedSession) readTreeSync(sessLeaf string, explicitRoot bool) (storeStamp, error, *TreeUpdate, timeline.Snapshot) {
 	tr, getErr := ms.mgr.store.Get(ms.id)
+	return ms.treeSyncFrom(tr, getErr, sessLeaf, explicitRoot)
+}
+
+func (ms *managedSession) treeSyncFrom(tr *session.Transcript, getErr error, sessLeaf string, explicitRoot bool) (storeStamp, error, *TreeUpdate, timeline.Snapshot) {
 	if getErr != nil {
 		return storeStamp{}, getErr, nil, timeline.Snapshot{}
 	}
@@ -1931,6 +2013,7 @@ func (ms *managedSession) finishIdleWriteOpWithSync(
 	if opErr == nil {
 		ms.lastActiveAt = ms.mgr.clock()
 	}
+	ms.armReminderLocked(0)
 	st := ms.statusLocked()
 	if detectedConflict {
 		sessEvents = append(sessEvents, SessionEvent{
@@ -2048,6 +2131,8 @@ func (ms *managedSession) statusLocked() SessionStatus {
 		operation = ms.operationID
 	}
 	return SessionStatus{
+		HasReminders:     ms.hasRemindersLocked(),
+		ReminderWarning:  ms.reminders.warning,
 		OperationID:      operation,
 		SessionID:        ms.id,
 		State:            ms.state,
@@ -2154,6 +2239,11 @@ func (ms *managedSession) rebuildHandleForIdentity(ctx context.Context, targetRe
 	}
 	aOpts = append(aOpts, agent.WithApprovalHandler(ms.broker.Handler))
 
+	mode := agent.SessionRemindersHostWakeup
+	if ms.reminders.disabled {
+		mode = agent.SessionRemindersDisabled
+	}
+	aOpts = append(aOpts, agent.WithSessionReminders(mode))
 	newSess, err := ms.mgr.resumeHandleFunc(ctx, ms.mgr.store, ms.id, aOpts...)
 	if err != nil {
 		return err
@@ -2181,6 +2271,8 @@ func (ms *managedSession) rebuildHandleForIdentity(ctx context.Context, targetRe
 	oldUnsub := ms.unsub
 	ms.scheduledRoot = nil
 	ms.sess = newSess
+	ms.reminders.next = time.Time{}
+	ms.reminders.warning = ""
 	ms.unsub = newUnsub
 	ms.leafID = targetLeaf
 	ms.explicitRoot = targetExplicitRoot
@@ -2201,6 +2293,8 @@ func (ms *managedSession) closeHandle() error {
 	ms.mu.Lock()
 	unsub := ms.unsub
 	ms.unsub = nil
+	ms.stopReminderLocked()
+	ms.reminders.queue = nil
 	sess := ms.sess
 	ms.mu.Unlock()
 	if unsub != nil {
@@ -2585,6 +2679,8 @@ const (
 )
 
 func (ms *managedSession) beginResultLocked() {
+	ms.reminders.busyClaim = false
+	ms.reminders.runStart = ms.reducer.Len()
 	ms.finishing = false
 	ms.settledSeen = false
 	ms.aborted = false

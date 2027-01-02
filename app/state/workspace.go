@@ -66,3 +66,11 @@ func CountPending(statuses map[string]runner.SessionStatus) int {
 	}
 	return total
 }
+
+// BlocksReminder is called on the UI thread for the displayed session only.
+func (s *ComposerState) BlocksReminder() bool {
+	_, composing := s.InputState()
+	return composing || s.Draft.Peek() != "" || len(s.Attachments.Peek()) != 0 || s.reservedSlotsBySession[s.currentSessionID] > 0 ||
+		len(s.TerminalBlocks.Peek()) != 0 || s.CommandDialog.Peek() != nil || s.PendingDraftDirConfirm.Peek() != nil ||
+		s.Submitting.Peek() || s.ConfigPending.Peek() || s.ReminderOverlayOpen != nil && s.ReminderOverlayOpen()
+}
