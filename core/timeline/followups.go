@@ -1,36 +1,39 @@
 package timeline
 
+import "slices"
+
 // Len marks the start of a run without copying the timeline or its images.
 func (r *Reducer) Len() int { return len(r.items) }
 
-// RestoreFollowUps fills gaps left by SDK-internal follow-ups at settlement.
-// Match only this run, consuming one occurrence per live message (including
-// queued inputs). Keep approvals, notices and the live IDs of existing rows.
+// RestoreFollowUps reconciles a run in which the SDK delivered reminders
+// internally. Only the persisted branch establishes user identity and order.
+// A queued row can have identical text to a reminder even when the queued
+// input never reached the model. Never infer its entry from that text.
 func (r *Reducer) RestoreFollowUps(start int, replay []Item, fresh map[string]bool) *Patch {
 	if start < 0 || start > len(r.items) {
 		return nil
 	}
-	users := map[string]int{}
-	for _, it := range r.items[start:] {
-		if it.Kind == ItemUser {
-			k, _ := itemMatchKey(it)
-			users[k]++
+	live := r.items[start:]
+	confirmed := make(map[string]Item)
+	var blocks []Item
+	for _, it := range live {
+		if it.Kind != ItemUser {
+			blocks = append(blocks, it)
+		} else if it.EntryID != "" {
+			confirmed[it.EntryID] = it
 		}
 	}
-	// Walk assistant blocks in order. Identical replies in different turns
-	// are distinct anchors even when SyncEntryIDs cannot bind them uniquely.
-	insert := map[int][]Item{}
-	pos := start
-	var pending []Item
+	// Retain live-only details (approvals, notices, tool state and partial
+	// replies). Place persisted users before their following response blocks.
+	var rows, pending []Item
+	pos := 0
 	for _, it := range replay {
 		if !fresh[it.EntryID] {
 			continue
 		}
 		if it.Kind == ItemUser {
-			k, _ := itemMatchKey(it)
-			if users[k] > 0 {
-				users[k]--
-				continue
+			if known, ok := confirmed[it.EntryID]; ok {
+				it = known
 			}
 			pending = append(pending, it)
 			continue
@@ -38,34 +41,28 @@ func (r *Reducer) RestoreFollowUps(start int, replay []Item, fresh map[string]bo
 		if it.Kind != ItemAssistant && it.Kind != ItemThinking && it.Kind != ItemToolCall {
 			continue
 		}
-		for j := pos; j < len(r.items); j++ {
-			live := r.items[j]
-			if live.Kind != it.Kind {
+		for j := pos; j < len(blocks); j++ {
+			block := blocks[j]
+			if block.Kind != it.Kind {
 				continue
 			}
-			if it.Kind == ItemToolCall && (it.ToolCall == nil || live.ToolCall == nil || it.ToolCall.ToolCallID != live.ToolCall.ToolCallID) {
+			if it.Kind == ItemToolCall && (it.ToolCall == nil || block.ToolCall == nil || it.ToolCall.ToolCallID != block.ToolCall.ToolCallID) {
 				continue
 			}
-			if len(pending) > 0 {
-				insert[j] = pending
-				pending = nil
-			}
+			rows = append(rows, blocks[pos:j]...)
+			rows = append(rows, pending...)
+			pending = nil
+			rows = append(rows, block)
 			pos = j + 1
 			break
 		}
 	}
-	if len(pending) > 0 {
-		insert[len(r.items)] = pending
-	}
-	if len(insert) == 0 {
+	rows = append(rows, pending...)
+	rows = append(rows, blocks[pos:]...)
+	if slices.EqualFunc(live, rows, func(a, b Item) bool { return a.ID == b.ID && a.EntryID == b.EntryID }) {
 		return nil
 	}
 	snap := r.snapshotLocked()
-	snap.Items = make([]Item, 0, len(r.items)+len(insert))
-	for i, it := range r.items {
-		snap.Items = append(snap.Items, insert[i]...)
-		snap.Items = append(snap.Items, it)
-	}
-	snap.Items = append(snap.Items, insert[len(r.items)]...)
+	snap.Items = append(r.items[:start:start], rows...)
 	return &r.Reset(snap)[0]
 }
