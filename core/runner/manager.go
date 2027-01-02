@@ -42,7 +42,7 @@ type queuedEvent struct {
 // mediating lifecycle, event reduction, approvals, conflict checks, and idle reaping.
 type SessionManager struct {
 	remindersPaused  atomic.Bool
-	reminderGuard    func(context.Context, string) bool
+	reminderGuard    func(context.Context, string, func()) bool
 	reviewDir        string
 	extensions       compose.Extensions
 	store            session.Store
@@ -820,6 +820,7 @@ type preparedSend struct {
 	stamp    storeStamp
 	wait     *scheduledWait
 	reminder bool
+	guard    func(context.Context, string, func()) bool
 }
 
 // The streaming goroutine consumes the selection before publishing any
@@ -835,78 +836,97 @@ func (m *SessionManager) startPrepared(ms *managedSession, sess sessionHandle, p
 		if p.wait != nil {
 			err = p.wait.root.Validate()
 		}
-		m.mu.Lock()
-		ms.mu.Lock()
-		if p.wait != nil && err == nil {
-			err = p.wait.ctx.Err()
-			if ms.configRev != m.configRev {
-				err = ErrScheduledConfig
+		var runID uint64
+		runCtx, runCancel := context.WithCancel(m.baseCtx)
+		defer runCancel()
+		runDone := make(chan struct{})
+		admit := func() {
+			m.mu.Lock()
+			ms.mu.Lock()
+			if p.wait != nil && err == nil {
+				err = p.wait.ctx.Err()
+				if ms.configRev != m.configRev {
+					err = ErrScheduledConfig
+				}
 			}
+			if p.reminder && (m.remindersPaused.Load() || ms.configRev != m.configRev || m.baseCtx.Err() != nil) {
+				err = agent.ErrSessionBusy
+			}
+			if m.closed || ms.closed {
+				err = agent.ErrSessionClosed
+			} else if p.consume != nil && !p.consume() {
+				err = gitx.ErrStale
+				if p.wait != nil {
+					err = workspace.ErrRootChanged
+				}
+			}
+			if err != nil {
+				ms.runInFlight = false
+				ms.scheduleReminderLocked(reminderRetry)
+				ms.mu.Unlock()
+				m.mu.Unlock()
+				return
+			}
+			if p.reminder {
+				ms.reminders.starting = req.Text
+				ms.reminders.queue = ms.reminders.queue[1:]
+				ms.reminders.warning = ""
+			}
+			ms.state = StateRunning
+			ms.lastActiveAt = m.clock()
+			ms.lastError = ""
+			ms.preRunStamp = currentStamp
+			ms.beginResultLocked()
+			runID = ms.runID
+			ms.runCancel = runCancel
+			ms.runDone = runDone
+
+			var events []SessionEvent
+			if !p.reminder {
+				userPatch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, TerminalParts: req.TerminalParts, ReferenceHint: req.ReferenceHint})
+				events = append(events, SessionEvent{SessionID: sessionID, Kind: SessionEventPatch, Patch: &userPatch})
+			}
+
+			if !ms.hasSentMsg && ms.title == "" {
+				if trimmed := strings.TrimSpace(rawTitle); trimmed != "" {
+					autoTitle = truncateTitle(trimmed, 80)
+					ms.title = autoTitle
+				}
+			}
+			ms.hasSentMsg = true
+			st := ms.statusLocked()
+			shouldDispatch = ms.enqueueLocked(
+				append(events, SessionEvent{SessionID: sessionID, Kind: SessionEventStatus, Status: &st}),
+				[]GlobalEvent{{SessionID: sessionID, Status: &st}},
+			)
+
+			m.bgWG.Add(1)
+			if autoTitle != "" {
+				m.bgWG.Add(1)
+			}
+			ms.mu.Unlock()
+			m.mu.Unlock()
 		}
-		if p.reminder && (m.remindersPaused.Load() || ms.configRev != m.configRev || m.baseCtx.Err() != nil) {
-			err = agent.ErrSessionBusy
-		}
-		if m.closed || ms.closed {
-			err = agent.ErrSessionClosed
-		} else if p.consume != nil && !p.consume() {
-			err = gitx.ErrStale
-			if p.wait != nil {
-				err = workspace.ErrRootChanged
+		if p.guard == nil {
+			admit()
+		} else {
+			// Treat a missing callback as a refusal. Only the admission transition
+			// registers bgWG work and assigns a run ID.
+			p.guard(m.baseCtx, sessionID, admit)
+			if err == nil && runID == 0 {
+				ms.mu.Lock()
+				ms.runInFlight = false
+				ms.armReminderLocked(reminderRetry)
+				ms.mu.Unlock()
+				err = agent.ErrSessionBusy
 			}
 		}
 		if err != nil {
-			ms.runInFlight = false
-			ms.armReminderLocked(reminderRetry)
-			ms.mu.Unlock()
-			m.mu.Unlock()
 			ready <- err
 			return
 		}
-		runCtx, runCancel := context.WithCancel(m.baseCtx)
-		runDone := make(chan struct{})
-		if p.reminder {
-			ms.reminders.starting = req.Text
-			ms.reminders.queue = ms.reminders.queue[1:]
-			ms.reminders.warning = ""
-		}
-		ms.state = StateRunning
-		ms.lastActiveAt = m.clock()
-		ms.lastError = ""
-		ms.preRunStamp = currentStamp
-		ms.beginResultLocked()
-		runID := ms.runID
-		ms.runCancel = runCancel
-		ms.runDone = runDone
-
-		var events []SessionEvent
-		if !p.reminder {
-			userPatch := ms.reducer.AppendUser(timeline.UserItem{Text: req.Text, Images: imgRefs, TerminalParts: req.TerminalParts, ReferenceHint: req.ReferenceHint})
-			events = append(events, SessionEvent{SessionID: sessionID, Kind: SessionEventPatch, Patch: &userPatch})
-		}
-
-		if !ms.hasSentMsg && ms.title == "" {
-			if trimmed := strings.TrimSpace(rawTitle); trimmed != "" {
-				autoTitle = truncateTitle(trimmed, 80)
-				ms.title = autoTitle
-			}
-		}
-		ms.hasSentMsg = true
-		st := ms.statusLocked()
-		shouldDispatch = ms.enqueueLocked(
-			append(events, SessionEvent{SessionID: sessionID, Kind: SessionEventStatus, Status: &st}),
-			[]GlobalEvent{{SessionID: sessionID, Status: &st}},
-		)
-
-		m.bgWG.Add(1)
-		if autoTitle != "" {
-			m.bgWG.Add(1)
-		}
-		ms.mu.Unlock()
-		m.mu.Unlock()
-
 		defer m.bgWG.Done()
 		defer close(runDone)
-		defer runCancel()
 		if p.wait != nil {
 			stop := context.AfterFunc(p.wait.ctx, runCancel)
 			defer stop()
@@ -1012,7 +1032,8 @@ func (ms *managedSession) finishRun(runErr error) RunOutcome {
 	ms.mu.Unlock()
 
 	// Post-run optimistic conflict check and lightweight tree/EntryID sync.
-	postStamp, stampErr, treeSync, replayed := ms.readTreeSync(sessLeaf, explicitRoot)
+	tr, readErr := ms.mgr.store.Get(ms.id)
+	postStamp, stampErr, treeSync, replayed := ms.treeSyncFrom(tr, readErr, sessLeaf, explicitRoot)
 	if stampErr == nil && !conflictsAfterRun(preRun, sessLeaf, postStamp) {
 		ms.saveProofs(preRun.EntryCount, live, replayed)
 	}
@@ -1023,6 +1044,15 @@ func (ms *managedSession) finishRun(runErr error) RunOutcome {
 	ms.leafID = sessLeaf
 	ms.explicitRoot = explicitRoot
 	if treeSync != nil {
+		if ms.reminders.busyClaim && !conflictsAfterRun(preRun, sessLeaf, postStamp) && len(tr.Entries) > preRun.EntryCount {
+			fresh := make(map[string]bool)
+			for _, entry := range tr.Entries[preRun.EntryCount:] {
+				fresh[entry.ID] = true
+			}
+			if patch := ms.reducer.RestoreFollowUps(ms.reminders.runStart, replayed.Items, fresh); patch != nil {
+				sessEvents = append(sessEvents, SessionEvent{SessionID: ms.id, Kind: SessionEventPatch, Patch: patch})
+			}
+		}
 		bindings := ms.reducer.SyncEntryIDs(replayed.Items, sessLeaf, treeSync.Tree)
 		treeSync.EntryByID = bindings
 		sessEvents = append(sessEvents, SessionEvent{
@@ -1718,7 +1748,7 @@ func (ms *managedSession) handleAgentEvent(ev agent.Event) {
 
 	ms.mu.Lock()
 	var patches []timeline.Patch
-	if _, update := ev.(agent.ReminderUpdateEvent); !update && ms.reminders.starting != "" {
+	if _, started := ev.(agent.AgentStartEvent); started && ms.reminders.starting != "" {
 		patches = append(patches, ms.reducer.AppendUserMessage(ms.reminders.starting, nil, ""))
 		ms.reminders.starting = ""
 	}
@@ -1750,6 +1780,9 @@ func (ms *managedSession) handleAgentEvent(ev agent.Event) {
 
 	switch e := ev.(type) {
 	case agent.ReminderUpdateEvent:
+		if e.Action == "claimed" && ms.state == StateRunning && !ms.reminders.claiming {
+			ms.reminders.busyClaim = true
+		}
 		ms.armReminderLocked(0)
 		statusChanged = !ms.reminders.claiming
 	case agent.ApprovalRequiredEvent:
@@ -1883,6 +1916,10 @@ func (ms *managedSession) beginIdleWriteOp(compacting bool) (storeStamp, error) 
 
 func (ms *managedSession) readTreeSync(sessLeaf string, explicitRoot bool) (storeStamp, error, *TreeUpdate, timeline.Snapshot) {
 	tr, getErr := ms.mgr.store.Get(ms.id)
+	return ms.treeSyncFrom(tr, getErr, sessLeaf, explicitRoot)
+}
+
+func (ms *managedSession) treeSyncFrom(tr *session.Transcript, getErr error, sessLeaf string, explicitRoot bool) (storeStamp, error, *TreeUpdate, timeline.Snapshot) {
 	if getErr != nil {
 		return storeStamp{}, getErr, nil, timeline.Snapshot{}
 	}
@@ -2642,6 +2679,8 @@ const (
 )
 
 func (ms *managedSession) beginResultLocked() {
+	ms.reminders.busyClaim = false
+	ms.reminders.runStart = ms.reducer.Len()
 	ms.finishing = false
 	ms.settledSeen = false
 	ms.aborted = false

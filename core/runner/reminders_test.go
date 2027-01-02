@@ -35,6 +35,9 @@ func (f *fakeSession) ClaimDueReminders(now time.Time) []string {
 	f.fire = time.Time{}
 	f.prompts = nil
 	f.reminderMu.Unlock()
+	if f.claimHook != nil {
+		f.claimHook()
+	}
 	f.emit(agent.ReminderUpdateEvent{Action: "claimed"})
 	return due
 }
@@ -113,7 +116,7 @@ func TestIdleReminderQueue(t *testing.T) {
 func TestReminderGuardAndReaper(t *testing.T) {
 	m, f, calls := reminderFixture(t)
 	checked := make(chan bool, 1)
-	m.SetReminderGuard(func(context.Context, string) bool { checked <- true; return false })
+	m.SetReminderGuard(func(context.Context, string, func()) bool { checked <- true; return false })
 	f.schedule(time.Now(), "follow")
 	receiveReminder(t, checked)
 	m.PauseReminders()
@@ -260,7 +263,7 @@ func TestReminderBusyRetry(t *testing.T) {
 // make three model calls: tool creation, tool result, and reminder. Only
 // the idle scenarios require a second runner operation.
 func TestReminderSDK(t *testing.T) {
-	for _, mode := range []string{"busy", "idle", "interval"} {
+	for _, mode := range []string{"busy", "idle", "interval", "append-failure"} {
 		t.Run(mode, func(t *testing.T) { testSDKDelivery(t, mode) })
 	}
 }
@@ -298,7 +301,8 @@ func testSDKDelivery(t *testing.T, mode string) {
 	defer srv.Close()
 	cfg := config.Config{Model: "private-model", Models: []config.ModelEntry{{ID: "private-model", Provider: "openai", BaseURL: srv.URL + "/v1", Protocol: "openai"}}}
 	var fast atomic.Bool
-	m, err := NewManager(Options{SessionStore: session.NewMemoryStore(), ConfigStore: config.NewMemoryStore(cfg), Catalog: config.NewCatalog(cfg.Models), Clock: func() time.Time {
+	store := &reminderStore{Store: session.NewMemoryStore()}
+	m, err := NewManager(Options{SessionStore: store, ConfigStore: config.NewMemoryStore(cfg), Catalog: config.NewCatalog(cfg.Models), Clock: func() time.Time {
 		if fast.Load() {
 			return now.Add(2 * time.Hour)
 		}
@@ -323,6 +327,43 @@ func testSDKDelivery(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	first := receiveReminder(t, done)
+	defer func() {
+		live, err := m.Snapshot(snap.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := m.ReloadSession(t.Context(), snap.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, view := range []*SessionSnapshot{live, reopened} {
+			var rows []string
+			for _, it := range view.Timeline.Items {
+				if it.User != nil {
+					if it.EntryID == "" {
+						t.Errorf("unbound user %q", it.User.Text)
+					}
+					if it.User.Text == "@image:/missing.png" {
+						ids = append(ids, it.EntryID)
+					}
+					rows = append(rows, it.User.Text)
+				} else if it.Assistant != nil && it.Assistant.Text != "" {
+					rows = append(rows, it.Assistant.Text)
+				}
+			}
+			expected := []string{"schedule", "ok"}
+			if mode != "append-failure" {
+				expected = append(expected, "@image:/missing.png", "ok")
+			}
+			if !slices.Equal(rows, expected) {
+				t.Errorf("rows %q, want %q", rows, expected)
+			}
+		}
+		if mode != "append-failure" && (len(ids) != 2 || ids[0] != ids[1]) {
+			t.Errorf("reminder ids %v", ids)
+		}
+	}()
 	if mode == "busy" {
 		if first.Outcome != RunCompleted || first.Status.HasReminders || calls.Load() != 3 {
 			t.Fatalf("busy run %s (%d requests): %+v", first.Outcome, calls.Load(), first.Status)
@@ -333,9 +374,16 @@ func testSDKDelivery(t *testing.T, mode string) {
 		t.Fatalf("first run %s (%d requests): %+v", first.Outcome, calls.Load(), first.Status)
 	}
 	m.PauseReminders()
+	store.reject.Store(mode == "append-failure")
 	fast.Store(true)
 	m.ResumeReminders()
 	second := receiveReminder(t, done)
+	if mode == "append-failure" {
+		if second.Outcome != RunFailed || calls.Load() != 2 {
+			t.Fatalf("failed append: %+v", second)
+		}
+		return
+	}
 	if second.Outcome != RunCompleted || second.Status.HasReminders != (mode == "interval") || calls.Load() != 3 {
 		t.Fatalf("wake %s (%d requests): %+v", second.Outcome, calls.Load(), second.Status)
 	}
@@ -363,7 +411,7 @@ func TestReminderConflict(t *testing.T) {
 func TestReminderManualSendWinsDuringGuard(t *testing.T) {
 	m, f, calls := reminderFixture(t)
 	checking, release := make(chan struct{}), make(chan struct{})
-	m.SetReminderGuard(func(ctx context.Context, _ string) bool {
+	m.SetReminderGuard(func(ctx context.Context, _ string, _ func()) bool {
 		close(checking)
 		select {
 		case <-release:
@@ -392,7 +440,7 @@ func TestReminderEditingDuringPreflight(t *testing.T) {
 	m, f, calls := reminderFixture(t)
 	var checks atomic.Int32
 	blocked := make(chan struct{})
-	m.SetReminderGuard(func(context.Context, string) bool {
+	m.SetReminderGuard(func(context.Context, string, func()) bool {
 		switch checks.Add(1) {
 		case 1:
 			return true
@@ -411,5 +459,95 @@ func TestReminderEditingDuringPreflight(t *testing.T) {
 	m.ResumeReminders()
 	if receiveReminder(t, calls) != "wait" {
 		t.Fatal("deferred prompt lost")
+	}
+}
+
+type reminderStore struct {
+	session.Store
+	reject atomic.Bool
+}
+
+func (s *reminderStore) Append(id string, entries ...session.Entry) ([]session.Entry, error) {
+	if s.reject.Load() {
+		return nil, errors.New("append refused")
+	}
+	return s.Store.Append(id, entries...)
+}
+
+func TestReminderEditingDuringClaim(t *testing.T) {
+	m, f, calls := reminderFixture(t)
+	claimed, release, denied := make(chan struct{}), make(chan struct{}), make(chan struct{}, 1)
+	f.claimHook = func() {
+		close(claimed)
+		select {
+		case <-release:
+		case <-m.baseCtx.Done():
+		}
+	}
+	var editing atomic.Bool
+	m.SetReminderGuard(func(_ context.Context, _ string, admit func()) bool {
+		if editing.Load() {
+			select {
+			case denied <- struct{}{}:
+			default:
+			}
+			return false
+		}
+		if admit != nil {
+			admit()
+		}
+		return true
+	})
+	f.schedule(time.Now(), "claimed")
+	receiveReminder(t, claimed)
+	editing.Store(true)
+	close(release)
+	receiveReminder(t, denied)
+	m.PauseReminders()
+	if !m.ActiveStatuses()[f.id].HasReminders || len(calls) > 0 {
+		t.Fatal("claimed prompt lost or sent during edit")
+	}
+	editing.Store(false)
+	m.ResumeReminders()
+	if receiveReminder(t, calls) != "claimed" {
+		t.Fatal("prompt lost")
+	}
+	waitIdle(t, m, f.id)
+	if len(calls) > 0 || m.ActiveStatuses()[f.id].HasReminders {
+		t.Fatal("duplicate")
+	}
+}
+
+func TestReminderBeforeAgentStart(t *testing.T) {
+	for _, reason := range []string{"hook", "cancel", "validation"} {
+		t.Run(reason, func(t *testing.T) {
+			m, f, _ := reminderFixture(t)
+			f.streamHook = func(context.Context, *fakeSession, []agent.ContentPart) (string, error) {
+				if reason == "hook" {
+					f.emit(agent.AgentSettledEvent{Reason: "error", Error: "hook refused"})
+				}
+				if reason == "cancel" {
+					return "", context.Canceled
+				}
+				return "", errors.New(reason)
+			}
+			done := make(chan RunOutcome, 1)
+			off := m.SubscribeGlobal(func(e GlobalEvent) {
+				if e.Outcome != "" {
+					done <- e.Outcome
+				}
+			})
+			defer off()
+			f.schedule(time.Now(), "unsent")
+			if receiveReminder(t, done) == RunCompleted {
+				t.Fatal("unexpected success")
+			}
+			snap, _ := m.Snapshot(f.id)
+			for _, it := range snap.Timeline.Items {
+				if it.User != nil {
+					t.Fatal("unpersisted user")
+				}
+			}
+		})
 	}
 }

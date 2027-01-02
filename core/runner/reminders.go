@@ -23,11 +23,14 @@ type reminderState struct {
 	claiming   bool
 	warning    string
 	starting   string
+	busyClaim  bool
+	runStart   int
 }
 
 // SetReminderGuard installs the desktop's UI-thread idle check.
-// The callback runs without runner locks and must respect cancellation.
-func (m *SessionManager) SetReminderGuard(fn func(context.Context, string) bool) {
+// The guard runs without runner locks. If allowed, synchronously invoke
+// the optional admission callback before returning true.
+func (m *SessionManager) SetReminderGuard(fn func(context.Context, string, func()) bool) {
 	m.mu.Lock()
 	m.reminderGuard = fn
 	m.mu.Unlock()
@@ -106,7 +109,7 @@ func (ms *managedSession) wakeReminder(gen uint64) {
 	guard := m.reminderGuard
 	m.mu.RUnlock()
 	// Do not reserve a run while waiting for the UI. User input wins.
-	allowed := guard == nil || guard(m.baseCtx, ms.id)
+	allowed := guard == nil || guard(m.baseCtx, ms.id, nil)
 	leave, err := workspace.Admit()
 	if err == nil {
 		defer leave()
@@ -172,7 +175,7 @@ func (ms *managedSession) wakeReminder(gen uint64) {
 	}
 	// Store and directory checks can be slow. Recheck the UI before consuming
 	// a reminder, including when resuming an already claimed batch.
-	if guard != nil && !guard(m.baseCtx, ms.id) {
+	if guard != nil && !guard(m.baseCtx, ms.id, nil) {
 		retry("")
 		return
 	}
@@ -203,7 +206,7 @@ func (ms *managedSession) wakeReminder(gen uint64) {
 		retry("")
 		return
 	}
-	beforeRefresh := sess
+
 	if err := ms.refreshHandleIfStale(m.baseCtx); err != nil {
 		retry("提醒已暂停，请检查模型和凭证配置。")
 		return
@@ -216,19 +219,15 @@ func (ms *managedSession) wakeReminder(gen uint64) {
 	prompt := r.queue[0]
 	sess = ms.sess
 	ms.mu.Unlock()
-	if sess != beforeRefresh && guard != nil && !guard(m.baseCtx, ms.id) {
-		retry("")
-		return
-	}
 	if sess.WorkingDir() != cwd || dir.Validate() != nil {
 		retry(dirWarning)
 		return
 	}
 	// Only admission removes the head. Never expand model-supplied references.
-	_ = m.startPrepared(ms, sess, preparedSend{reminder: true, consume: unchanged, request: SendRequest{Text: prompt}, parts: []agent.ContentPart{agent.TextPart(prompt)}, stamp: stamp})
+	_ = m.startPrepared(ms, sess, preparedSend{reminder: true, guard: guard, consume: unchanged, request: SendRequest{Text: prompt}, parts: []agent.ContentPart{agent.TextPart(prompt)}, stamp: stamp})
 }
 
-// Delay the timeline row until the first SDK event. A busy rejection
+// Only AgentStart confirms the SDK persisted the initiating message. A busy rejection
 // before any events must not leave a duplicate message or failure notice.
 func (ms *managedSession) reminderRejected(err error) bool {
 	ms.mu.Lock()
@@ -250,9 +249,6 @@ func (ms *managedSession) reminderRejected(err error) bool {
 		ms.armReminderLocked(reminderRetry)
 		st := ms.statusLocked()
 		dispatch = ms.enqueueLocked([]SessionEvent{{SessionID: ms.id, Kind: SessionEventStatus, Status: &st}}, []GlobalEvent{{SessionID: ms.id, Status: &st}})
-	} else {
-		patch := ms.reducer.AppendUserMessage(prompt, nil, "")
-		dispatch = ms.enqueueLocked([]SessionEvent{{SessionID: ms.id, Kind: SessionEventPatch, Patch: &patch}}, nil)
 	}
 	ms.mu.Unlock()
 	if dispatch {

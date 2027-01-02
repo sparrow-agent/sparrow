@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -368,20 +369,32 @@ func hasDraft(a *state.AppStore) bool {
 }
 
 type reminderController interface {
-	SetReminderGuard(func(context.Context, string) bool)
+	SetReminderGuard(func(context.Context, string, func()) bool)
 	PauseReminders()
 	ResumeReminders()
 }
 
-func (d *desktop) allowReminder(ctx context.Context, id string) bool {
-	result := make(chan bool, 1)
-	mygo.App.WhenReady(func() { result <- d.reminderIdle(id) })
+// The UI check and the short StateRunning transition share one main-thread
+// callback. Cancellation cannot race a late callback into admitting a run.
+func (d *desktop) allowReminder(ctx context.Context, id string, admit func()) bool {
+	var once sync.Once
+	var ok bool
+	done := make(chan struct{})
+	mygo.App.WhenReady(func() {
+		once.Do(func() {
+			ok = ctx.Err() == nil && d.reminderIdle(id)
+			if ok && admit != nil {
+				admit()
+			}
+			close(done)
+		})
+	})
 	select {
-	case allowed := <-result:
-		return allowed
+	case <-done:
 	case <-ctx.Done():
-		return false
+		once.Do(func() {})
 	}
+	return ok
 }
 
 func (d *desktop) reminderIdle(id string) bool {
