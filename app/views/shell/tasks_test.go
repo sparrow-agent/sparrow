@@ -124,7 +124,7 @@ func TestSchedulePage(t *testing.T) {
 	click("预览并确认")
 	waitShell(t, tt, func() bool { return tt.HasText("确认保存") }, "create preview")
 	click("确认保存")
-	waitShell(t, tt, func() bool { return tt.HasText("新任务") }, "created")
+	waitShell(t, tt, func() bool { return tt.HasText("新任务") && tt.HasText("删除") && !tt.HasText("确认保存") }, "created")
 	list, err := jobs.List()
 	if err != nil || len(list) != 1 || list[0].Enabled || list[0].Prompt != "send raw" {
 		t.Fatal(list, err)
