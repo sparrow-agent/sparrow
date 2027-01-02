@@ -21,7 +21,7 @@
 
 * Go 版本：`1.27.3`（`go.mod` 与 CI 统一）。
 * MyGo 版本：**精确锁定 `github.com/egoist/mygo v1.0.0-beta.16`**，CLI 通过 `go.mod` 中的 `tool github.com/egoist/mygo/cmd/mygo` 精确绑定。
-* 上游 SDK 基线：`github.com/sparrow-agent/sparrow-agent v0.4.0`（本地可通过父目录 `../go.work` 联调，提交前必须通过 `GOWORK=off` 校验）。
+* 上游 SDK 基线：`github.com/sparrow-agent/sparrow-agent v0.5.2`（本地可通过父目录 `../go.work` 联调，提交前必须通过 `GOWORK=off` 校验）。
 * **升级 MyGo 流程**：
   1. 单独开升级 PR，同步更新 `go.mod` 中的 `require` 与 `tool`；
   2. 核对新版 `$(go env GOMODCACHE)/github.com/egoist/mygo@<ver>/` 的 API 变更并更新本文件；

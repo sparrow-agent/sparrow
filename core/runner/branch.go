@@ -125,6 +125,7 @@ func (m *SessionManager) SwitchBranch(ctx context.Context, sessionID, targetLeaf
 		p := ms.reducer.AppendNotice(timeline.NoticeWarning, timeline.NoticeConflict, "检测到外部修改冲突", externalConflictMessage)
 		sessEvents = append(sessEvents, SessionEvent{SessionID: sessionID, Kind: SessionEventPatch, Patch: &p})
 	}
+	ms.armReminderLocked(0)
 	snap := ms.snapshotLocked()
 	st := snap.Status
 	if detectedConflict {
@@ -579,5 +580,6 @@ func (ms *managedSession) abortIdleWriteOp() {
 	if ms.state == StateCompacting {
 		ms.state = StateIdle
 	}
+	ms.armReminderLocked(0)
 	ms.mu.Unlock()
 }

@@ -1012,3 +1012,30 @@ func TestTerminalDraft(t *testing.T) {
 		}
 	}
 }
+
+func TestComposerReminderGuard(t *testing.T) {
+	s := NewComposerState(nil, nil, nil)
+	defer s.Dispose()
+	if s.BlocksReminder() {
+		t.Fatal("empty composer blocked")
+	}
+	s.Attachments.Set([]*ImageAttachment{{}})
+	if !s.BlocksReminder() {
+		t.Error("attachment")
+	}
+	s.Attachments.Set(nil)
+	s.reservedSlotsBySession[""] = 1
+	if !s.BlocksReminder() {
+		t.Error("decoding")
+	}
+	delete(s.reservedSlotsBySession, "")
+	s.ReminderOverlayOpen = func() bool { return true }
+	if !s.BlocksReminder() {
+		t.Error("completion menu")
+	}
+	s.ReminderOverlayOpen = nil
+	s.RegisterFocus(nil, func() (bool, bool) { return true, true })
+	if !s.BlocksReminder() {
+		t.Error("IME")
+	}
+}

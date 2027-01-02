@@ -50,6 +50,9 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 	var unmounted atomic.Bool
 	var pickingDir atomic.Bool
 	var pickingImg atomic.Bool
+	composer.ReminderOverlayOpen = func() bool {
+		return len(menu.rows.Peek()) > 0 || pickingImg.Load() || pickingDir.Load() || c.FocusInOverlay()
+	}
 	composer.RegisterFocus(func() {
 		if area != nil && area.Valid() {
 			area.Focus()
@@ -63,6 +66,7 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 	ui.OnCleanup(func() {
 		unmounted.Store(true)
 		composer.RegisterFocus(nil, nil)
+		composer.ReminderOverlayOpen = nil
 	})
 
 	pickDraftDir := func() {
@@ -179,6 +183,14 @@ func ViewWithOptions(composer *state.ComposerState, chat *state.ChatState, opts 
 		OnFileDrop(composer.AddFiles).
 		Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(theme.ReadingMaxWidth), s.Gap(6)).Children(func() {
+				ui.Show(func() bool { return chat.Status.Get().HasReminders }, func() {
+					ui.Text(func() string {
+						if warning := chat.Status.Get().ReminderWarning; warning != "" {
+							return warning
+						}
+						return "会话提醒将在空闲时自动运行，可能产生费用。重新加载、重建会话或退出会清除提醒。"
+					}).Style(theme.BannerWarning, s.FontSize(13), s.TextColor(theme.Colors.StatusWarning), s.Width(s.Fill))
+				})
 				// Inline error banner
 				ui.Show(func() bool { return composer.ErrorMsg.Get() != "" }, func() {
 					ui.Row().Style(theme.BannerError, s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {

@@ -119,6 +119,7 @@ type DraftDirConfirmPrompt struct {
 // ComposerState manages draft text, image attachments, per-session draft
 // persistence, serialized model/thinking hot-switching, compact, abort, and send actions.
 type ComposerState struct {
+	ReminderOverlayOpen    func() bool
 	TerminalBlocks         *ui.Signal[[]*compose.TerminalBlock]
 	terminalBySession      map[string][]*compose.TerminalBlock
 	stashedTerminal        []*compose.TerminalBlock

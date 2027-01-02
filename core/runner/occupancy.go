@@ -13,7 +13,11 @@ func (m *SessionManager) DirectoryUses() ([]workspace.Use, error) {
 	var out []workspace.Use
 	for id, ms := range m.sessions {
 		ms.mu.Lock()
-		out = append(out, workspace.Use{Path: ms.cwd, Reason: "会话 " + id + "（含后台任务或尚未释放的空闲会话）"})
+		reason := "会话 " + id + "（含后台任务或尚未释放的空闲会话）"
+		if ms.hasRemindersLocked() {
+			reason = "会话 " + id + " 仍有待触发的提醒"
+		}
+		out = append(out, workspace.Use{Path: ms.cwd, Reason: reason})
 		ms.mu.Unlock()
 	}
 	return out, nil

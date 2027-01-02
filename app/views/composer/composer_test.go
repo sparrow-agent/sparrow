@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -615,5 +616,45 @@ func TestTerminalBlockPreview(t *testing.T) {
 	tt.Frame()
 	if len(c.TerminalBlocks.Peek()) != 0 || !tt.Focused("Message composer") || len(tt.OwnedWrites()) != 0 {
 		t.Fatal("remove", tt.Texts(), tt.OwnedWrites())
+	}
+}
+
+func TestReminderBanner(t *testing.T) {
+	fr := &stubRunner{}
+	chat := state.NewChatState(fr, state.ChatStateOptions{})
+	cs := state.NewComposerState(fr, chat, nil)
+	tt := ui.NewTester(func() {
+		chat.Bind(ui.Current())
+		ui.OnCleanup(func() { cs.Dispose(); chat.Dispose() })
+		View(cs, chat)
+	}, 520, 460)
+	defer tt.Close()
+	st := runner.SessionStatus{State: runner.StateIdle, HasReminders: true}
+	chat.Status.Set(st)
+	cs.Draft.Set("keep")
+	for _, dark := range []bool{false, true, false} {
+		tt.SetDark(dark)
+		for _, zoom := range []float32{1, 1.25, 1.5} {
+			tt.SetZoom(zoom)
+			tt.Frame()
+			if !strings.Contains(strings.Join(tt.Texts(), " "), "会话提醒") || cs.Draft.Peek() != "keep" {
+				t.Fatal(tt.Texts())
+			}
+			if err := tt.Focus("Message composer"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	st.ReminderWarning = "提醒已暂停"
+	chat.Status.Set(st)
+	tt.Frame()
+	if !tt.HasText(st.ReminderWarning) {
+		t.Fatal(tt.Texts())
+	}
+	st.HasReminders = false
+	chat.Status.Set(st)
+	tt.Frame()
+	if tt.HasText(st.ReminderWarning) {
+		t.Fatal("stale reminder")
 	}
 }

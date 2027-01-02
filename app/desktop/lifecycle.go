@@ -91,6 +91,9 @@ func (q *quitConsent) covers(next quitConsent) bool {
 		}
 	}
 	for id, st := range next.sessions {
+		if st.HasReminders && !q.sessions[id].HasReminders {
+			return false
+		}
 		if st.PendingApprovals == 0 && st.State != runner.StateRunning && st.State != runner.StateCompacting && st.State != runner.StateAwaitingApproval {
 			continue
 		}
@@ -115,6 +118,14 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 	if d.confirming || d.draining {
 		ev.PreventDefault()
 		return
+	}
+	if r, ok := d.opts.Runner.(reminderController); ok {
+		r.PauseReminders()
+		defer func() {
+			if !d.ending && !d.draining {
+				r.ResumeReminders()
+			}
+		}()
 	}
 	resume := d.resumeQuit
 	d.resumeQuit = nil
@@ -159,7 +170,7 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 			return
 		}
 	}
-	var running, approvals, compacting int
+	var running, approvals, compacting, reminders int
 	consent := quitConsent{drafts: make(map[*workspace]bool)}
 	for _, w := range d.windows {
 		if w.store != nil && hasDraft(w.store) {
@@ -175,6 +186,9 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 	}
 	running = countScheduled(scheduled, statuses)
 	for _, st := range statuses {
+		if st.HasReminders {
+			reminders++
+		}
 		approvals += st.PendingApprovals
 		switch st.State {
 		case runner.StateRunning, runner.StateAwaitingApproval:
@@ -184,8 +198,11 @@ func (d *desktop) beforeQuit(ev *mygo.QuitEvent) {
 		}
 	}
 	tabs := activeTabs(d.windows, "")
-	if drafts+running+approvals+compacting+len(tabs) > 0 {
+	if reminders+drafts+running+approvals+compacting+len(tabs) > 0 {
 		detail := fmt.Sprintf("将中断 %d 个运行任务、%d 个压缩任务，取消 %d 项待审批，并丢弃 %d 个窗口中的未发送文字、附件和未保存的定时任务表单。", running, compacting, approvals, drafts)
+		if reminders > 0 {
+			detail += fmt.Sprintf(" 退出或重新启动将清除 %d 个会话中尚未触发的提醒。", reminders)
+		}
 		installed := d.opts.Updater != nil && d.opts.Updater.Installed()
 		consent.installed = installed
 		if installed {
@@ -329,8 +346,13 @@ func (d *desktop) finishDrain(windows []*workspace, quit bool, resume func(), er
 	}
 	if proceed {
 		resume()
-	} else if quit && d.opts.Schedules != nil {
-		d.opts.Schedules.Resume()
+	} else if quit {
+		if r, ok := d.opts.Runner.(reminderController); ok {
+			r.ResumeReminders()
+		}
+		if d.opts.Schedules != nil {
+			d.opts.Schedules.Resume()
+		}
 	}
 }
 
@@ -343,4 +365,34 @@ func quitFailure(err error) mygo.MessageOptions {
 }
 func hasDraft(a *state.AppStore) bool {
 	return a.Composer.HasUnsent() || a.ScheduleEditing != nil && a.ScheduleEditing()
+}
+
+type reminderController interface {
+	SetReminderGuard(func(context.Context, string) bool)
+	PauseReminders()
+	ResumeReminders()
+}
+
+func (d *desktop) allowReminder(ctx context.Context, id string) bool {
+	result := make(chan bool, 1)
+	mygo.App.WhenReady(func() { result <- d.reminderIdle(id) })
+	select {
+	case allowed := <-result:
+		return allowed
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (d *desktop) reminderIdle(id string) bool {
+	if d.ending || d.confirming || d.draining {
+		return false
+	}
+	w := d.owner(id)
+	if w == nil {
+		return true
+	}
+	a := w.store
+	return !w.closing && a.Chat.SessionID.Peek() == id && a.Chat.EditingBranch.Peek() == nil &&
+		(w.ctx == nil || !w.ctx.FocusInOverlay()) && !a.Composer.BlocksReminder()
 }

@@ -62,6 +62,14 @@ func TestWorkWindows(t *testing.T) {
 	close(r.release)
 	awaitUI(t, "target bound", func() bool { return a.store.Chat.SessionID.Peek() == "one" })
 	mygo.RunOnMain(func() {
+		if !d.reminderIdle("one") {
+			t.Error("unrelated draft blocked reminder")
+		}
+		a.store.Composer.Draft.Set("typing")
+		if d.reminderIdle("one") || !d.reminderIdle("other") {
+			t.Error("wrong session guard")
+		}
+		a.store.Composer.Draft.Set("")
 		gen := a.store.Sidebar.NextNavigation()
 		b.store.Sidebar.OpenPendingApproval("one", "approval")
 		if a.store.Sidebar.IsLatestNavigation(gen) {
